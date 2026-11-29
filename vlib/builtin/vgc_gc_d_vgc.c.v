@@ -5734,7 +5734,14 @@ pub fn vgc_one_lift_selftest() u32 {
 // ~0.6 MB headroom, and the peak resident memory moved with it (13.6-14.4 MB a run, 16.0-16.2
 // in one run in twelve; Python 3.12 13.41 MB, bar 14.08; dev2 arm64 interpreted).
 fn vgc_acct_flush_slow_for(budget u64, live u64, acct int, cur u64) u64 {
-	return cur // the head: the rule is not written yet (the test commit)
+	if vgc_acct_flush_slow == 0 || live < vgc_acct_flush_slow_threads || acct != 0 || live == 0 {
+		return cur
+	}
+	mut f := budget / (2 * live)
+	if f < vgc_acct_flush_slow_min {
+		f = vgc_acct_flush_slow_min
+	}
+	return if f < cur { f } else { cur }
 }
 
 // vgc_acct_flush_slow_selftest checks vgc_acct_flush_slow_for
@@ -6178,6 +6185,23 @@ fn vgc_update_trigger() {
 		}
 		if f < vgc_acct_flush {
 			vgc_acct_flush_cur = f
+		}
+	}
+	// cx-examples#249: many slow threads (vgc_acct_flush_slow_for)
+	slow_live := u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads))
+	if goal > marked {
+		sf := vgc_acct_flush_slow_for(goal - marked, slow_live, vgc_acct_threads, vgc_acct_flush_cur)
+		if sf < vgc_acct_flush_cur {
+			vgc_acct_flush_cur = sf
+		}
+		// the threads that register before the next stop: as many as the gate's count at least
+		lf := vgc_acct_flush_slow_for(goal - marked, if slow_live > vgc_acct_flush_slow_threads {
+			slow_live
+		} else {
+			vgc_acct_flush_slow_threads
+		}, 0, vgc_acct_flush_late)
+		if lf < vgc_acct_flush_late {
+			vgc_acct_flush_late = lf
 		}
 	}
 	// cx-private#2040: every registered thread flushes at this cycle's flush (a late
