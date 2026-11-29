@@ -2947,6 +2947,8 @@ pub fn vgc_init() {
 	vgc_frag_gate_on = vgc_env_pct(c'VGC_FRAG_GATE', vgc_frag_gate_on)
 	// cx-private#2040: VGC_OWNER_STASH=0 pools every recycled span (no hand-back)
 	vgc_owner_stash_on = vgc_env_pct(c'VGC_OWNER_STASH', vgc_owner_stash_on)
+	// cx-examples#249: VGC_LARGE_FREE_POOL=0 leaves a freed large object's span to the sweep
+	vgc_large_free_pool_on = vgc_env_pct(c'VGC_LARGE_FREE_POOL', vgc_large_free_pool_on)
 	// cx-private#2040: VGC_POOL_BATCH_THREADS=0 keeps the one-thread stash batch at any thread count
 	vgc_tpool_batch_threads = vgc_env_pct(c'VGC_POOL_BATCH_THREADS', vgc_tpool_batch_threads)
 	// https://github.com/cx-home/cx-examples/issues/249: VGC_COLD_SHARED_THREADS = the live mutators from which slow threads share every class span (0: off)
@@ -8211,6 +8213,9 @@ __global vgc_trace_pace_nt = int(0)
 // cx-examples#249: the large objects freed explicitly since the last collection — their count,
 // their spans' bytes, and the spans the free pooled itself (VGC_GCTRACE=2's lfree line;
 // vgc_large_free_probe)
+// cx-examples#249: a large object freed explicitly pools its span at the free (vgc_large_free_pool);
+// 0 = the head, the span waits for the next sweep (VGC_LARGE_FREE_POOL)
+__global vgc_large_free_pool_on = u64(1)
 __global vgc_lfree_n = u64(0)
 __global vgc_lfree_bytes = u64(0)
 __global vgc_lfree_pooled = u64(0)
@@ -8699,6 +8704,72 @@ fn vgc_realloc(old_ptr voidptr, new_size usize) voidptr {
 }
 
 // Free is mostly a no-op for GC, but can hint at deallocation
+// vgc_large_free_claims says whether vgc_free pools this span itself once its object is freed
+// (cx-examples#249): a large object's span (one object, class 0) under the pool's merge floor —
+// a span of vgc_pool_merge_min pages or more joins its pooled neighbours when it is pooled, which
+// is the sweep's work — of the ordinary generation, on no central list, freed by a registered
+// thread.
+@[inline]
+fn vgc_large_free_claims(span &VGC_Span) bool {
+	return vgc_large_free_pool_on != 0 && span.class_idx == 0 && span.nelems == 1
+		&& span.npages > 0 && span.npages < u32(vgc_pool_merge_min) && span.on_central == 0
+		&& span.perm == 0 && span.perm_cand == unsafe { nil } && C.vgc_get_cache_idx() >= 0
+}
+
+// vgc_large_free_pool gives a freed large object's span back to the pool at the free
+// (cx-examples#249), hot: into this thread's stash when it holds no span of that length, else at
+// the head of the length's pooled list — the next large request of that length, this thread's
+// or another's, takes it instead of carving the arena.
+//
+// Before it, the free cleared the object's alloc bit and took its bytes out of heap_live, and the
+// span stayed in use and empty until a sweep recycled it. The frees kept heap_live under the
+// goal, so no collection was due: a loop that made a 48 KB buffer and freed it, one live at a
+// time, carved 65 MB for 2,000 buffers and held 56 MB resident (dev2 arm64,
+// vgc_large_free_reuse_test). cx's interpreter frees a [par] map row's 2,000-node list (48 KB)
+// this way on 28 threads.
+//
+// The caller holds the span's in-flight claim (inflight CAS 0 -> 1, taken BEFORE the alloc bit was
+// cleared): the sweep passes an in-flight span over, so between the free and this call no
+// collection recycles it — whether this thread ran on, parked at a poll, or was suspended as a
+// straggler. The pool is changed under free_spans_lock, as a mutator's pops and its stash's
+// drain are; the collector holds that lock from its stop to its resume, so a collection is
+// either before this push or after it. With a collection in flight (the phase is not off: a
+// concurrent middle beside the mutators, or a stop that waits for this thread) the claim is
+// dropped and the span waits for its sweep, as before.
+fn vgc_large_free_pool(span &VGC_Span) {
+	mut s := unsafe { &VGC_Span(span) }
+	C.vgc_mutex_lock(&vgc_heap.free_spans_lock)
+	if C.vgc_atomic_load_u32(&vgc_heap.gc_phase) != vgc_phase_off
+		|| C.vgc_atomic_load_u32(&vgc_walk_active) != 0 || !s.in_use || s.alloc_count != 0
+		|| s.pooled {
+		C.vgc_atomic_store_u32(&s.inflight, 0)
+		C.vgc_mutex_unlock(&vgc_heap.free_spans_lock)
+		return
+	}
+	vgc_put_free_span(mut s) // under the merge floor: no neighbour joins; it drops the claim
+	// This thread's next request of the length takes the span from its own stash, with no
+	// lock and whatever the other threads take meanwhile: a pooled span is another thread's
+	// batch at its next refill (vgc_tpool_batch: up to 16 for a thread past 1 MB), and eight
+	// threads that each freed one buffer and made the next carved 4.6 MB. One span a length:
+	// a thread that frees what another makes (a hand-over) pools the rest for the maker. The
+	// stash goes back to the pool at every stop and at the thread's exit, as its batches do.
+	ci := C.vgc_get_cache_idx()
+	if ci >= 0 && ci < vgc_heap.ncaches && s.npages <= u32(vgc_tpool_max_pages) && s.pooled {
+		mut c := unsafe { vgc_cache(ci) }
+		if unsafe { c.tpool[s.npages] } == unsafe { nil } {
+			vgc_pool_unlink(mut s)
+			unsafe {
+				s.next = c.tpool[s.npages]
+				c.tpool[s.npages] = s
+			}
+			c.tpool_n++
+		}
+	}
+	C.vgc_mutex_unlock(&vgc_heap.free_spans_lock)
+	C.vgc_atomic_add_u64(&vgc_lfree_pooled, 1)
+	C.vgc_atomic_add_u64(&vgc_lfree_total_pooled, 1)
+}
+
 fn vgc_free(ptr voidptr) {
 	$if vgc_coarse_alloc ? {
 		relock := C.vgc_alloc_try_enter() != 0
@@ -8822,7 +8893,18 @@ fn vgc_free(ptr voidptr) {
 		$if vgc_birthcheck ? {
 			vgc_bw_check(usize(byte_ptr), mask, 0xc1ea1)
 		}
+		// cx-examples#249: a large object's span is claimed before its alloc bit is
+		// cleared, so no sweep recycles it under this free (vgc_large_free_pool)
+		mut claimed := false
+		if vgc_large_free_claims(span) {
+			mut idle := u32(0)
+			claimed = C.vgc_atomic_cas_u32(&span.inflight, &idle, 1)
+		}
 		old := C.vgc_atomic_fetch_and_u8(byte_ptr, ~mask)
+		if (old & mask) == 0 && claimed {
+			C.vgc_atomic_store_u32(&span.inflight, 0) // freed before: not this free's span
+			claimed = false
+		}
 		if (old & mask) != 0 {
 			C.vgc_atomic_sub_u32(&u32(voidptr(&span.alloc_count)), 1)
 			unsafe {
@@ -8839,6 +8921,9 @@ fn vgc_free(ptr voidptr) {
 			$if vgc_freering ? {
 				vgc_freering_record(span.base + usize(obj_idx) * usize(span.elem_size),
 					usize(C.vgc_ra0()), usize(C.vgc_ra1()), usize(C.vgc_ra2()))
+			}
+			if claimed {
+				vgc_large_free_pool(span)
 			}
 		}
 		return
