@@ -135,6 +135,7 @@ fn C.vgc_captured_regs_contain(val usize) int // #58 forensic: parked-regs searc
 fn C.vgc_slot_is_acked(idx int) int // #58 forensic: is this slot parked in the suspend handler?
 fn C.vgc_gctrace_line(cycle u64, marked u64, goal u64, narenas u64, nspans u64, lthreads u64, headroom_kb u64, pause_us u64, pool_kb u64, trimmed_kb u64, merged_kb u64) // VGC_GCTRACE=1 per-cycle line
 fn C.vgc_gctrace_pace(cycle u64, nt u64, acct u64, prev u64, live u64, one u64) // VGC_GCTRACE=2 pace line, stop-safe
+fn C.vgc_gctrace_lfree(cycle u64, n u64, kb u64, pooled u64) // VGC_GCTRACE=2 lfree line, stop-safe
 fn C.vgc_gctrace_gate(cycle u64, probe u64, marked u64, live u64, goal u64) // VGC_GCTRACE=1 grow-gate line (cx-private#1916)
 fn C.vgc_gctrace_carve(cycle u64, npages u64, new_arena u64, arena_idx u64, pool_kb u64, trimmed_kb u64, hot_max u64, cold_max u64, over_max u64, phot u64, pcold u64, ptail u64, fhot u64, fcold u64, ftail u64) // VGC_GCTRACE=3 carve line (cx-home/v#58); the pool and the tails by arena kind at its end
 fn C.vgc_gctrace_split(cycle u64, npages u64, from_pages u64, cap u64, kind u64) // VGC_GCTRACE=3 split line (cx-home/v#58): kind 0 pooled, 1 oversized, 2 stash, 3 a kept run's tail, 4 a plain kept run's tail for a small request
@@ -8207,6 +8208,21 @@ pub fn vgc_pace_window_selftest() u32 {
 }
 // cx-home/v#62: the last cycle's pacing answer and stamp count, for VGC_GCTRACE's pace line
 __global vgc_trace_pace_nt = int(0)
+// cx-examples#249: the large objects freed explicitly since the last collection — their count,
+// their spans' bytes, and the spans the free pooled itself (VGC_GCTRACE=2's lfree line;
+// vgc_large_free_probe)
+__global vgc_lfree_n = u64(0)
+__global vgc_lfree_bytes = u64(0)
+__global vgc_lfree_pooled = u64(0)
+__global vgc_lfree_total_n = u64(0)
+__global vgc_lfree_total_pooled = u64(0)
+
+// vgc_large_free_probe answers the large objects freed explicitly so far and how many of their
+// spans the free pooled itself (vgc_large_free_pool); the rest waited for a sweep
+// (vgc_large_free_reuse_test).
+pub fn vgc_large_free_probe() (u64, u64) {
+	return C.vgc_atomic_load_u64(&vgc_lfree_total_n), C.vgc_atomic_load_u64(&vgc_lfree_total_pooled)
+}
 __global vgc_trace_pace_one = true
 const vgc_acct_flush_min = u64(64) * 1024
 
@@ -8815,6 +8831,11 @@ fn vgc_free(ptr voidptr) {
 				}
 			}
 			vgc_acct_free(u64(span.elem_size))
+			if span.class_idx == 0 && span.nelems == 1 {
+				C.vgc_atomic_add_u64(&vgc_lfree_n, 1)
+				C.vgc_atomic_add_u64(&vgc_lfree_total_n, 1)
+				C.vgc_atomic_add_u64(&vgc_lfree_bytes, u64(span.npages) * u64(vgc_page_size))
+			}
 			$if vgc_freering ? {
 				vgc_freering_record(span.base + usize(obj_idx) * usize(span.elem_size),
 					usize(C.vgc_ra0()), usize(C.vgc_ra1()), usize(C.vgc_ra2()))

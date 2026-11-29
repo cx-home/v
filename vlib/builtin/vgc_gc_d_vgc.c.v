@@ -2084,6 +2084,14 @@ fn vgc_gctrace_emit() {
 			u64(if vgc_trace_pace_one { 1 } else { 0 }))
 	}
 	if vgc_gctrace >= 2 {
+		// cx-examples#249: the explicit large frees since the last collection
+		C.vgc_gctrace_lfree(u64(vgc_heap.gc_cycle), C.vgc_atomic_load_u64(&vgc_lfree_n),
+			C.vgc_atomic_load_u64(&vgc_lfree_bytes) / 1024, C.vgc_atomic_load_u64(&vgc_lfree_pooled))
+		C.vgc_atomic_store_u64(&vgc_lfree_n, 0)
+		C.vgc_atomic_store_u64(&vgc_lfree_bytes, 0)
+		C.vgc_atomic_store_u64(&vgc_lfree_pooled, 0)
+	}
+	if vgc_gctrace >= 2 {
 		// cx-home/v#15: where the pause went (us per phase), the data-segment
 		// bytes the root scan walked and the spans the clear/sweep walks visited.
 		mut seg := u64(0)
