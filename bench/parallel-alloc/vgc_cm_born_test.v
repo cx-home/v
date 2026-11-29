@@ -62,7 +62,7 @@ fn run(exe string, env string) []Cycle {
 		}
 		cyc := line.all_after('[gc ').all_before(']')
 		mut gc_line := ''
-		for j := i - 1; j >= 0 && j >= i - 4; j-- {
+		for j := i - 1; j >= 0 && j >= i - 8; j-- {
 			if lines[j].starts_with('[gc ${cyc}] marked=') {
 				gc_line = lines[j]
 				break

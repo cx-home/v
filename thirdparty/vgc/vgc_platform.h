@@ -3549,6 +3549,16 @@ static void vgc_gctrace_unseen(uint64_t cycle, uint64_t kb, uint64_t max_kb, uin
     vgc__ws("KB flush="); vgc__wdec(flush_kb);
     vgc__ws("KB\n");
 }
+// VGC_GCTRACE=2 lfree line (cx-examples#249): the large objects freed explicitly since the last
+// collection (count, KB of their spans) and how many of those spans the free pooled itself
+// (vgc_large_free_pool; the rest wait for the sweep). Stop-safe like the pace line.
+static void vgc_gctrace_lfree(uint64_t cycle, uint64_t n, uint64_t kb, uint64_t pooled) {
+    vgc__ws("[gc "); vgc__wdec(cycle);
+    vgc__ws("] lfree n="); vgc__wdec(n);
+    vgc__ws(" KB="); vgc__wdec(kb);
+    vgc__ws(" pooled="); vgc__wdec(pooled);
+    vgc__ws("\n");
+}
 // VGC_GCTRACE=3 carve line (cx-home/v#58): a request the pool did not serve.
 static void vgc_gctrace_carve(uint64_t cycle, uint64_t npages, uint64_t new_arena, uint64_t arena_idx,
                               uint64_t pool_kb, uint64_t trimmed_kb, uint64_t hot_max, uint64_t cold_max,
