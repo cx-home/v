@@ -685,6 +685,34 @@ pub fn gc_cycles() u64 {
 	}
 }
 
+// gc_pin_headroom_mb pins the collector's pacer at a fixed trigger headroom of `mb` MB — collect
+// about every `mb` MB of growth, no adaptation — as VGC_NEXT_GC_MB does at start, and answers the
+// pinned value. A latency-bound program pins it once at its start: cx store-serve pins its daemon
+// at 32 MB, where the adaptive pacing read its one-writer p99 0.5 ms and a 24-64 MB pin 0.1-0.2 ms
+// at the same rate and resident memory (https://github.com/cx-home/cx-platform-store/issues/59).
+// 0 or a negative value leaves the pacing as it is and answers 0; 0 with no collector that paces.
+pub fn gc_pin_headroom_mb(mb int) int {
+	if mb <= 0 {
+		return 0
+	}
+	$if vgc ? {
+		vgc_pin_headroom(u64(mb) * 1024 * 1024)
+		return mb
+	} $else {
+		return 0
+	}
+}
+
+// gc_pinned_headroom_mb answers the headroom the collector's pacer is pinned at, in MB (by
+// gc_pin_headroom_mb or VGC_NEXT_GC_MB); 0 while it adapts, or with no collector that paces.
+pub fn gc_pinned_headroom_mb() int {
+	$if vgc ? {
+		return vgc_pinned_headroom_mb()
+	} $else {
+		return 0
+	}
+}
+
 // gc_total_allocated returns the MONOTONE count of bytes the program has
 // allocated since start — it never decreases at a collection (unlike
 // gc_memory_use, which reports live/used bytes). Cost: one atomic load under

@@ -2168,6 +2168,26 @@ const vgc_default_cpu_limit_div = u64(4)
 __global vgc_headroom = u64(8) * 1024 * 1024
 __global vgc_headroom_min = u64(8) * 1024 * 1024
 __global vgc_headroom_pinned = false
+
+// vgc_pin_headroom pins the pacer at a fixed trigger headroom of `bytes`, no adaptation — what
+// VGC_NEXT_GC_MB does at the run time's start, and what gc_pin_headroom_mb does for a program
+// (https://github.com/cx-home/cx-platform-store/issues/59: cx store-serve pins its daemon). The
+// value is the ceiling base too, so the pinned headroom is never clamped below itself. A pin set
+// after start takes effect at the next collection's trigger.
+fn vgc_pin_headroom(bytes u64) {
+	vgc_base_floor = bytes
+	vgc_headroom = bytes
+	vgc_headroom_min = bytes
+	vgc_headroom_pinned = true
+}
+
+// vgc_pinned_headroom_mb answers the pinned headroom in MB, 0 while the pacer adapts.
+fn vgc_pinned_headroom_mb() int {
+	if vgc_headroom_pinned {
+		return int(vgc_headroom / (1024 * 1024))
+	}
+	return 0
+}
 // ── VGCG-1 GROW GATE: collect before carving an arena near the goal ─────────
 // An arena is never released, so the arena the heap carves for the LAST
 // stretch of a cycle's growth stays resident for the life of the process —
@@ -2900,10 +2920,7 @@ pub fn vgc_init() {
 			// tests (soundness gates run VGC_NEXT_GC_MB=4 to force frequent STW
 			// cycles) and for ops overrides. Also keeps the value as the ceiling
 			// base so the pinned headroom is never clamped below itself.
-			vgc_base_floor = u64(mb) * 1024 * 1024
-			vgc_headroom = vgc_base_floor
-			vgc_headroom_min = vgc_base_floor
-			vgc_headroom_pinned = true
+			vgc_pin_headroom(u64(mb) * 1024 * 1024)
 		}
 	}
 	pr_env := C.getenv(c'VGC_PACE_RECHECK')
