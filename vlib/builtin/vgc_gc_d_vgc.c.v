@@ -5599,9 +5599,7 @@ fn vgc_one_lift_next(runs int, lifted bool, at_term bool, expensive bool, cheap 
 // 2,244-2,494 (VGC_ONE_THREAD_LIFT=0 on levers 1 + 2, k3a.out). put-docs (v#94: one interpreter thread, 2-4 workers in bursts, five live) and a
 // counted thread among idle ones keep the lift.
 fn vgc_one_lift_applies(live u64, acct int) bool {
-	_ = live
-	_ = acct
-	return true // the head's answer (the test commit): the lift whatever the live count
+	return vgc_one_lift_many || live < vgc_acct_flush_slow_threads || acct != 0
 }
 
 // vgc_one_lift_many_selftest checks vgc_one_lift_applies
