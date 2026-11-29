@@ -1291,6 +1291,9 @@ __global vgc_one_thread_pct = u64(25)
 // v#14 / v#56 cases) keeps the quarter as before. VGC_ONE_THREAD_LIFT=0
 // restores the head's pacing (vgc_one_thread_cost_test reads both).
 __global vgc_one_thread_lift = true
+// cx-examples#249: true = the lift applies whatever the live count (the head); false = not for
+// eight or more live mutators none of which a stop counted (vgc_one_lift_applies). VGC_ONE_LIFT_MANY.
+__global vgc_one_lift_many = false
 // RULING (OPERATOR) 94-CARVE (b), 07:45 ET 11-27 (https://github.com/cx-home/v/issues/94): the
 // bounded carve allowance for an expensive one-thread program. A lifted one-thread pacer (above:
 // two readings in a row over the band's tenth) may pace up to vgc_one_lift_pct % of its marked
@@ -3034,6 +3037,10 @@ pub fn vgc_init() {
 	climb_env := C.getenv(c'VGC_HEADROOM_CLIMB')
 	if climb_env != unsafe { nil } && C.atoll(climb_env) == 0 {
 		vgc_headroom_climb = false
+	}
+	lift_many_env := C.getenv(c'VGC_ONE_LIFT_MANY')
+	if lift_many_env != unsafe { nil } && C.atoll(lift_many_env) != 0 {
+		vgc_one_lift_many = true
 	}
 	lift_env := C.getenv(c'VGC_ONE_THREAD_LIFT')
 	if lift_env != unsafe { nil } && C.atoll(lift_env) == 0 {

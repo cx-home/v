@@ -5582,6 +5582,57 @@ fn vgc_one_lift_next(runs int, lifted bool, at_term bool, expensive bool, cheap 
 	return n, lifted || n >= vgc_one_lift_after
 }
 
+// vgc_one_lift_applies says whether the one-thread lift (https://github.com/cx-home/v/issues/94,
+// RULING 94-CARVE (b): the carve allowance of an expensive ONE-thread program) is this stop's to
+// take, for `live` live mutators of which the stop counted `acct` past 64 KB: not when eight or
+// more are live and none was counted — that is many slow threads, which the pacer reads as one
+// (vgc_pace_one_thread) because it counts nobody. VGC_ONE_LIFT_MANY=1 is the head (the lift
+// whatever the live count).
+//
+// https://github.com/cx-home/cx-examples/issues/249: cx's mandelbrot at N = 16,000 starts 28
+// [par] workers a map, 250 maps a run. At each start the workers' first allocations pass a
+// ~300 KB goal three times in 2 ms — three stops of 30 threads over a 1 ms interval read
+// expensive — and the lift carried the headroom 304 -> 609 -> 1,218 KB while the workers'
+// start-up data was live (marked 1.3 -> 2.4 MB): the run's peak resident memory fell at a map's
+// start (5 ms sampler). The knob off / on, one binary, x3 interleaved (dev2 arm64 interpreted):
+// 13.39 / 14.33 / 13.22 MB -> 12.53 / 12.59 / 13.00 (bar 14.08), collections 1,854-2,016 ->
+// 2,244-2,494 (VGC_ONE_THREAD_LIFT=0 on levers 1 + 2, k3a.out). put-docs (v#94: one interpreter thread, 2-4 workers in bursts, five live) and a
+// counted thread among idle ones keep the lift.
+fn vgc_one_lift_applies(live u64, acct int) bool {
+	_ = live
+	_ = acct
+	return true // the head's answer (the test commit): the lift whatever the live count
+}
+
+// vgc_one_lift_many_selftest checks vgc_one_lift_applies
+// (bench/parallel-alloc/vgc_one_lift_many_threads_test.v): 0 = ok, else the number of the first
+// failed case.
+pub fn vgc_one_lift_many_selftest() u32 {
+	saved := vgc_one_lift_many
+	defer {
+		vgc_one_lift_many = saved
+	}
+	vgc_one_lift_many = false
+	// mandelbrot: 30 live mutators, none counted: not one allocating thread
+	if vgc_one_lift_applies(30, 0) || vgc_one_lift_applies(8, 0) {
+		return 1
+	}
+	// put-docs (v#94): five live, and one thread alone: the lift
+	if !vgc_one_lift_applies(5, 0) || !vgc_one_lift_applies(1, 0) || !vgc_one_lift_applies(7, 1) {
+		return 2
+	}
+	// one counted thread among idle ones is one allocating thread: the lift
+	if !vgc_one_lift_applies(30, 1) {
+		return 3
+	}
+	// the knob: the head
+	vgc_one_lift_many = true
+	if !vgc_one_lift_applies(30, 0) {
+		return 4
+	}
+	return 0
+}
+
 // vgc_one_lift_selftest checks vgc_one_lift_next (bench/parallel-alloc/vgc_one_thread_cost_test.v):
 // 0 = ok, else the number of the first failed case.
 // vgc_flat_cap_mult is the flat cap's multiplier for nts allocating threads on ncpu cores
@@ -5932,12 +5983,15 @@ fn vgc_update_trigger() {
 		// ends the lift (the head's pacing until two unforced readings lift it again): the
 		// program asked for a collection, and a lift carried over from the cycles before
 		// it would leave the same 4 MB over the heap it just emptied.
+		// cx-examples#249: many slow threads are not one allocating thread (vgc_one_lift_applies)
+		lift_one := vgc_one_lift_applies(u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads)),
+			vgc_acct_threads)
 		if vgc_own_forced {
 			vgc_one_lift_runs, vgc_one_lifted = 0, false
 		} else {
 			vgc_one_lift_runs, vgc_one_lifted = vgc_one_lift_next(vgc_one_lift_runs,
 				vgc_one_lifted, one && vgc_one_thread_small(marked) && vgc_one_thread_lift
-				&& vgc_headroom_adaptive_floor && cpu_read, expensive, cheap)
+				&& vgc_headroom_adaptive_floor && cpu_read && lift_one, expensive, cheap)
 		}
 		// Ceiling = a flat, deliberately SMALL cap (see the vgc_headroom_cap doc:
 		// growing past it measured as pure space burn on every workload probed —
@@ -6022,7 +6076,7 @@ fn vgc_update_trigger() {
 			// allowance of RULING 94-CARVE (b) (vgc_one_lift_pct doc, vgc_d_vgc.c.v);
 			// the low clamp is vgc_headroom_floor_lo, half of it under the small-live
 			// bound (https://github.com/cx-home/cx-examples/issues/249, vgc_one_lift_lo)
-			if vgc_one_lifted && one && vgc_one_thread_small(marked) {
+			if vgc_one_lifted && one && vgc_one_thread_small(marked) && lift_one {
 				mut lift := marked * vgc_one_lift_pct / 100
 				lift_lo := vgc_one_lift_lo(marked)
 				if lift < lift_lo {
