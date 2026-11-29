@@ -27,6 +27,7 @@
 module main
 
 import os
+import runtime
 
 const buf_len = 48000
 const rounds = 2000
@@ -183,4 +184,45 @@ fn test_a_buffer_on_a_freed_span_keeps_its_bytes() {
 	}
 	assert bad == 0
 	assert keep.len == 24
+}
+
+// A span of the pool's merge floor (16 pages) or more is not pooled at the free: it waits for the
+// sweep. Its free must not hide its bytes from the pacer, or no sweep is ever due — on
+// cx-patches-0.18 a1372d7387 (with the 48 KB pool lever) 2,000 x 200 KB made and freed one at a
+// time, every page written, carved a span each and held them all resident. The bar: resident
+// memory grows by 8 MB or less across the loop (a collection a goal's worth of frees; its sweep
+// returns the spans). VGC_LARGE_FREE_ACCT=0 is the head (the free takes the object's bytes out of
+// heap_live at once).
+const big_len = 200 * 1024
+
+@[noinline]
+fn make_touch_free(n int, k int) int {
+	mut bad := 0
+	for i in 0 .. k {
+		mut b := []u8{len: n}
+		if b[0] != 0 || b[n - 1] != 0 {
+			bad++
+		}
+		for j := 0; j < n; j += 4096 {
+			b[j] = u8(i | 1)
+		}
+		b[n - 1] = 0x5a
+		unsafe { b.free() }
+	}
+	return bad
+}
+
+fn test_a_freed_span_over_the_merge_floor_is_swept_soon() {
+	if skip() || os.getenv('VGC_LARGE_FREE_ACCT') == '0' {
+		return
+	}
+	gc_collect()
+	assert make_touch_free(big_len, 4) == 0
+	r0 := runtime.used_memory() or { 0 }
+	bad := make_touch_free(big_len, rounds)
+	r1 := runtime.used_memory() or { 0 }
+	grown := if r1 > r0 { (r1 - r0) / 1024 } else { u64(0) }
+	eprintln('one thread: ${rounds} x ${big_len} B made, written and freed, resident ${r0 / 1024} -> ${r1 / 1024} KB')
+	assert r0 > 0 && bad == 0
+	assert grown <= 8192, 'a span over the merge floor waited for a sweep nothing asked for: resident grew ${grown} KB (bar 8,192 KB)'
 }
