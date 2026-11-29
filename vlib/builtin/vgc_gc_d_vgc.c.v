@@ -437,6 +437,7 @@ fn vgc_gc_start() {
 	// the true live set — so flush each thread's total-alloc stat and zero both
 	// deltas. Safe: the world is stopped, so no mutator is mid-update.
 	mut acct_threads := 0
+	mut fast_idx := -1 // cx-examples#249: the one counted thread's slot (vgc_acct_fast_idx)
 	mut unseen := u64(0) // cx-examples#249: allocated and not flushed at this stop
 	mut unseen_max := u64(0)
 	for ci in 0 .. vgc_heap.ncaches {
@@ -445,6 +446,7 @@ fn vgc_gc_start() {
 			// since the last stop counts toward the scaled flush
 			if vgc_cache(ci).gen_bytes + vgc_cache(ci).alloc_delta >= vgc_acct_flush_min {
 				acct_threads++
+				fast_idx = ci
 			}
 			unseen += vgc_cache(ci).alloc_delta
 			if vgc_cache(ci).alloc_delta > unseen_max {
@@ -459,6 +461,7 @@ fn vgc_gc_start() {
 	}
 	vgc_acct_unseen = unseen
 	vgc_acct_unseen_max = unseen_max
+	vgc_acct_fast_idx = if acct_threads == 1 { fast_idx } else { -1 }
 	vgc_acct_threads_prev = vgc_acct_threads
 	vgc_acct_threads = acct_threads
 	C.vgc_atomic_store_u64(&vgc_heap.heap_live, marked)
@@ -1987,6 +1990,7 @@ fn vgc_gc_start_concurrent() {
 	}
 	C.vgc_atomic_store_u64(&vgc_heap.heap_marked, net)
 	mut acct_threads := 0
+	mut fast_idx := -1 // cx-examples#249: the one counted thread's slot (vgc_acct_fast_idx)
 	mut unseen := u64(0) // cx-examples#249: allocated and not flushed at this stop
 	mut unseen_max := u64(0)
 	for ci in 0 .. vgc_heap.ncaches {
@@ -1995,6 +1999,7 @@ fn vgc_gc_start_concurrent() {
 			// since the last stop counts toward the scaled flush
 			if vgc_cache(ci).gen_bytes + vgc_cache(ci).alloc_delta >= vgc_acct_flush_min {
 				acct_threads++
+				fast_idx = ci
 			}
 			unseen += vgc_cache(ci).alloc_delta
 			if vgc_cache(ci).alloc_delta > unseen_max {
@@ -2009,6 +2014,7 @@ fn vgc_gc_start_concurrent() {
 	}
 	vgc_acct_unseen = unseen
 	vgc_acct_unseen_max = unseen_max
+	vgc_acct_fast_idx = if acct_threads == 1 { fast_idx } else { -1 }
 	vgc_acct_threads_prev = vgc_acct_threads
 	vgc_acct_threads = acct_threads
 	C.vgc_atomic_store_u64(&vgc_heap.heap_live, marked)
@@ -5718,12 +5724,13 @@ pub fn vgc_one_lift_selftest() u32 {
 	return 0
 }
 
-// vgc_acct_flush_slow_for answers the per-thread accounting flush for `live` live mutators none
-// of which allocated vgc_acct_flush_min (64 KB) in the interval the stop ended (`acct` 0), given
+// vgc_acct_flush_slow_for answers the per-thread accounting flush for `live` live mutators at
+// most one of which allocated vgc_acct_flush_min (64 KB) in the interval the stop ended (`acct`
+// 0 or 1; the counted one keeps the flush already set, vgc_acct_fast_idx), given
 // the cycle's `budget` (goal - marked) and the flush `cur` the other rules set: budget / (2 x
 // live), at least vgc_acct_flush_slow_min (4 KB), never over cur — the threads together hide
 // half the budget at most. Fewer than vgc_acct_flush_slow_threads (8) live mutators, a stop that
-// counted an allocating thread, or VGC_ACCT_FLUSH_SLOW=0: cur.
+// counted two allocating threads or more, or VGC_ACCT_FLUSH_SLOW=0: cur.
 //
 // https://github.com/cx-home/cx-examples/issues/249: the scaled flush (cx-home/v#56) is for
 // threads the stop counted (acct > 1); with none counted every thread flushed at 1 MB, on the
@@ -5757,9 +5764,14 @@ pub fn vgc_acct_flush_slow_selftest() u32 {
 	if vgc_acct_flush_slow_for(600 * kb, 30, 0, mb) != 10 * kb {
 		return 1
 	}
-	// a stop that counted an allocating thread keeps the flush the other rules set
-	if vgc_acct_flush_slow_for(600 * kb, 30, 1, mb) != mb || vgc_acct_flush_slow_for(600 * kb, 30, 28, 64 * kb) != 64 * kb {
+	// a stop that counted its workers keeps the flush the other rules set
+	if vgc_acct_flush_slow_for(600 * kb, 30, 2, mb) != mb || vgc_acct_flush_slow_for(600 * kb, 30, 28, 64 * kb) != 64 * kb {
 		return 2
+	}
+	// one counted thread among 30 (mandelbrot's main thread between two maps): the others
+	// flush as slow threads
+	if vgc_acct_flush_slow_for(600 * kb, 30, 1, mb) != 10 * kb {
+		return 6
 	}
 	// fewer than eight live mutators: the head
 	if vgc_acct_flush_slow_for(600 * kb, 7, 0, mb) != mb || vgc_acct_flush_slow_for(600 * kb, 1, 0, mb) != mb {
@@ -6188,6 +6200,7 @@ fn vgc_update_trigger() {
 		}
 	}
 	// cx-examples#249: many slow threads (vgc_acct_flush_slow_for)
+	flush_counted := vgc_acct_flush_cur // the one counted thread keeps this flush
 	slow_live := u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads))
 	if goal > marked {
 		sf := vgc_acct_flush_slow_for(goal - marked, slow_live, vgc_acct_threads, vgc_acct_flush_cur)
@@ -6208,7 +6221,7 @@ fn vgc_update_trigger() {
 	// thread's lower one ends here), read from its own slot by vgc_acct_alloc
 	for li in 0 .. vgc_heap.ncaches {
 		unsafe {
-			vgc_cache(li).flush_at = vgc_acct_flush_cur
+			vgc_cache(li).flush_at = if li == vgc_acct_fast_idx { flush_counted } else { vgc_acct_flush_cur }
 		}
 	}
 }

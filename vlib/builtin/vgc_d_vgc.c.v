@@ -7709,15 +7709,27 @@ const vgc_cold_min_threads = u32(5)
 // 13.39 MB (bar 14.06); shared, 16.7-17.8 MB at the same output, 5-15 % more wall at a
 // time ratio of 0.172 (dev2 arm64 interpreted). Allocating threads keep their private spans:
 // cx-private#2040's json-codec k=20 counts its workers at every stop, and one fast thread
-// among idle ones would make the shared span its lock. Fewer threads keep
+// among idle ones keeps its own (the shared span would be its lock). Fewer threads keep
 // cx-core-code#295's warm rule (vgc_cold_min_threads). VGC_COLD_SHARED_THREADS=0 = the head.
 __global vgc_cold_shared_threads = u64(8)
 
 // vgc_cold_shared answers whether every class stays on its shared span for `live` live
 // mutators with `acct` / `prev` threads past the accounting flush at the last two stops (racy
 // hints, read on the allocation slow path).
+// One counted thread does not turn the rule off (acct and prev at most 1), and a thread leaves
+// the shared spans for the interval once it has itself allocated vgc_acct_flush_min (64 KB)
+// since the last stop (`mine`: its gen_bytes + alloc_delta) — an allocating thread is on the
+// shared spans' locks for 64 KB an interval at most, whatever the last two stops counted. cx's
+// mandelbrot counts its main thread at a stop between two maps (the block's bytes, 64-139 KB),
+// and when that stop or the next one fell after the next map's 28 workers had started, the rule
+// read acct=1 / prev=1 for two intervals: every worker warmed a private span a class (spans in
+// use 324 -> 513 in one interval) and the run's peak read 14.6-14.8 MB against 13.3-13.7
+// (bar 14.08; two runs in ten, dev2 arm64 interpreted). Without the thread's own bound,
+// sixteen fast threads that start after a one-thread phase (acct=1, prev=1) ran their whole
+// first interval on the shared spans (vgc_alloc_scale_test: 9.4x a thread alone, bar 2.1).
 @[inline]
-fn vgc_cold_shared(live u32, acct int, prev int) bool {
+fn vgc_cold_shared(live u32, acct int, prev int, mine u64) bool {
+	_ = mine // the head's answer (the test commit): no thread counted at either stop
 	return vgc_cold_shared_threads != 0 && u64(live) >= vgc_cold_shared_threads && acct == 0
 		&& prev == 0
 }
@@ -7728,7 +7740,7 @@ fn vgc_cold_alloc(cache_idx int, span_class int) (voidptr, &VGC_Span) {
 	}
 	mut c := unsafe { vgc_cache(cache_idx) }
 	live := C.vgc_atomic_load_u32(&vgc_heap.live_threads)
-	if vgc_cold_shared(live, vgc_acct_threads, vgc_acct_threads_prev) {
+	if vgc_cold_shared(live, vgc_acct_threads, vgc_acct_threads_prev, c.gen_bytes + c.alloc_delta) {
 		// https://github.com/cx-home/cx-examples/issues/249: every class on its shared span. A
 		// slot span with room serves first (vgc_cache_span_ready); a full one is dropped
 		// as vgc_cache_get_span drops it (B18: the sweep puts it back in circulation) and
@@ -8145,6 +8157,10 @@ __global vgc_acct_flush_late = u64(1048576)
 __global vgc_acct_flush_slow = u64(1)
 __global vgc_acct_flush_slow_threads = u64(8)
 __global vgc_acct_flush_slow_min = u64(4096)
+// cx-examples#249: the slot of the one thread the last stop counted (vgc_acct_threads == 1), else
+// -1 — that thread keeps its flush while the others are many slow threads
+// (vgc_acct_flush_slow_for)
+__global vgc_acct_fast_idx = int(-1)
 // cx-examples#249: the bytes the stop's fold found allocated and not flushed (all threads, and
 // the most one thread held) — the allocation the trigger did not see in the interval the stop
 // ended (VGC_GCTRACE=2's unseen line; vgc_acct_unseen_probe)

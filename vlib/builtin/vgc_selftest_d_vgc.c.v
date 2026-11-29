@@ -1508,31 +1508,39 @@ pub fn vgc_cold_shared_selftest() u32 {
 	}
 	vgc_cold_shared_threads = 8
 	// 28 workers, nobody past the flush at this stop or the last: shared
-	if !vgc_cold_shared(28, 0, 0) {
+	if !vgc_cold_shared(28, 0, 0, 0) {
 		return 1
 	}
 	// eight live threads, the bound: shared
-	if !vgc_cold_shared(8, 0, 0) {
+	if !vgc_cold_shared(8, 0, 0, 0) {
 		return 2
 	}
 	// cx-private#2040's json-codec k=20: twenty allocating threads keep their spans
-	if vgc_cold_shared(28, 20, 20) {
+	if vgc_cold_shared(28, 20, 20, 0) || vgc_cold_shared(28, 2, 0, 0) || vgc_cold_shared(28, 0, 2, 0) {
 		return 3
 	}
-	// one fast thread among idle ones keeps its spans (its lock would be the shared span's)
-	if vgc_cold_shared(28, 1, 0) || vgc_cold_shared(28, 0, 1) {
+	// a thread that allocated 64 KB since the last stop keeps its spans, whatever the stops
+	// counted (one fast thread among idle ones: the shared span would be its lock)
+	if vgc_cold_shared(28, 1, 0, 64 * 1024) || vgc_cold_shared(28, 0, 0, 64 * 1024)
+		|| vgc_cold_shared(28, 1, 1, 1024 * 1024) {
 		return 4
 	}
 	// seven threads: the warm rule as before
-	if vgc_cold_shared(7, 0, 0) {
+	if vgc_cold_shared(7, 0, 0, 0) {
 		return 5
 	}
 	// the knob at 0: the head
 	vgc_cold_shared_threads = 0
-	if vgc_cold_shared(28, 0, 0) {
+	if vgc_cold_shared(28, 0, 0, 0) {
 		return 6
 	}
 	vgc_cold_shared_threads = 8
+	// one counted thread does not turn the rule off for the threads under 64 KB (mandelbrot's
+	// main thread, counted at a stop between two maps, beside the next map's 28 workers)
+	if !vgc_cold_shared(28, 1, 0, 0) || !vgc_cold_shared(28, 0, 1, 16 * 1024)
+		|| !vgc_cold_shared(28, 1, 1, 63 * 1024) {
+		return 13
+	}
 	// the wiring, on this thread's slot: a warmed class (cold count at vgc_cold_warm) whose
 	// slot holds a full span carves from the shared span and drops the full one
 	ci := C.vgc_get_cache_idx()
