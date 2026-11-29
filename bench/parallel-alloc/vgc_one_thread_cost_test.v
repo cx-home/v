@@ -40,6 +40,18 @@
 //   (e) the allowance is BOUNDED: no collection of work 0 paces past 2 x the
 //       live set (+15 %) — not the fixed floor's 32 MB nor the band's cap,
 //       whose carve over a small live set cx-home/v#14 bars.
+//   (f) https://github.com/cx-home/cx-examples/issues/249: the allowance is 2 x the
+//       live set for a SMALL live set too. The bound's low clamp was the
+//       several-thread floor's 4 MB whatever the live set, so a lifted one-thread
+//       program over ~1 MB marked rested at 4 x its live set: cx pi-digits 10,000
+//       (interpreted, 0-1 MB marked) read 18.88 MB peak RSS against Python 3.12's
+//       16.36 MB (bar 17.18) — 822 of its 826 collections at 4,096 KB of headroom —
+//       where VGC_HEADROOM_FLOOR_LO_MB=2 read 13.20 MB at 0.74 s for 0.67 s
+//       (dev2 arm64, x3). Under the small-live bound (2 MB marked,
+//       VGC_SMALL_LIVE_KB) the clamp is half the floor, as the several-thread
+//       floor's is: a 1 MB live set at work 0 paces no collection past 2 MB
+//       (+15 %) and still leaves the quarter (at most churn / (2 x live) x 1.25
+//       + 8 collections).
 //
 // Run: ./v test bench/parallel-alloc/vgc_one_thread_cost_test.v
 module main
@@ -58,10 +70,12 @@ const churn_mb = 768
 const parent_work = 40
 const heavy_work = 8000
 const heavy_churn_mb = 16
+const small_live_bytes = 1024 * 1024
+const small_churn_mb = 256
 
-fn child(work int, mb int) {
+fn child(work int, mb int, live int) {
 	mut head := &Node(unsafe { nil })
-	for i in 0 .. live_bytes / node_bytes {
+	for i in 0 .. live / node_bytes {
 		mut n := &Node{
 			next: head
 		}
@@ -94,7 +108,11 @@ struct Run {
 }
 
 fn run(work int, mb int, env string) Run {
-	r := os.execute('VGC_ONE_COST_CHILD=${work} VGC_ONE_COST_MB=${mb} VGC_GCTRACE=1 ${env}${os.quoted_path(os.executable())}')
+	return run_live(work, mb, live_bytes, env)
+}
+
+fn run_live(work int, mb int, live int, env string) Run {
+	r := os.execute('VGC_ONE_COST_CHILD=${work} VGC_ONE_COST_MB=${mb} VGC_ONE_COST_LIVE=${live} VGC_GCTRACE=1 ${env}${os.quoted_path(os.executable())}')
 	assert r.exit_code == 0, r.output
 	mut hs := []u64{}
 	mut ms := []u64{}
@@ -131,7 +149,7 @@ fn run(work int, mb int, env string) Run {
 fn test_a_costly_one_thread_mutator_is_not_held_to_the_quarter() {
 	w := os.getenv('VGC_ONE_COST_CHILD')
 	if w != '' {
-		child(w.int(), os.getenv('VGC_ONE_COST_MB').int())
+		child(w.int(), os.getenv('VGC_ONE_COST_MB').int(), os.getenv('VGC_ONE_COST_LIVE').int())
 		return
 	}
 	env := os.getenv('VGC_ONE_COST_ENV')
@@ -149,6 +167,22 @@ fn test_a_costly_one_thread_mutator_is_not_held_to_the_quarter() {
 	assert heavy.tail_kb <= 2 * term_kb, '(c) a mutator whose collections are cheap left the quarter: ${heavy.tail_kb} KB (term ${term_kb} KB)'
 	assert f64(cheap.cycles) <= bound_d, '(d) an expensive one-thread mutator did not take the bounded carve allowance (GOGC=200, 2 x marked; RULING 94-CARVE (b)): ${cheap.cycles} cycles, mean headroom ${cheap.mean_kb} KB over a ${live_bytes / 1024} KB live set (bar ${bound_d:.1f})'
 	assert cheap.max_kb <= bound_e, '(e) the carve allowance is not bounded: a collection paced ${cheap.max_kb} KB of headroom over a ${live_bytes / 1024} KB live set (bar 2 x live + 15 %: ${bound_e} KB)'
+}
+
+// (f): a lifted one-thread program over a small live set (under the small-live bound) paces
+// to 2 x its live set, not to the several-thread floor's 4 MB
+fn test_a_costly_one_thread_mutator_over_a_small_live_set_paces_to_twice_it() {
+	if os.getenv('VGC_ONE_COST_CHILD') != '' {
+		return
+	}
+	env := os.getenv('VGC_ONE_COST_ENV')
+	small := run_live(0, small_churn_mb, small_live_bytes, env)
+	bound_cycles := f64(small_churn_mb) / f64(2 * small_live_bytes / (1024 * 1024)) * 1.25 + 8
+	bound_kb := u64(f64(2 * small_live_bytes / 1024) * 1.15)
+	println('vgc_one_thread_cost (f): work 0 over a ${small_live_bytes / 1024} KB live set ${small.cycles} cycles (mean headroom ${small.mean_kb} KB, max ${small.max_kb} KB, marked ${small.marked_m} MB); bars ${bound_cycles:.0f} cycles, ${bound_kb} KB')
+	assert small.marked_m < 2, 'the shape is not under the small-live bound: ${small.marked_m} MB marked'
+	assert small.max_kb <= bound_kb, '(f) a lifted one-thread mutator over a ${small_live_bytes / 1024} KB live set paced ${small.max_kb} KB of headroom (bar 2 x live + 15 %: ${bound_kb} KB)'
+	assert f64(small.cycles) <= bound_cycles, '(f) a costly one-thread mutator over a small live set stayed at the quarter: ${small.cycles} cycles, mean headroom ${small.mean_kb} KB (bar ${bound_cycles:.0f})'
 }
 
 // the lift's state machine (vgc_one_lift_next), white-box in module builtin
