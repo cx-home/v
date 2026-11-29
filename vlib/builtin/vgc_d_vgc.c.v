@@ -2955,6 +2955,8 @@ pub fn vgc_init() {
 	vgc_acct_flush_slow = vgc_env_pct(c'VGC_ACCT_FLUSH_SLOW', vgc_acct_flush_slow)
 	// cx-examples#249: VGC_LARGE_FREE_POOL=0 leaves a freed large object's span to the sweep
 	vgc_large_free_pool_on = vgc_env_pct(c'VGC_LARGE_FREE_POOL', vgc_large_free_pool_on)
+	// cx-home/v#96: VGC_LARGE_FREE_ACCT=0 takes an unpooled large free's bytes out of heap_live at the free
+	vgc_large_free_acct_on = vgc_env_pct(c'VGC_LARGE_FREE_ACCT', vgc_large_free_acct_on)
 	// cx-private#2040: VGC_POOL_BATCH_THREADS=0 keeps the one-thread stash batch at any thread count
 	vgc_tpool_batch_threads = vgc_env_pct(c'VGC_POOL_BATCH_THREADS', vgc_tpool_batch_threads)
 	// https://github.com/cx-home/cx-examples/issues/249: VGC_COLD_SHARED_THREADS = the live mutators from which slow threads share every class span (0: off)
@@ -8257,6 +8259,10 @@ __global vgc_trace_pace_nt = int(0)
 // cx-examples#249: a large object freed explicitly pools its span at the free (vgc_large_free_pool);
 // 0 = the head, the span waits for the next sweep (VGC_LARGE_FREE_POOL)
 __global vgc_large_free_pool_on = u64(1)
+// cx-home/v#96: a large object freed explicitly whose span is not pooled at the free keeps its
+// bytes in heap_live until the sweep (vgc_free); 0 = the head, the free takes them out at once
+// (VGC_LARGE_FREE_ACCT)
+__global vgc_large_free_acct_on = u64(1)
 __global vgc_lfree_n = u64(0)
 __global vgc_lfree_bytes = u64(0)
 __global vgc_lfree_pooled = u64(0)
@@ -8953,7 +8959,15 @@ fn vgc_free(ptr voidptr) {
 					span.free_index = obj_idx
 				}
 			}
-			vgc_acct_free(u64(span.elem_size))
+			// cx-home/v#96: a large object's span the free does not pool stays in use, empty,
+			// until a sweep — its bytes stay resident, so they stay in heap_live (the pacer's
+			// count) until that sweep resets it to the marked bytes. Taken out at the free, a
+			// loop of made-and-freed buffers held heap_live under the goal and no sweep came:
+			// 2,000 x 200 KB carved 324,688 KB (vgc_large_free_reuse_test). A pooled span
+			// (claimed) leaves the count: the next buffer of its length takes it.
+			if claimed || vgc_large_free_acct_on == 0 || span.class_idx != 0 || span.nelems != 1 {
+				vgc_acct_free(u64(span.elem_size))
+			}
 			if span.class_idx == 0 && span.nelems == 1 {
 				C.vgc_atomic_add_u64(&vgc_lfree_n, 1)
 				C.vgc_atomic_add_u64(&vgc_lfree_total_n, 1)
