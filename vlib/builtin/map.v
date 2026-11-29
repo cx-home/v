@@ -91,7 +91,11 @@ mut:
 
 @[inline]
 fn new_dense_array(key_bytes int, value_bytes int) DenseArray {
-	cap := 8
+	return new_dense_array_cap(key_bytes, value_bytes, 8)
+}
+
+// new_dense_array_cap is new_dense_array with room for `cap` slots.
+fn new_dense_array_cap(key_bytes int, value_bytes int, cap int) DenseArray {
 	return DenseArray{
 		key_bytes:   key_bytes
 		value_bytes: value_bytes
@@ -102,6 +106,23 @@ fn new_dense_array(key_bytes int, value_bytes int) DenseArray {
 		keys:        unsafe { malloc(__at_least_one(u64(cap) * u64(key_bytes))) }
 		values:      unsafe { malloc(__at_least_one(u64(cap) * u64(value_bytes))) }
 	}
+}
+
+// reserve gives the store room for `cap` slots in one reallocation (map.reserve).
+fn (mut d DenseArray) reserve(cap int) {
+	if cap <= d.cap {
+		return
+	}
+	old_cap := d.cap
+	unsafe {
+		d.keys = realloc_data(d.keys, d.key_bytes * old_cap, d.key_bytes * cap)
+		d.values = realloc_data(d.values, d.value_bytes * old_cap, d.value_bytes * cap)
+		if d.deletes != 0 {
+			d.all_deleted = realloc_data(d.all_deleted, old_cap, cap)
+			vmemset(voidptr(d.all_deleted + d.len), 0, cap - d.len)
+		}
+	}
+	d.cap = cap
 }
 
 @[inline]
@@ -690,12 +711,44 @@ fn (mut m map) reserve_metas(meta_bytes u32) {
 	}
 }
 
-// reserve ensures that the map can store at least `n` entries without rehashing.
+// reserve ensures that the map can store at least `n` entries without rehashing and without
+// regrowing its key/value store: the hash table is the one `n` inserts make (set's load check
+// runs before an insert, so entry n is checked at n - 1), and the store holds `n` live entries
+// in one allocation. It grew only the table, and one doubling early: the store still began at
+// 8 slots and doubled, and a collector that does not free the old block at a realloc kept every
+// abandoned store until its next cycle — about as many bytes again as the final one
+// (https://github.com/cx-home/cx-private/issues/2052).
 pub fn (mut m map) reserve(n u32) {
-	m.own()
-	for u64(n) * 5 > u64(m.even_index) * 2 {
+	if n == 0 {
+		m.own()
+		return
+	}
+	if m.metas == map_shared_metas() {
+		// an empty map that owns nothing yet: its table and store are made at their final
+		// size, the table's shape stepped as expand() steps it (no entry to rehash)
+		for (u64(n) - 1) * 5 > u64(m.even_index) * 2 {
+			m.even_index = ((m.even_index + 2) << 1) - 2
+			if m.cached_hashbits == 0 {
+				m.shift += max_cached_hashbits
+				m.cached_hashbits = max_cached_hashbits
+			} else {
+				m.cached_hashbits--
+			}
+		}
+		metasize := int(sizeof(u32) * (m.even_index + 2 + m.extra_metas))
+		m.metas = unsafe { &u32(vcalloc_noscan(metasize)) }
+		m.key_values = new_dense_array_cap(m.key_bytes, m.value_bytes, if n > 8 {
+			int(n)
+		} else {
+			8
+		})
+		return
+	}
+	for (u64(n) - 1) * 5 > u64(m.even_index) * 2 {
 		m.expand()
 	}
+	// a deleted slot is not reused: the store's length counts it
+	m.key_values.reserve(int(n) + int(m.key_values.deletes))
 }
 
 // cached_rehashd works like rehash. However, instead of rehashing the
