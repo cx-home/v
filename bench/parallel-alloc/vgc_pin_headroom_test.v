@@ -8,9 +8,9 @@
 // does for VGC_NEXT_GC_MB. Bars:
 //   - gc_pinned_headroom_mb() is 0 while the pacer adapts;
 //   - gc_pin_headroom_mb(24) answers 24 and gc_pinned_headroom_mb() reads 24 back;
-//   - pinned, a churn of 192 MB over a small live set collects about every 24 MB (at most 12
-//     collections), where the adaptive pacing over this live set collects at a 4 MB headroom or
-//     less;
+//   - pinned, a churn of 192 MB over a ~1 MB live set collects about every 24 MB (4 to 12
+//     collections; read 7 at 64 KB and 9 at 4 KB chunks on dev1 arm64), where the adaptive pacing
+//     over this live set collects at a ~2 MB headroom (96-97 collections);
 //   - gc_pin_headroom_mb(0) or a negative value answers 0 and leaves the pin as it was.
 //
 // Run: ./v -gc vgc test bench/parallel-alloc/vgc_pin_headroom_test.v (VGC_NEXT_GC_MB unset)
@@ -18,13 +18,18 @@ module main
 
 import os
 
+// churn allocates `total` bytes in `chunk`s, each escaping into a ring of 16 (a ~1 MB live set
+// at 64 KB): a buffer that never leaves its scope is freed at its end by the RC front and never
+// reaches the pacer (192 MB of such churn read 0 collections, adaptive or pinned; dev1 arm64)
 @[noinline]
 fn churn(total int, chunk int) int {
+	mut ring := [][]u8{len: 16}
 	mut sum := 0
-	for _ in 0 .. total / chunk {
+	for i in 0 .. total / chunk {
 		mut b := []u8{len: chunk}
 		b[chunk - 1] = 1
-		sum += b[chunk - 1]
+		ring[i % 16] = b
+		sum += ring[i % 16][chunk - 1]
 	}
 	return sum
 }
