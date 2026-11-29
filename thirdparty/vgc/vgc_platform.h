@@ -3538,6 +3538,17 @@ static void vgc_gctrace_pace(uint64_t cycle, uint64_t nt, uint64_t acct, uint64_
     vgc__ws(" one="); vgc__wdec(one);
     vgc__ws("\n");
 }
+// VGC_GCTRACE=2 unseen line (cx-examples#249): the bytes the threads had allocated and not yet
+// flushed to heap_live when this collection's stop folded them (the allocation the trigger did
+// not see), the largest one thread held, and the flush threshold the next interval runs with.
+// Stop-safe like the pace line.
+static void vgc_gctrace_unseen(uint64_t cycle, uint64_t kb, uint64_t max_kb, uint64_t flush_kb) {
+    vgc__ws("[gc "); vgc__wdec(cycle);
+    vgc__ws("] unseen KB="); vgc__wdec(kb);
+    vgc__ws(" max="); vgc__wdec(max_kb);
+    vgc__ws("KB flush="); vgc__wdec(flush_kb);
+    vgc__ws("KB\n");
+}
 // VGC_GCTRACE=3 carve line (cx-home/v#58): a request the pool did not serve.
 static void vgc_gctrace_carve(uint64_t cycle, uint64_t npages, uint64_t new_arena, uint64_t arena_idx,
                               uint64_t pool_kb, uint64_t trimmed_kb, uint64_t hot_max, uint64_t cold_max,

@@ -135,6 +135,7 @@ fn C.vgc_captured_regs_contain(val usize) int // #58 forensic: parked-regs searc
 fn C.vgc_slot_is_acked(idx int) int // #58 forensic: is this slot parked in the suspend handler?
 fn C.vgc_gctrace_line(cycle u64, marked u64, goal u64, narenas u64, nspans u64, lthreads u64, headroom_kb u64, pause_us u64, pool_kb u64, trimmed_kb u64, merged_kb u64) // VGC_GCTRACE=1 per-cycle line
 fn C.vgc_gctrace_pace(cycle u64, nt u64, acct u64, prev u64, live u64, one u64) // VGC_GCTRACE=2 pace line, stop-safe
+fn C.vgc_gctrace_unseen(cycle u64, kb u64, max_kb u64, flush_kb u64) // VGC_GCTRACE=2 unseen line, stop-safe
 fn C.vgc_gctrace_gate(cycle u64, probe u64, marked u64, live u64, goal u64) // VGC_GCTRACE=1 grow-gate line (cx-private#1916)
 fn C.vgc_gctrace_carve(cycle u64, npages u64, new_arena u64, arena_idx u64, pool_kb u64, trimmed_kb u64, hot_max u64, cold_max u64, over_max u64, phot u64, pcold u64, ptail u64, fhot u64, fcold u64, ftail u64) // VGC_GCTRACE=3 carve line (cx-home/v#58); the pool and the tails by arena kind at its end
 fn C.vgc_gctrace_split(cycle u64, npages u64, from_pages u64, cap u64, kind u64) // VGC_GCTRACE=3 split line (cx-home/v#58): kind 0 pooled, 1 oversized, 2 stash, 3 a kept run's tail, 4 a plain kept run's tail for a small request
@@ -2946,6 +2947,8 @@ pub fn vgc_init() {
 	vgc_frag_gate_on = vgc_env_pct(c'VGC_FRAG_GATE', vgc_frag_gate_on)
 	// cx-private#2040: VGC_OWNER_STASH=0 pools every recycled span (no hand-back)
 	vgc_owner_stash_on = vgc_env_pct(c'VGC_OWNER_STASH', vgc_owner_stash_on)
+	// cx-examples#249: VGC_ACCT_FLUSH_SLOW=0 keeps the 1 MB flush for threads no stop counted
+	vgc_acct_flush_slow = vgc_env_pct(c'VGC_ACCT_FLUSH_SLOW', vgc_acct_flush_slow)
 	// cx-private#2040: VGC_POOL_BATCH_THREADS=0 keeps the one-thread stash batch at any thread count
 	vgc_tpool_batch_threads = vgc_env_pct(c'VGC_POOL_BATCH_THREADS', vgc_tpool_batch_threads)
 	// https://github.com/cx-home/cx-examples/issues/249: VGC_COLD_SHARED_THREADS = the live mutators from which slow threads share every class span (0: off)
@@ -8137,6 +8140,22 @@ __global vgc_acct_flush_div = u64(16)
 // not that one stream (a daemon's 110 connection threads each held up to 1 MB
 // the pacer never saw: 0 collections against a 256 KB headroom).
 __global vgc_acct_flush_late = u64(1048576)
+// cx-examples#249: many slow threads flush at budget / (2 x live) (vgc_acct_flush_slow_for);
+// VGC_ACCT_FLUSH_SLOW=0 = the head
+__global vgc_acct_flush_slow = u64(1)
+__global vgc_acct_flush_slow_threads = u64(8)
+__global vgc_acct_flush_slow_min = u64(4096)
+// cx-examples#249: the bytes the stop's fold found allocated and not flushed (all threads, and
+// the most one thread held) — the allocation the trigger did not see in the interval the stop
+// ended (VGC_GCTRACE=2's unseen line; vgc_acct_unseen_probe)
+__global vgc_acct_unseen = u64(0)
+__global vgc_acct_unseen_max = u64(0)
+
+// vgc_acct_unseen_probe answers the bytes the last stop's fold found allocated and not flushed,
+// and the most one thread held (vgc_acct_flush_slow_threads_test).
+pub fn vgc_acct_unseen_probe() (u64, u64) {
+	return vgc_acct_unseen, vgc_acct_unseen_max
+}
 // the threads that allocated vgc_acct_flush_min or more between the last two
 // stops (counted at the stop's fold of their deltas)
 __global vgc_acct_threads = int(0)
