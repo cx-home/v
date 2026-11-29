@@ -5680,6 +5680,20 @@ pub fn vgc_one_lift_selftest() u32 {
 	if !l7 {
 		return 7
 	}
+	// the lifted bound's low clamp (vgc_one_lift_lo): half the floor under the small-live
+	// bound, never under the one-thread clamp; the full floor at or over the bound
+	mb := u64(1024 * 1024)
+	if vgc_small_live_bound > 0 {
+		if vgc_one_lift_lo(mb) != vgc_headroom_floor_lo / 2 && vgc_one_lift_lo(mb) != vgc_headroom_floor_lo1 {
+			return 8
+		}
+		if vgc_one_lift_lo(0) < vgc_headroom_floor_lo1 {
+			return 9
+		}
+	}
+	if vgc_one_lift_lo(vgc_small_live_bound) != vgc_headroom_floor_lo || vgc_one_lift_lo(4 * mb) != vgc_headroom_floor_lo {
+		return 10
+	}
 	return 0
 }
 
@@ -5912,13 +5926,16 @@ fn vgc_update_trigger() {
 				live_cap = floor
 			}
 			// https://github.com/cx-home/v/issues/94: a lifted one-thread pacer is bounded
-			// by clamp(vgc_one_lift_pct x marked, vgc_headroom_floor_lo,
+			// by clamp(vgc_one_lift_pct x marked, vgc_one_lift_lo(marked),
 			// vgc_headroom_live_floor), not the quarter: GOGC=200, the bounded carve
-			// allowance of RULING 94-CARVE (b) (vgc_one_lift_pct doc, vgc_d_vgc.c.v)
+			// allowance of RULING 94-CARVE (b) (vgc_one_lift_pct doc, vgc_d_vgc.c.v);
+			// the low clamp is vgc_headroom_floor_lo, half of it under the small-live
+			// bound (https://github.com/cx-home/cx-examples/issues/249, vgc_one_lift_lo)
 			if vgc_one_lifted && one && vgc_one_thread_small(marked) {
 				mut lift := marked * vgc_one_lift_pct / 100
-				if lift < vgc_headroom_floor_lo {
-					lift = vgc_headroom_floor_lo
+				lift_lo := vgc_one_lift_lo(marked)
+				if lift < lift_lo {
+					lift = lift_lo
 				}
 				if lift > vgc_headroom_live_floor {
 					lift = vgc_headroom_live_floor

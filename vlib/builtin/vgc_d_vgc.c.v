@@ -1163,6 +1163,24 @@ fn vgc_several_floor_lo(marked u64, threads int) u64 {
 	return vgc_headroom_floor_lo
 }
 
+// vgc_one_lift_lo answers the low clamp of a lifted one-thread pacer's bound, clamp(vgc_one_lift_pct
+// x marked, lo, vgc_headroom_live_floor) (vgc_one_lift_pct doc): under the small-live bound
+// (vgc_small_live, 2 MB marked) half of vgc_headroom_floor_lo, never under the one-thread clamp
+// lo1, as the several-thread floor's is (vgc_several_floor_lo); a live set at or over the bound
+// keeps the full clamp (https://github.com/cx-home/v/issues/94's put-docs, ~4 MB live, paces as
+// before). https://github.com/cx-home/cx-examples/issues/249: with the full clamp whatever the
+// live set, cx pi-digits 10,000 (interpreted, 0-1 MB marked, its collections over a tenth of its
+// time) rested at 4,096 KB of headroom — 4 x its live set — and read 18.88 MB peak RSS against
+// Python 3.12's 16.36 MB (bar 17.18; dev2 arm64, x3), where the 2 MB clamp read 13.20 MB at
+// 0.74 s for 0.67 s. VGC_SMALL_LIVE_KB=0: the full clamp (the head's pacing).
+fn vgc_one_lift_lo(marked u64) u64 {
+	if vgc_small_live(marked) {
+		half := vgc_headroom_floor_lo / 2
+		return if half < vgc_headroom_floor_lo1 { vgc_headroom_floor_lo1 } else { half }
+	}
+	return vgc_headroom_floor_lo
+}
+
 // The small-live bound (https://github.com/cx-home/cx-examples/issues/249): several
 // allocating threads over a live set under it (2 MB marked by the last collection) pay
 // for their threads in RSS the live set never needed. cx mandelbrot n=2000 [par 4]
@@ -1275,7 +1293,8 @@ __global vgc_one_thread_lift = true
 // RULING (OPERATOR) 94-CARVE (b), 07:45 ET 11-27 (https://github.com/cx-home/v/issues/94): the
 // bounded carve allowance for an expensive one-thread program. A lifted one-thread pacer (above:
 // two readings in a row over the band's tenth) may pace up to vgc_one_lift_pct % of its marked
-// set, clamp(pct x marked, vgc_headroom_floor_lo, vgc_headroom_live_floor) — GOGC=200 by default,
+// set, clamp(pct x marked, vgc_one_lift_lo, vgc_headroom_live_floor) — the low clamp is
+// vgc_headroom_floor_lo, half of it under the small-live bound (vgc_one_lift_lo) — GOGC=200 by default,
 // where the lift's GOGC=100 term left cx's put-docs (~4 MB live) at a 4 MB headroom and 3-7 % more
 // user CPU than VGC_HEADROOM_ADAPTIVE_FLOOR=0 (its 8-32 MB). The band still reaches it only by
 // doubling on readings over a tenth, and a reading under a fiftieth ends the lift; a cheap program
