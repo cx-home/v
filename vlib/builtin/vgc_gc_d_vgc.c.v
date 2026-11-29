@@ -5741,7 +5741,7 @@ pub fn vgc_one_lift_selftest() u32 {
 // ~0.6 MB headroom, and the peak resident memory moved with it (13.6-14.4 MB a run, 16.0-16.2
 // in one run in twelve; Python 3.12 13.41 MB, bar 14.08; dev2 arm64 interpreted).
 fn vgc_acct_flush_slow_for(budget u64, live u64, acct int, cur u64) u64 {
-	if vgc_acct_flush_slow == 0 || live < vgc_acct_flush_slow_threads || acct != 0 || live == 0 {
+	if vgc_acct_flush_slow == 0 || live < vgc_acct_flush_slow_threads || acct > 1 || live == 0 {
 		return cur
 	}
 	mut f := budget / (2 * live)

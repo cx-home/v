@@ -7729,9 +7729,8 @@ __global vgc_cold_shared_threads = u64(8)
 // first interval on the shared spans (vgc_alloc_scale_test: 9.4x a thread alone, bar 2.1).
 @[inline]
 fn vgc_cold_shared(live u32, acct int, prev int, mine u64) bool {
-	_ = mine // the head's answer (the test commit): no thread counted at either stop
-	return vgc_cold_shared_threads != 0 && u64(live) >= vgc_cold_shared_threads && acct == 0
-		&& prev == 0
+	return vgc_cold_shared_threads != 0 && u64(live) >= vgc_cold_shared_threads && acct <= 1
+		&& prev <= 1 && mine < vgc_acct_flush_min
 }
 
 fn vgc_cold_alloc(cache_idx int, span_class int) (voidptr, &VGC_Span) {
