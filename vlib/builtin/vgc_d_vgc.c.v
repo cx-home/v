@@ -2149,6 +2149,18 @@ const vgc_default_cpu_limit_div = u64(4)
 __global vgc_headroom = u64(8) * 1024 * 1024
 __global vgc_headroom_min = u64(8) * 1024 * 1024
 __global vgc_headroom_pinned = false
+
+// vgc_set_gc_percent sets the GOGC term vgc_update_trigger reads (gc_set_percent,
+// VGC_GC_PERCENT) and answers the previous one; 0 or a negative value leaves it and answers it.
+// https://github.com/cx-home/cx-platform-fabric/issues/5: a hosted fabric-serve daemon marks
+// 4-6 MB and paced to twice that with its headroom pinned at 2 MB.
+fn vgc_set_gc_percent(percent int) int {
+	prev := vgc_heap.gc_percent
+	if percent > 0 {
+		vgc_heap.gc_percent = percent
+	}
+	return prev
+}
 // ── VGCG-1 GROW GATE: collect before carving an arena near the goal ─────────
 // An arena is never released, so the arena the heap carves for the LAST
 // stretch of a cycle's growth stays resident for the life of the process —
@@ -2872,6 +2884,11 @@ pub fn vgc_init() {
 	}
 	vgc_heap.gc_enabled = 1
 	vgc_heap.gc_percent = 100
+	// VGC_GC_PERCENT: the GOGC term (gc_set_percent; decimal, > 0)
+	pct_env := C.getenv(c'VGC_GC_PERCENT')
+	if pct_env != unsafe { nil } {
+		vgc_set_gc_percent(int(C.atoll(pct_env)))
+	}
 	mb_env := C.getenv(c'VGC_NEXT_GC_MB')
 	if mb_env != unsafe { nil } {
 		mb := C.atoll(mb_env)
