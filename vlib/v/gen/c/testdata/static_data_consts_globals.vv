@@ -1,0 +1,27 @@
+// vtest vflags: -enable-globals
+// https://github.com/cx-home/cx-core-code/issues/268: a const string literal, a const
+// array of literals and a __global whose value is its type's zero are static C data,
+// written in their definitions: `_vinit` stores nothing for them. cx's kit ran 898
+// string stores, 304 array stores and 374 zero stores in `_vinit` at every start
+// (106 KB of its machine code, seven 16 KB text pages every built program touches).
+@[has_globals]
+module main
+
+const greeting = 'hello'
+const joined = 'con' + 'cat'
+const names = ['a', 'b', 'c']
+const counts = [1, 2, 3]
+
+__global (
+	g_count u64
+	g_ptr   voidptr
+	g_flag  bool
+	g_text  string
+)
+
+fn main() {
+	g_count++
+	g_flag = !g_flag
+	g_text = greeting + joined
+	println('${greeting} ${joined} ${names} ${counts} ${g_count} ${g_ptr == unsafe { nil }} ${g_flag} ${g_text}')
+}

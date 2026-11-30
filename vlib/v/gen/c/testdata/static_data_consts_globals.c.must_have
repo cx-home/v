@@ -1,0 +1,8 @@
+static string _const_main__greeting = _SINIT("hello"); // a string literal: static data
+static string _const_main__joined = _SINIT("concat"); // a string literal: static data
+static Array_string _const_main__names = {.data = _const_main__names__sdata, .offset = 0, .len = 3, .cap = 3, .flags = ArrayFlags__nofree, .element_size = sizeof(string)}; // a const array of literals: static data
+static Array_int _const_main__counts = {.data = _const_main__counts__sdata, .offset = 0, .len = 3, .cap = 3, .flags = ArrayFlags__nofree, .element_size = sizeof(int)}; // a const array of literals: static data
+g_count = 0; // global
+voidptr g_ptr = 0; // global
+g_flag = 0; // global
+string g_text = {.str=(byteptr)"", .is_lit=1}; // global
