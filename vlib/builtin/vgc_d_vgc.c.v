@@ -608,7 +608,7 @@ fn vgc_tpool_batch(npages u32, allocated u64) int {
 	}
 	mut n := one * m
 	if m > 1 && vgc_tpool_batch_budget_div > 0 {
-		n = vgc_tpool_batch_cap(n, one, npages, u64(vgc_small_live_threads_now()), vgc_headroom)
+		n = vgc_tpool_batch_cap(n, one, npages, u64(vgc_stash_threads()), vgc_headroom)
 	}
 	return n
 }
@@ -1224,14 +1224,28 @@ fn vgc_one_lift_lo(marked u64) u64 {
 // answers (cx-private#2040) is a heap of several MB live; a live set at or over the bound
 // keeps both as before. VGC_SMALL_LIVE_KB sets the bound (0: off, the head's pacing).
 __global vgc_small_live_bound = u64(2) * 1024 * 1024
-// Both halves apply to at most this many threads, the larger of the live mutators and
-// the threads that allocated since the last stop (vgc_small_live_threads_now): cx's
+// Both halves apply to at most this many threads: the floor's half to the threads that
+// allocated over the last two stops (vgc_small_live_threads_now), the batch's to the larger of
+// the live mutators and the allocating threads (vgc_tpool_batch_mul): cx's
 // [par 4] counts six (VGC_GCTRACE=2 'pace acct=4-5 live=2-6': the four workers, the
 // interpreter thread and the runtime's), and the stash batch's lock contention grows
 // with the threads (vgc_pool_batch_threads_test's eight, nine live, keep x16).
 const vgc_small_live_threads = 6
 
+// https://github.com/cx-home/cx-platform-fabric/issues/5: the threads that allocated over the last two
+// stops (vgc_acct_threads, vgc_acct_threads_prev), not the live mutators — a server's parked threads
+// allocate nothing, and counting them kept cx fabric-serve (under 1 MB marked, 15 live, a few
+// allocating) at the full 4 MB clamp: 17 MB of peak RSS against 14 with the half clamp. The two-stop
+// window keeps a thread descheduled across one stop counted. The stash batch's multiplier and its
+// headroom bound keep the live count (vgc_stash_threads).
 fn vgc_small_live_threads_now() int {
+	return if vgc_acct_threads > vgc_acct_threads_prev { vgc_acct_threads } else { vgc_acct_threads_prev }
+}
+
+// vgc_stash_threads: the threads that may hold a stash — the larger of the live mutators and the
+// threads that allocated since the last stop (vgc_tpool_batch_mul's count; the headroom bound
+// divides by it, vgc_tpool_batch_cap)
+fn vgc_stash_threads() int {
 	lt := int(C.vgc_atomic_load_u32(&vgc_heap.live_threads))
 	return if lt > vgc_acct_threads { lt } else { vgc_acct_threads }
 }

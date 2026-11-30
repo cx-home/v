@@ -1626,7 +1626,7 @@ pub fn vgc_pool_batch_headroom_selftest() u32 {
 	vgc_heap.heap_marked = 8 * mb
 	vgc_acct_threads = 30
 	vgc_headroom = 8 * mb
-	t := u64(vgc_small_live_threads_now())
+	t := u64(vgc_stash_threads())
 	for np in [u32(1), 2, 3, 4, 10] {
 		n := u64(vgc_tpool_batch(np, 8 * mb))
 		one := if np <= 2 {
