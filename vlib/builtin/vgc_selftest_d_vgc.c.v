@@ -1591,3 +1591,50 @@ pub fn vgc_cold_shared_selftest() u32 {
 	}
 	return 0
 }
+
+// https://github.com/cx-home/cx-platform-fabric/issues/5: a thread-scaled stash batch takes at most
+// its share of the headroom. A server's parked threads count in the batch's thread count (the live
+// mutators), so cx store-serve's 3-7 allocating threads among 27-45 live each took x16 (64 one-page
+// spans a refill) and carved beside them: 44 MB of peak RSS under the fabric rows' 3x1 load against
+// 33 MB with the one-thread batch (VGC_POOL_BATCH_THREADS=0). The bound: t threads' batches together
+// within a quarter of the headroom, never under the one-thread batch; a headroom that holds x16 keeps
+// it. bench/parallel-alloc/vgc_pool_batch_headroom_test.v drives it.
+pub fn vgc_pool_batch_headroom_selftest() u32 {
+	mb := u64(1024 * 1024)
+	saved_marked := vgc_heap.heap_marked
+	saved_acct := vgc_acct_threads
+	saved_hr := vgc_headroom
+	defer {
+		vgc_heap.heap_marked = saved_marked
+		vgc_acct_threads = saved_acct
+		vgc_headroom = saved_hr
+	}
+	// store-serve's shape: 8 MB marked (past the small-live bound), 30 threads, an 8 MB headroom
+	vgc_heap.heap_marked = 8 * mb
+	vgc_acct_threads = 30
+	vgc_headroom = 8 * mb
+	t := u64(vgc_small_live_threads_now())
+	for np in [u32(1), 2, 3, 4, 10] {
+		n := u64(vgc_tpool_batch(np, 8 * mb))
+		one := if np <= 2 {
+			u64(4)
+		} else if np <= 4 {
+			u64(2)
+		} else {
+			u64(1)
+		}
+		if n < one {
+			return 10 + np
+		}
+		if n > one && n * u64(np) * u64(vgc_page_size) * t > vgc_headroom / 4 {
+			return 20 + np
+		}
+	}
+	// a headroom that holds the x16 for eight threads keeps it (cx-private#2040's contention)
+	vgc_acct_threads = 8
+	vgc_headroom = 64 * mb
+	if int(C.vgc_atomic_load_u32(&vgc_heap.live_threads)) <= 8 && vgc_tpool_batch(1, 8 * mb) != 4 * 16 {
+		return 3
+	}
+	return 0
+}
