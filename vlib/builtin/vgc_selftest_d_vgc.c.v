@@ -1389,10 +1389,15 @@ pub fn vgc_small_live_several_selftest() u32 {
 	mb := u64(1024 * 1024)
 	saved_marked := vgc_heap.heap_marked
 	saved_acct := vgc_acct_threads
+	saved_hr := vgc_headroom
 	defer {
 		vgc_heap.heap_marked = saved_marked
 		vgc_acct_threads = saved_acct
+		vgc_headroom = saved_hr
 	}
+	// a headroom that holds the x16 (https://github.com/cx-home/cx-platform-fabric/issues/5: a
+	// scaled batch takes at most its share of the headroom, vgc_pool_batch_headroom_selftest)
+	vgc_headroom = 64 * mb
 	vgc_acct_threads = 4
 	// 1 MB marked, four allocating threads, a thread past the batch threshold: the one-thread four
 	vgc_heap.heap_marked = mb
