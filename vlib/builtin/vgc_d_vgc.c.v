@@ -569,6 +569,7 @@ const vgc_tpool_batch_mul_max = 16
 
 __global vgc_tpool_batch_threads = u64(1)
 __global vgc_tpool_batch_min = u64(1024 * 1024)
+__global vgc_tpool_batch_budget_div = u64(4)
 
 @[inline]
 fn vgc_tpool_batch_mul() int {
@@ -597,13 +598,39 @@ fn vgc_tpool_batch(npages u32, allocated u64) int {
 	// https://github.com/cx-home/cx-examples/issues/249: under the small-live bound the
 	// one-thread four (vgc_small_live; heap_marked is the last collection's, a racy hint)
 	m := if allocated < vgc_tpool_batch_min { 1 } else { vgc_tpool_batch_mul() }
-	if npages <= 2 {
-		return 4 * m
+	one := if npages <= 2 {
+		4
+	} else if npages <= 4 {
+		2
+	} else {
+		1
 	}
-	if npages <= 4 {
-		return 2 * m
+	mut n := one * m
+	if m > 1 && vgc_tpool_batch_budget_div > 0 {
+		n = vgc_tpool_batch_cap(n, one, npages, u64(vgc_small_live_threads_now()), vgc_headroom)
 	}
-	return m
+	return n
+}
+
+// https://github.com/cx-home/cx-platform-fabric/issues/5: a thread-scaled batch takes at most
+// its share of the headroom — the headroom over vgc_tpool_batch_budget_div, over t threads (the
+// live mutators or the threads that allocated, as vgc_tpool_batch_mul counts them), in
+// npages-page spans, never under the one-thread batch. A server's parked threads count in t
+// and keep the x16, so its few allocating threads each took 64 one-page spans a refill and
+// carved beside them: cx store-serve under the fabric rows' 3x1 load (27-45 live threads,
+// 3-7 allocating, an 8 MB headroom) read 44 MB of peak RSS against 33 MB with the
+// one-thread batch. VGC_POOL_BATCH_BUDGET_DIV sets the divisor (0: no bound, the head).
+@[inline]
+fn vgc_tpool_batch_cap(n int, one int, npages u32, t u64, headroom u64) int {
+	if t == 0 || npages == 0 {
+		return n
+	}
+	share := headroom / vgc_tpool_batch_budget_div / t
+	mut c := int(share / (u64(npages) * u64(vgc_page_size)))
+	if c < one {
+		c = one
+	}
+	return if n > c { c } else { n }
 }
 
 // vgc_cache answers slot idx's VGC_Cache (cx-home/v#27). Two dependent loads:
@@ -2959,6 +2986,9 @@ pub fn vgc_init() {
 	vgc_large_free_acct_on = vgc_env_pct(c'VGC_LARGE_FREE_ACCT', vgc_large_free_acct_on)
 	// cx-private#2040: VGC_POOL_BATCH_THREADS=0 keeps the one-thread stash batch at any thread count
 	vgc_tpool_batch_threads = vgc_env_pct(c'VGC_POOL_BATCH_THREADS', vgc_tpool_batch_threads)
+	// https://github.com/cx-home/cx-platform-fabric/issues/5: VGC_POOL_BATCH_BUDGET_DIV=0 lifts the
+	// headroom bound on a thread-scaled stash batch (vgc_tpool_batch_cap)
+	vgc_tpool_batch_budget_div = vgc_env_pct(c'VGC_POOL_BATCH_BUDGET_DIV', vgc_tpool_batch_budget_div)
 	// https://github.com/cx-home/cx-examples/issues/249: VGC_COLD_SHARED_THREADS = the live mutators from which slow threads share every class span (0: off)
 	vgc_cold_shared_threads = vgc_env_pct(c'VGC_COLD_SHARED_THREADS', vgc_cold_shared_threads)
 	// https://github.com/cx-home/cx-examples/issues/249: VGC_BIG_LIVE_PCT = the big-live goal's percent (0: off), VGC_BIG_LIVE_MB its bound
