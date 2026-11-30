@@ -116,8 +116,9 @@ fn (mut g Gen) const_decl(node ast.ConstDecl) {
 					}
 					g.global_const_defs[name] = GlobalConstDef{
 						mod:   field.mod
-						def:   '${g.static_non_parallel}${elem_styp} ${const_name}__sdata[${n}] = {${vals.join(', ')}};\n${g.static_non_parallel}${g.styp(field.typ)} ${const_name}; // a const array of literals: static data'
-						init:  '\t${const_name} = builtin__new_array_static(${n}, sizeof(${elem_styp}), ${const_name}__sdata);'
+						// https://github.com/cx-home/cx-core-code/issues/268: the array value itself is static
+						// too (builtin__new_array_static's fields), so _vinit stores nothing for it.
+						def:   '${g.static_non_parallel}${elem_styp} ${const_name}__sdata[${n}] = {${vals.join(', ')}};\n${g.static_non_parallel}${g.styp(field.typ)} ${const_name} = {.data = ${const_name}__sdata, .offset = 0, .len = ${n}, .cap = ${n}, .flags = ArrayFlags__nofree, .element_size = sizeof(${elem_styp})}; // a const array of literals: static data'
 						order: -1
 					}
 				} else {
@@ -126,13 +127,26 @@ fn (mut g Gen) const_decl(node ast.ConstDecl) {
 				}
 			}
 			ast.StringLiteral {
-				val := g.expr_string(ast.Expr(field.expr))
 				typ := if field.expr.language == .c { 'char*' } else { 'string' }
-				g.global_const_defs[name] = GlobalConstDef{
-					mod:   field.mod
-					def:   '${g.static_non_parallel}${typ} ${const_name}; // a string literal, inited later'
-					init:  '\t${const_name} = ${val};'
-					order: -1
+				if g.pref.ccompiler_type != .msvc {
+					// https://github.com/cx-home/cx-core-code/issues/268: a const string literal is
+					// static C data; _vinit stores nothing for it (898 stores, ~27 KB of its code, in cx's kit).
+					escaped := cescaped_string_literal(cescape_nonascii(util.smart_quote(field.expr.val,
+						field.expr.is_raw)))
+					sval := if field.expr.language == .c { escaped } else { '_SINIT(${escaped})' }
+					g.global_const_defs[name] = GlobalConstDef{
+						mod:   field.mod
+						def:   '${g.static_non_parallel}${typ} ${const_name} = ${sval}; // a string literal: static data'
+						order: -1
+					}
+				} else {
+					val := g.expr_string(ast.Expr(field.expr))
+					g.global_const_defs[name] = GlobalConstDef{
+						mod:   field.mod
+						def:   '${g.static_non_parallel}${typ} ${const_name}; // a string literal, inited later'
+						init:  '\t${const_name} = ${val};'
+						order: -1
+					}
 				}
 			}
 			ast.CallExpr {
@@ -319,11 +333,25 @@ fn (mut g Gen) const_decl_precomputed(mod string, name string, cname string, fie
 			} else {
 				'(${styp})${cescaped_string_literal(escaped_val)}'
 			}
-			g.global_const_defs[util.no_dots(field_name)] = GlobalConstDef{
-				mod:   mod
-				def:   '${g.static_non_parallel}${styp} ${cname}; // str inited later'
-				init:  '\t${cname} = ${init};'
-				order: -1
+			if g.pref.ccompiler_type != .msvc {
+				// https://github.com/cx-home/cx-core-code/issues/268: static data, no store in _vinit.
+				sinit := if typ == ast.string_type {
+					'_SINIT(${cescaped_string_literal(escaped_val)})'
+				} else {
+					'(${styp})${cescaped_string_literal(escaped_val)}'
+				}
+				g.global_const_defs[util.no_dots(field_name)] = GlobalConstDef{
+					mod:   mod
+					def:   '${g.static_non_parallel}${styp} ${cname} = ${sinit}; // str: static data'
+					order: -1
+				}
+			} else {
+				g.global_const_defs[util.no_dots(field_name)] = GlobalConstDef{
+					mod:   mod
+					def:   '${g.static_non_parallel}${styp} ${cname}; // str inited later'
+					init:  '\t${cname} = ${init};'
+					order: -1
+				}
 			}
 			if g.is_autofree {
 				g.cleanups[mod].writeln('\tbuiltin__string_free(&${cname});')
@@ -932,6 +960,16 @@ fn (mut g Gen) global_decl(node ast.GlobalDecl) {
 			default_initializer := g.type_default(field.typ)
 			if default_initializer == '{0}' && should_init {
 				def_builder.write_string(' = {0}')
+			} else if should_init && g.type_default_vars.len == 0
+				&& (default_initializer == '0' || default_initializer == '(string){.str=(byteptr)"", .is_lit=1}') {
+				// https://github.com/cx-home/cx-core-code/issues/268: a scalar, pointer or string
+				// global's zero default is its static definition's, not a `_vinit` store (cx's kit
+				// stored 374 of them: their code and the pages they dirty at every start).
+				def_builder.write_string(if default_initializer == '0' {
+					' = 0'
+				} else {
+					' = {.str=(byteptr)"", .is_lit=1}'
+				})
 			} else if default_initializer == '{E_STRUCT}' && should_init {
 				init = '\tmemcpy(${final_c_name}, (${styp}){${default_initializer}}, sizeof(${styp})); // global 4'
 			} else {
