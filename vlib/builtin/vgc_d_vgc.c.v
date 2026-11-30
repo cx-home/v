@@ -3014,6 +3014,8 @@ pub fn vgc_init() {
 	vgc_acct_flush_slow = vgc_env_pct(c'VGC_ACCT_FLUSH_SLOW', vgc_acct_flush_slow)
 	// cx-examples#249: VGC_LARGE_FREE_POOL=0 leaves a freed large object's span to the sweep
 	vgc_large_free_pool_on = vgc_env_pct(c'VGC_LARGE_FREE_POOL', vgc_large_free_pool_on)
+	// cx-home/v#99: VGC_LARGE_FREE_POOL_BIG=0 leaves a freed span of 16 pages or more to the sweep
+	vgc_large_free_pool_big_on = vgc_env_pct(c'VGC_LARGE_FREE_POOL_BIG', vgc_large_free_pool_big_on)
 	// cx-home/v#96: VGC_LARGE_FREE_ACCT=0 takes an unpooled large free's bytes out of heap_live at the free
 	vgc_large_free_acct_on = vgc_env_pct(c'VGC_LARGE_FREE_ACCT', vgc_large_free_acct_on)
 	// cx-private#2040: VGC_POOL_BATCH_THREADS=0 keeps the one-thread stash batch at any thread count
@@ -5848,6 +5850,14 @@ fn vgc_pool_decommit_run(arena_idx int, start usize, npages u64) {
 // flavor of the arena ratchet ("no pooled span big enough, bump never rewinds")
 // is what killed the marine helm mid-persist in the cx #277 field traces.
 fn vgc_put_free_span(mut span VGC_Span) {
+	vgc_put_free_span_opt(mut span, true)
+}
+
+// vgc_put_free_span_opt is vgc_put_free_span with the neighbour merge optional: merge=false
+// pools a span of the merge floor or more as it is (cx-home/v#99, vgc_large_free_pool — the
+// merge's descriptor retire and page repoint stay the sweep's work under the stop). A later
+// sweep's put of a neighbour still joins it.
+fn vgc_put_free_span_opt(mut span VGC_Span, merge bool) {
 	// cx-home/v#16: the pool is mutated only after the sweep walk's join (the
 	// RULE at vgc_walk_chunk); one atomic load per pooled span, always on.
 	if C.vgc_atomic_load_u32(&vgc_walk_active) != 0 {
@@ -5902,7 +5912,7 @@ fn vgc_put_free_span(mut span VGC_Span) {
 		return
 	}
 	mut cur := unsafe { &VGC_Span(voidptr(&span)) }
-	if npages < u32(vgc_pool_merge_min) {
+	if npages < u32(vgc_pool_merge_min) || !merge {
 		// Size-class span: exact-fit pools serve these with zero churn — merging
 		// them is measured thrash (see vgc_pool_merge_min).
 		vgc_pool_push(mut cur)
@@ -8346,6 +8356,10 @@ __global vgc_large_free_pool_on = u64(1)
 // bytes in heap_live until the sweep (vgc_free); 0 = the head, the free takes them out at once
 // (VGC_LARGE_FREE_ACCT)
 __global vgc_large_free_acct_on = u64(1)
+// cx-home/v#99: a large object of vgc_pool_merge_min pages or more freed explicitly pools its span
+// at the free too, as it is (vgc_large_free_pool); 0 = the head, it waits for the sweep
+// (VGC_LARGE_FREE_POOL_BIG)
+__global vgc_large_free_pool_big_on = u64(1)
 __global vgc_lfree_n = u64(0)
 __global vgc_lfree_bytes = u64(0)
 __global vgc_lfree_pooled = u64(0)
@@ -8835,14 +8849,17 @@ fn vgc_realloc(old_ptr voidptr, new_size usize) voidptr {
 
 // Free is mostly a no-op for GC, but can hint at deallocation
 // vgc_large_free_claims says whether vgc_free pools this span itself once its object is freed
-// (cx-examples#249): a large object's span (one object, class 0) under the pool's merge floor —
-// a span of vgc_pool_merge_min pages or more joins its pooled neighbours when it is pooled, which
-// is the sweep's work — of the ordinary generation, on no central list, freed by a registered
-// thread.
+// (cx-examples#249): a large object's span (one object, class 0) of the ordinary generation, on no
+// central list, freed by a registered thread. Under the pool's merge floor first; a span of
+// vgc_pool_merge_min pages or more too since cx-home/v#99 (vgc_large_free_pool_big_on), pooled as
+// it is — joining its pooled neighbours is the sweep's work — up to vgc_max_pooled_pages (an
+// oversized single-object arena waits for the sweep).
 @[inline]
 fn vgc_large_free_claims(span &VGC_Span) bool {
 	return vgc_large_free_pool_on != 0 && span.class_idx == 0 && span.nelems == 1
-		&& span.npages > 0 && span.npages < u32(vgc_pool_merge_min) && span.on_central == 0
+		&& span.npages > 0 && (span.npages < u32(vgc_pool_merge_min)
+		|| (vgc_large_free_pool_big_on != 0 && span.npages <= u32(vgc_max_pooled_pages)))
+		&& span.on_central == 0
 		&& span.perm == 0 && span.perm_cand == unsafe { nil } && C.vgc_get_cache_idx() >= 0
 }
 
@@ -8876,7 +8893,9 @@ fn vgc_large_free_pool(span &VGC_Span) {
 		C.vgc_mutex_unlock(&vgc_heap.free_spans_lock)
 		return
 	}
-	vgc_put_free_span(mut s) // under the merge floor: no neighbour joins; it drops the claim
+	// under the merge floor no neighbour joins; over it (cx-home/v#99) the span is pooled as it
+	// is — the merge rewrites page_span and retires a descriptor, the sweep's work under the stop
+	vgc_put_free_span_opt(mut s, false) // it drops the claim
 	// This thread's next request of the length takes the span from its own stash, with no
 	// lock and whatever the other threads take meanwhile: a pooled span is another thread's
 	// batch at its next refill (vgc_tpool_batch: up to 16 for a thread past 1 MB), and eight
