@@ -125,6 +125,7 @@ fn C.vgc_trace(ev int, slot int, a u64, b u64)
 fn C.vgc_trace_init()
 fn C.vgc_say(tag u64, v u64) // loud one-line stderr note (used by the span-registry abort)
 fn C.vgc_ull(v u64) u64 // u64 as unsigned long long, the type %llu reads (u64 is unsigned long on LP64 Linux/BSD)
+fn C.vgc_keep_alive(p voidptr) // cx-home/v#97: p is in a register or a stack word up to here (vgc_platform.h)
 fn C.vgc_ra0() voidptr // #58 freering: __builtin_return_address(0) of the calling V fn
 fn C.vgc_ra1() voidptr // #58 freering: one frame up (the codegen free/drop site)
 fn C.vgc_ra2() voidptr // #58 freering: two frames up
@@ -8947,40 +8948,57 @@ fn vgc_free(ptr voidptr) {
 			mut idle := u32(0)
 			claimed = C.vgc_atomic_cas_u32(&span.inflight, &idle, 1)
 		}
+		// cx-home/v#97: the span's fields are read HERE, before the clear. The decrement below
+		// can empty the span, and an empty span no claim holds is the next sweep's to recycle
+		// (vgc_put_free_span: nelems, elem_size, class_idx = 0) and the pool's to hand to another
+		// thread — while this thread, stopped inside this function, comes back to read them.
+		// Read after the decrement, the large-free count was lost (one free in ~16,000 on eight
+		// threads: nelems read 0) and vgc_acct_free took another object's size, or 0, out of
+		// this thread's delta. After the decrement an unclaimed span is not touched again.
+		elem := u64(span.elem_size)
+		large := span.class_idx == 0 && span.nelems == 1
+		span_bytes := u64(span.npages) * u64(vgc_page_size)
+		obj_addr := span.base + usize(obj_idx) * usize(span.elem_size)
 		old := C.vgc_atomic_fetch_and_u8(byte_ptr, ~mask)
 		if (old & mask) == 0 && claimed {
 			C.vgc_atomic_store_u32(&span.inflight, 0) // freed before: not this free's span
 			claimed = false
 		}
 		if (old & mask) != 0 {
-			C.vgc_atomic_sub_u32(&u32(voidptr(&span.alloc_count)), 1)
+			// the hint before the decrement: the slot is free and the count still holds the span
 			unsafe {
 				if obj_idx < span.free_index {
 					span.free_index = obj_idx
 				}
 			}
+			C.vgc_atomic_sub_u32(&u32(voidptr(&span.alloc_count)), 1)
 			// cx-home/v#96: a large object's span the free does not pool stays in use, empty,
 			// until a sweep — its bytes stay resident, so they stay in heap_live (the pacer's
 			// count) until that sweep resets it to the marked bytes. Taken out at the free, a
 			// loop of made-and-freed buffers held heap_live under the goal and no sweep came:
 			// 2,000 x 200 KB carved 324,688 KB (vgc_large_free_reuse_test). A pooled span
 			// (claimed) leaves the count: the next buffer of its length takes it.
-			if claimed || vgc_large_free_acct_on == 0 || span.class_idx != 0 || span.nelems != 1 {
-				vgc_acct_free(u64(span.elem_size))
+			if claimed || vgc_large_free_acct_on == 0 || !large {
+				vgc_acct_free(elem)
 			}
-			if span.class_idx == 0 && span.nelems == 1 {
+			if large {
 				C.vgc_atomic_add_u64(&vgc_lfree_n, 1)
 				C.vgc_atomic_add_u64(&vgc_lfree_total_n, 1)
-				C.vgc_atomic_add_u64(&vgc_lfree_bytes, u64(span.npages) * u64(vgc_page_size))
+				C.vgc_atomic_add_u64(&vgc_lfree_bytes, span_bytes)
 			}
 			$if vgc_freering ? {
-				vgc_freering_record(span.base + usize(obj_idx) * usize(span.elem_size),
-					usize(C.vgc_ra0()), usize(C.vgc_ra1()), usize(C.vgc_ra2()))
+				vgc_freering_record(obj_addr, usize(C.vgc_ra0()), usize(C.vgc_ra1()),
+					usize(C.vgc_ra2()))
 			}
 			if claimed {
-				vgc_large_free_pool(span)
+				vgc_large_free_pool(span) // under its in-flight claim: no sweep recycles it
 			}
 		}
+		// cx-home/v#97: the pointer stays in this frame from the entry until the bit is cleared —
+		// a thread stopped before the clear with the pointer in no register or stack word would
+		// leave the object unmarked: the sweep frees it, the slot goes to another thread, and
+		// the clear above would take that thread's live object's bit.
+		C.vgc_keep_alive(ptr)
 		return
 	}
 	// cx-home/v#16 (fable-v16): a span on a central list is freed with the same
@@ -9000,20 +9018,26 @@ fn vgc_free(ptr voidptr) {
 	$if vgc_birthcheck ? {
 		vgc_bw_check(usize(byte_ptr), mask, 0xc1ea1)
 	}
+	// cx-home/v#97: as above — the fields before the clear, the hint before the decrement, and
+	// nothing of the span after it (a sweep takes an empty span off its central list and
+	// recycles it)
+	elem := u64(span.elem_size)
+	obj_addr := span.base + usize(obj_idx) * usize(span.elem_size)
 	old := C.vgc_atomic_fetch_and_u8(byte_ptr, ~mask)
 	if (old & mask) != 0 {
-		C.vgc_atomic_sub_u32(&u32(voidptr(&span.alloc_count)), 1)
 		unsafe {
 			if obj_idx < span.free_index {
 				span.free_index = obj_idx
 			}
 		}
-		vgc_acct_free(u64(span.elem_size))
+		C.vgc_atomic_sub_u32(&u32(voidptr(&span.alloc_count)), 1)
+		vgc_acct_free(elem)
 		$if vgc_freering ? {
-			vgc_freering_record(span.base + usize(obj_idx) * usize(span.elem_size),
-				usize(C.vgc_ra0()), usize(C.vgc_ra1()), usize(C.vgc_ra2()))
+			vgc_freering_record(obj_addr, usize(C.vgc_ra0()), usize(C.vgc_ra1()),
+			usize(C.vgc_ra2()))
 		}
 	}
+	C.vgc_keep_alive(ptr)
 }
 
 fn vgc_is_allocated(ptr voidptr) u64 {

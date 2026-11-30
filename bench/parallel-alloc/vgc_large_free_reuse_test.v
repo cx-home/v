@@ -95,9 +95,9 @@ fn test_eight_threads_free_and_pool_their_spans() {
 	n1, p1 := vgc_large_free_probe()
 	eprintln('eight threads: ${n1 - n0} large frees, ${p1 - p0} pooled at the free')
 	assert bad == 0
-	// (a free in some thousands finds its buffer's alloc bit already clear and counts nothing,
-	// on the head too — 15,999 of 16,000 in one run in four, dev2 arm64)
-	assert (n1 - n0) * 100 >= u64(8 * rounds) * 99
+	// every free is counted (https://github.com/cx-home/v/issues/97: the count was read from
+	// the span after the decrement that emptied it — vgc_free_swept_span_test)
+	assert n1 - n0 == u64(8 * rounds), '${n1 - n0} of ${8 * rounds} large frees counted'
 	assert (p1 - p0) * 10 >= (n1 - n0) * 9, '${p1 - p0} of ${n1 - n0} frees pooled their span (bar nine in ten)'
 }
 
