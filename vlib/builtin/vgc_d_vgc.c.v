@@ -4404,7 +4404,7 @@ fn vgc_get_free_span(npages u32, kind u8) (&VGC_Span, bool) {
 	if npages == 0 {
 		return unsafe { nil }, false
 	}
-	C.vgc_mutex_lock(&vgc_heap.free_spans_lock)
+	vgc_pool_lock_counted(&vgc_heap.free_spans_lock, 0)
 	span, cold := vgc_get_free_span_locked(npages, vgc_pool_split_cap(npages), kind)
 	C.vgc_mutex_unlock(&vgc_heap.free_spans_lock)
 	return span, cold
@@ -6821,7 +6821,7 @@ fn vgc_span_alloc_once(npages_in u32, floor u32, may_wait bool) (&VGC_Span, bool
 		return recycled, false
 	}
 
-	C.vgc_mutex_lock(&vgc_heap.lock)
+	vgc_pool_lock_counted(&vgc_heap.lock, 1)
 	// Try to find space in existing arenas
 	mut base, mut arena_idx := vgc_arena_tail_take(nbytes, kind)
 	mut new_arena := false
@@ -8365,6 +8365,40 @@ __global vgc_lfree_bytes = u64(0)
 __global vgc_lfree_pooled = u64(0)
 __global vgc_lfree_total_n = u64(0)
 __global vgc_lfree_total_pooled = u64(0)
+
+// cx-home/v#100: the pool lock (free_spans_lock) and the heap lock taken by a request with no
+// stash (over vgc_tpool_max_pages pages): takes, and the takes that found the lock held — split
+// by a collection in flight (gc_phase not off: the collector holds both locks across its cycle)
+// or not (another mutator). [0] pool takes, [1] pool waits beside no collection, [2] pool waits
+// during a collection, [3..5] the same for the heap lock (vgc_large_lock_probe).
+__global vgc_large_lock_n = [6]u64{}
+
+// vgc_pool_lock_counted takes lk (free_spans_lock: which=0; vgc_heap.lock: which=1) as
+// vgc_mutex_lock does, counting the take and whether it had to wait (cx-home/v#100).
+@[inline]
+fn vgc_pool_lock_counted(lk &u32, which int) {
+	C.vgc_atomic_add_u64(&vgc_large_lock_n[which * 3], 1)
+	mut idle := u32(0)
+	if C.vgc_atomic_cas_u32(lk, &idle, 1) {
+		return
+	}
+	if C.vgc_atomic_load_u32(&vgc_heap.gc_phase) != vgc_phase_off {
+		C.vgc_atomic_add_u64(&vgc_large_lock_n[which * 3 + 2], 1)
+	} else {
+		C.vgc_atomic_add_u64(&vgc_large_lock_n[which * 3 + 1], 1)
+	}
+	C.vgc_mutex_lock(lk)
+}
+
+// vgc_large_lock_probe answers the counts of vgc_pool_lock_counted: pool takes, pool waits
+// beside no collection, pool waits during one, and the same three for the heap lock.
+pub fn vgc_large_lock_probe() []u64 {
+	mut r := []u64{cap: 6}
+	for i in 0 .. 6 {
+		r << C.vgc_atomic_load_u64(&vgc_large_lock_n[i])
+	}
+	return r
+}
 
 // vgc_large_free_probe answers the large objects freed explicitly so far and how many of their
 // spans the free pooled itself (vgc_large_free_pool); the rest waited for a sweep
