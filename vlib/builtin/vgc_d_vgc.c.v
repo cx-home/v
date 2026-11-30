@@ -3214,6 +3214,10 @@ pub fn vgc_init() {
 	if pgc_env != unsafe { nil } {
 		vgc_pool_goal_comp = C.atoll(pgc_env) != 0
 	}
+	pcmr_env := C.getenv(c'VGC_POOL_COLD_MERGE_RECUR')
+	if pcmr_env != unsafe { nil } {
+		vgc_pool_cold_merge_recur = C.atoll(pcmr_env) != 0
+	}
 	vgc_test_pool_arrive = C.getenv(c'VGC_TEST_POOL_ARRIVE') != unsafe { nil }
 	tah_env := C.getenv(c'VGC_TEST_ARENA_HINT')
 	if tah_env != unsafe { nil } {
@@ -5974,12 +5978,29 @@ fn vgc_put_free_span(mut span VGC_Span) {
 // vgc_pool_states_meet says whether the pooled neighbour nb can join the run
 // cur being freed: equal decommit states as before, or a cold neighbour
 // beside a hot run of vgc_pool_cold_merge_min pages or more, which
-// vgc_pool_go_cold_for returns to the OS before the merge (cx-home/v#58).
+// vgc_pool_go_cold_for returns to the OS before the merge (cx-home/v#58) —
+// unless the hot run's own size recurs (cx-home/v#98, vgc_large_recurs_between
+// at its size, exactly or through its granule block): the next request of
+// that size takes it in place, hot. Sent cold to join the neighbour, it was
+// faulted in again by that request, and the request's cold pop compensated
+// as much of the hot pool (vgc_span_recycled_ready), which made more cold
+// neighbours for the next sweep: reverse-complement's streaming port (1 MiB
+// chunks held, five ~1 MiB transients a chunk, spans of 126 / 128 / 129
+// pages) faulted ~1,000 MB in again of the 1,500 MB it allocates on
+// 726b0fcd74 — the sweep's merge decommitted 388 MB of freshly freed spans
+// and 81,130 of the 102,067 cold pages popped were splits of the merged cold
+// runs (dev2 arm64); kept hot, ~540 MB with the peak unchanged
+// (vgc_large_recur_hot_test.v). VGC_POOL_COLD_MERGE_RECUR=1 is the head.
 @[inline]
 fn vgc_pool_states_meet(nb &VGC_Span, cur &VGC_Span) bool {
 	return nb.decommitted == cur.decommitted
-		|| (nb.decommitted && !cur.decommitted && cur.npages >= u32(vgc_pool_cold_merge_min))
+		|| (nb.decommitted && !cur.decommitted && cur.npages >= u32(vgc_pool_cold_merge_min)
+		&& (vgc_pool_cold_merge_recur || !vgc_large_recurs_between(cur.npages - 1, cur.npages)))
 }
+
+// VGC_POOL_COLD_MERGE_RECUR=1: a freed hot run of a recurring size joins a
+// cold neighbour as before cx-home/v#98 (the head).
+__global vgc_pool_cold_merge_recur = false
 
 // vgc_pool_go_cold_for returns the hot run cur to the OS when the neighbour
 // it is about to absorb is cold, so the merged region is one cold run (its
