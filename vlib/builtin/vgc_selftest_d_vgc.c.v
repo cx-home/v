@@ -1651,3 +1651,44 @@ pub fn vgc_pool_batch_headroom_selftest() u32 {
 	}
 	return 0
 }
+
+// https://github.com/cx-home/cx-platform-fabric/issues/5: the small-live floor counts the threads that
+// allocate, not the parked ones. cx fabric-serve under the fabric rows' 3x1 load marks under 1 MB with
+// 15 live threads, a few of them allocating; the small-live rule (at most vgc_small_live_threads, the
+// larger of the live mutators and the allocating ones) read 15 and kept the full 4 MB low clamp: a
+// 4 MB goal for nothing live, fabric-serve 17 MB of peak RSS against 14 with the half clamp
+// (VGC_HEADROOM_FLOOR_LO_MB=2, dev2 arm64, kit cx-f5j-P-8319cac with the one-thread stash batch). The
+// case: 1 MB marked, 16 live threads, three of them allocated over the last two stops — the half clamp.
+// bench/parallel-alloc/vgc_small_live_parked_test.v drives it.
+pub fn vgc_small_live_parked_selftest() u32 {
+	mb := u64(1024 * 1024)
+	saved_marked := vgc_heap.heap_marked
+	saved_acct := vgc_acct_threads
+	saved_prev := vgc_acct_threads_prev
+	saved_live := C.vgc_atomic_load_u32(&vgc_heap.live_threads)
+	defer {
+		vgc_heap.heap_marked = saved_marked
+		vgc_acct_threads = saved_acct
+		vgc_acct_threads_prev = saved_prev
+		C.vgc_atomic_store_u32(&vgc_heap.live_threads, saved_live)
+	}
+	vgc_heap.heap_marked = mb
+	vgc_acct_threads = 3
+	vgc_acct_threads_prev = 3
+	C.vgc_atomic_store_u32(&vgc_heap.live_threads, 16)
+	if vgc_several_floor_lo(mb, vgc_small_live_threads_now()) != vgc_several_floor_lo(mb, 3) {
+		return 1
+	}
+	// seven threads allocating: past vgc_small_live_threads, the full clamp, as before
+	vgc_acct_threads = 7
+	if vgc_several_floor_lo(mb, vgc_small_live_threads_now()) != vgc_headroom_floor_lo {
+		return 2
+	}
+	// the stash batch's thread-scaled multiplier still counts the live mutators (cx-private#2040)
+	vgc_acct_threads = 3
+	vgc_heap.heap_marked = 8 * mb
+	if vgc_tpool_batch_mul() != 16 {
+		return 3
+	}
+	return 0
+}
