@@ -11,9 +11,11 @@
 //
 // POSIX targets only. The wasm32 build never imports it (its one importer is a
 // `_notd_wasm32_emcc.v` file), so the wasm linker sees no libssh2 symbol.
+@[has_globals]
 module ssh2
 
 import net.mbedtls
+import sync.stdatomic
 import crypto.rand
 import encoding.base64
 import crypto.ed25519
@@ -229,17 +231,42 @@ mut:
 }
 
 fn init() {
-	// libssh2_init seeds the backend's global DRBG from mbedtls' entropy
-	// source; it is idempotent and must run before any session exists.
-	C.libssh2_init(0)
 	_ = mbedtls.new_sslcerts
 }
+
+// ssh2_inited: 0 before libssh2_init, 1 while one thread runs it, 2 after.
+__global ssh2_inited = u64(0)
+
+// ssh2_init_once runs libssh2_init (it seeds the backend's global DRBG from
+// mbedtls' entropy source, and must run before any session exists) once, at
+// the first session — not in every program that links this module: as a module
+// init() it ran at the start of every cx build --native executable, an entropy
+// read, SHA-512 and AES key schedule before main
+// (https://github.com/cx-home/cx-core-code/issues/268). A second thread asking
+// while the first runs it waits for it.
+fn ssh2_init_once() {
+	if stdatomic.load_u64(&ssh2_inited) == 2 {
+		return
+	}
+	mut expected := u64(0)
+	if C.atomic_compare_exchange_strong_u64(&ssh2_inited, &expected, 1) {
+		C.libssh2_init(0)
+		stdatomic.store_u64(&ssh2_inited, 2)
+		return
+	}
+	for stdatomic.load_u64(&ssh2_inited) != 2 {
+		C.sched_yield()
+	}
+}
+
+fn C.sched_yield() int
 
 // new_session — a blocking session with a per-operation timeout in
 // milliseconds (0 = none). The timeout bounds every blocking read and write
 // libssh2 performs, which is what lets a caller put a floor under an
 // operation that stops making progress.
 pub fn new_session(timeout_ms int) !&Session {
+	ssh2_init_once()
 	p := C.libssh2_session_init_ex(unsafe { nil }, unsafe { nil }, unsafe { nil }, unsafe { nil })
 	if isnil(p) {
 		return Ssh2Error{
