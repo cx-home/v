@@ -38,12 +38,14 @@ fn churn(total int, chunk int) int {
 	return sum
 }
 
-// hold makes a live set of `mb` MB in 64 KB buffers
+// hold makes a live set of `mb` MB in 256-byte buffers: small objects, paced at the GOGC term
+// (a large pointer-free span counts at vgc_large_noscan_pct instead — with a 16 MB live set of
+// 64 KB buffers the goal was marked + 4 MB at 100 and at 25 alike, 59 collections each, x86)
 @[noinline]
 fn hold(mb int) [][]u8 {
-	mut keep := [][]u8{cap: mb * 16}
-	for _ in 0 .. mb * 16 {
-		mut b := []u8{len: 64 * 1024}
+	mut keep := [][]u8{cap: mb * 4096}
+	for _ in 0 .. mb * 4096 {
+		mut b := []u8{len: 256}
 		b[0] = 1
 		keep << b
 	}
@@ -77,7 +79,7 @@ fn test_a_program_sets_its_gogc_term_through_the_public_call() {
 	assert gc_set_percent(0) == 25
 	assert gc_set_percent(-4) == 25
 	assert gc_gc_percent() == 25, 'a zero or negative value leaves the term'
-	assert keep.len == 256 && keep[255][0] == 1
+	assert keep.len == 65536 && keep[65535][0] == 1
 }
 
 fn test_vgc_gc_percent_at_start() {
