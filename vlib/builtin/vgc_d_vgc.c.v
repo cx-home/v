@@ -2228,6 +2228,18 @@ fn vgc_pin_headroom(bytes u64) {
 	vgc_headroom_pinned = true
 }
 
+// vgc_set_gc_percent sets the GOGC term vgc_update_trigger reads (gc_set_percent,
+// VGC_GC_PERCENT) and answers the previous one; 0 or a negative value leaves it and answers it.
+// https://github.com/cx-home/cx-platform-fabric/issues/5: a hosted fabric-serve daemon marks
+// 4-6 MB and paced to twice that with its headroom pinned at 2 MB.
+fn vgc_set_gc_percent(percent int) int {
+	prev := vgc_heap.gc_percent
+	if percent > 0 {
+		vgc_heap.gc_percent = percent
+	}
+	return prev
+}
+
 // vgc_pinned_headroom_mb answers the pinned headroom in MB, 0 while the pacer adapts.
 fn vgc_pinned_headroom_mb() int {
 	if vgc_headroom_pinned {
@@ -2958,6 +2970,11 @@ pub fn vgc_init() {
 	}
 	vgc_heap.gc_enabled = 1
 	vgc_heap.gc_percent = 100
+	// VGC_GC_PERCENT: the GOGC term (gc_set_percent; decimal, > 0)
+	pct_env := C.getenv(c'VGC_GC_PERCENT')
+	if pct_env != unsafe { nil } {
+		vgc_set_gc_percent(int(C.atoll(pct_env)))
+	}
 	mb_env := C.getenv(c'VGC_NEXT_GC_MB')
 	if mb_env != unsafe { nil } {
 		mb := C.atoll(mb_env)

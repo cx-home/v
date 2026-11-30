@@ -703,6 +703,32 @@ pub fn gc_pin_headroom_mb(mb int) int {
 	}
 }
 
+// gc_set_percent sets the collector's GOGC term — the next goal is the marked set plus the larger
+// of the headroom and marked x `percent` / 100 — as Go's debug.SetGCPercent, or VGC_GC_PERCENT at
+// start, and answers the previous term. Several allocating threads pace at Go's 100 (one thread at
+// vgc_one_thread_pct); a daemon whose live set is small and whose memory is its bar lowers it:
+// cx fabric-serve hosting its store daemon marks 4-6 MB and paced to twice that
+// (https://github.com/cx-home/cx-platform-fabric/issues/5). The term takes effect at the next
+// collection's trigger. 0 or a negative value leaves the term and answers it; 0 with no collector
+// that paces.
+pub fn gc_set_percent(percent int) int {
+	$if vgc ? {
+		return vgc_set_gc_percent(percent)
+	} $else {
+		return 0
+	}
+}
+
+// gc_gc_percent answers the collector's GOGC term (100 unless gc_set_percent or VGC_GC_PERCENT
+// set it); 0 with no collector that paces.
+pub fn gc_gc_percent() int {
+	$if vgc ? {
+		return vgc_heap.gc_percent
+	} $else {
+		return 0
+	}
+}
+
 // gc_pinned_headroom_mb answers the headroom the collector's pacer is pinned at, in MB (by
 // gc_pin_headroom_mb or VGC_NEXT_GC_MB); 0 while it adapts, or with no collector that paces.
 pub fn gc_pinned_headroom_mb() int {
