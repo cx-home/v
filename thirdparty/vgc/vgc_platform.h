@@ -1785,6 +1785,29 @@ static inline void vgc_clear_dead_stack(uintptr_t limit_lo, uintptr_t limit_hi) 
     if (limit_lo < limit_hi && (sp < limit_lo + 8 * VGC_DEAD_STACK_BYTES || sp > limit_hi)) return;
     vgc_zero_dead_stack();
 }
+// cx-home/v#102: the clear above runs in the frame of the collection's entry
+// (gc_collect, vgc_force_collect), which is laid before it: a slot that frame
+// reserves and writes only after the collection kept a dropped block a sibling
+// call left at that depth (vgc_force_collect's fp-0x10 under clang -O0 without
+// -d vgc_concurrent: vgc_const_word_test's 4 MB carve). vgc_clear_caller_dead_stack
+// is what an entry calls FIRST, from a frame with no locals of its own: its own
+// frame is the zeroed array, declared first so it reaches up to the frame
+// record, laid directly under the caller's frame — so the entry's body,
+// called next from the same frame, lands on zeroed stack. The guard is
+// vgc_clear_dead_stack's (the thread's known stack lacks the room, or the SP
+// is off it), read from the thread's own bounds: no argument, so the caller
+// keeps no local to compute one.
+#if defined(_MSC_VER) && !defined(__clang__)
+  __declspec(noinline) static void vgc_clear_caller_dead_stack(void) {
+#else
+  VGC_NO_ASAN __attribute__((noinline)) static void vgc_clear_caller_dead_stack(void) {
+#endif
+    volatile uintptr_t pad[VGC_DEAD_STACK_BYTES / sizeof(uintptr_t)];
+    uintptr_t lo = 0, hi = 0;
+    uintptr_t sp = vgc_real_sp();
+    if (vgc_get_stack_bounds(&lo, &hi) && lo < hi && (sp < lo + 8 * VGC_DEAD_STACK_BYTES || sp > hi)) return;
+    for (size_t i = 0; i < VGC_DEAD_STACK_BYTES / sizeof(uintptr_t); i++) pad[i] = 0;
+}
 
 // ── Waiting out a stop-the-world (cx-private#1893) ─────────────────────────
 // A mutator parked at a safepoint used to spin on gc_stop_flag with the CPU's

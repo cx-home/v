@@ -117,6 +117,7 @@ fn C.vgc_run_gc_spilled(range_lo &usize, range_hi &usize, spill_hi &usize, stack
 fn C.vgc_preheap_guard_once() // cx-home/v#90: guard the free pages the thread's pre-heap words name, before the heap's first mapping
 fn C.vgc_preheap_guarded() int
 fn C.vgc_clear_dead_stack(limit_lo usize, limit_hi usize) // cx-home/v#51: zero the dead stack below the caller
+fn C.vgc_clear_caller_dead_stack() // cx-home/v#102: the same, called first from an entry frame with no locals
 fn C.vgc_num_cpus() int
 fn C.vgc_phys_mem() u64 // physical RAM in bytes; 0 = unknown (cx #282 default ceiling)
 
@@ -8284,7 +8285,22 @@ fn vgc_malloc_typed_opts(n usize, ptrmap u64, ptr_words u8, zero_fill bool) void
 // regs, e.g. the `last` local) are scanned. If a collection is already running,
 // vgc_gc_start's phase CAS makes this a no-op; the caller's retry loop then either
 // benefits from that concurrent cycle or forces another.
+//
+// cx-home/v#102: this frame has no locals — it is the frame record alone. The
+// dead stack under it is zeroed first (vgc_clear_caller_dead_stack), and the
+// collection's entry proper (vgc_force_collect_body, whose frame holds the
+// cache index and the trampoline's arguments) is laid on that zeroed stack: a
+// slot the body reserves and writes only after the collection reads zero, not
+// a dropped block a returned call left at this depth (it kept
+// vgc_const_word_test's 4 MB carve without -d vgc_concurrent:
+// vgc_force_collect_frame_test).
 fn vgc_force_collect() {
+	C.vgc_clear_caller_dead_stack()
+	vgc_force_collect_body()
+}
+
+@[noinline]
+fn vgc_force_collect_body() {
 	// an explicit collection is a full cycle (cx-home/v#56 step 2); beside a
 	// cycle in flight the flag holds for the next one
 	C.vgc_atomic_store_u32(&vgc_force_full, 1)

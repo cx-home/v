@@ -57,12 +57,10 @@ pub fn gc_disable() {}
 pub fn gc_collect() {
 	$if vgc ? {
 		// cx-home/v#51: the collection's frames under this one land on zeroed
-		// stack, not on what a returned call left there
-		ci := C.vgc_get_cache_idx()
-		if ci >= 0 {
-			unsafe { C.vgc_clear_dead_stack(vgc_cache(ci).stack_limit_lo,
-				vgc_cache(ci).stack_limit_hi) }
-		}
+		// stack, not on what a returned call left there. cx-home/v#102: cleared
+		// first, from this frame with no locals of its own (a local computing
+		// the bounds reserved a slot here that the clear could not reach).
+		C.vgc_clear_caller_dead_stack()
 		vgc_force_collect_release_os()
 	}
 }
