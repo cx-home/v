@@ -3224,6 +3224,17 @@ pub fn vgc_init() {
 	if pcmr_env != unsafe { nil } {
 		vgc_pool_cold_merge_recur = C.atoll(pcmr_env) != 0
 	}
+	hrs_env := C.getenv(c'VGC_HOT_RUN_SPLIT')
+	if hrs_env != unsafe { nil } {
+		vgc_hot_run_split = C.atoll(hrs_env) != 0
+	}
+	pti_env := C.getenv(c'VGC_POOL_TRIM_IDLE_MS')
+	if pti_env != unsafe { nil } {
+		ptv := C.atoll(pti_env)
+		if ptv >= 0 {
+			vgc_pool_trim_idle_ns = u64(ptv) * 1_000_000
+		}
+	}
 	vgc_test_pool_arrive = C.getenv(c'VGC_TEST_POOL_ARRIVE') != unsafe { nil }
 	tah_env := C.getenv(c'VGC_TEST_ARENA_HINT')
 	if tah_env != unsafe { nil } {
@@ -5000,11 +5011,28 @@ fn vgc_pool_split_cap(npages u32) u32 {
 // requests split the frames first — the best fit is the smallest span —
 // while larger runs sat pooled, 196 MB at the third cut's sixth carve (the H
 // row, 9 arenas; vgc_kept_frame_passed_over_test.v).
+__global vgc_hot_run_split = true
+
 fn vgc_pool_keeps_whole(cand &VGC_Span, n u32, npages u32, cap u32) bool {
 	if !cand.large_born {
 		return false
 	}
 	if cap != 0 && n > cap {
+		// cx-home/cx-private#2052 (reverse-complement): a HOT run past the cap is
+		// split by a large request when no recurring size the request would
+		// break fits it. Kept whole, the request carves from the tail and the
+		// carve's compensation (vgc_pool_compensate) returns as many of the
+		// run's pages to the OS at once: the committed footprint is the same
+		// either way, and the carve pays a page fault for every hardware page
+		// the run would have served without one — a program that drops a
+		// sequence held as 1 MiB chunks and reads the next faulted in every
+		// page twice over (vgc_hot_run_reuse_test.v). A cold run is kept as
+		// before (a pop of it faults as a carve does), and so is a run a
+		// recurring size still fits (the writer's frames, cx-home/v#58).
+		if vgc_hot_run_split && !cand.decommitted && npages >= u32(vgc_pool_merge_min)
+			&& !vgc_large_recurs_between(npages + u32(vgc_pool_merge_min), n) {
+			return false
+		}
 		return true
 	}
 	// the span's own size recurs (s = n), or a recurring size the request
@@ -5465,7 +5493,44 @@ const vgc_pool_trim_age = u32(2)
 const vgc_pool_trim_max_decommits = 128
 const vgc_pool_trim_max_examined = 2048
 
+// cx-home/cx-private#2052 (reverse-complement): the age gate counts cycles,
+// and after a program drops most of its heap the pacer's goal falls with the
+// live set, so the next cycles are a few MB of allocation apart — two of them
+// passed in ~10 ms while the program was reading its next sequence into the
+// pool, and the trim returned 34 of the 56 MB (then 72 of 81 MB) the program
+// wrote again within the next 50 ms, a page fault for each hardware page.
+// A span is trimmed for its age only once it has also sat pooled for
+// vgc_pool_trim_idle_ns of wall time (100 ms; VGC_POOL_TRIM_IDLE_MS sets it,
+// 0 = the cycle count alone, as before): the sweep that ends each cycle
+// stamps its time (vgc_pool_trim_stamp, a ring of the last 64), and a span of
+// pool generation g was pooled no later than the sweep of cycle g + 1 — so the
+// time since that sweep never overstates how long it sat. The trim past the
+// goal (an idle oversized span), the carve's compensation and an explicit
+// collection's trim (vgc_pool_trim_all) take no gate: a carve does not grow
+// the committed footprint beside a hot pool, with or without it.
+__global vgc_pool_trim_idle_ns = u64(100_000_000)
+__global vgc_pool_trim_ns = [64]u64{}
+
+// stamps the running sweep's time; answers it. STW sweep context.
+fn vgc_pool_trim_stamp() u64 {
+	now := C.vgc_now_ns()
+	vgc_pool_trim_ns[u32(vgc_heap.gc_cycle) & 63] = now
+	return now
+}
+
+// whether a span of pool generation gen, old enough by the cycle count at
+// cycle cyc, has also sat pooled for the idle time at now
+@[inline]
+fn vgc_pool_trim_idle(cyc u32, gen u32, now u64) bool {
+	if vgc_pool_trim_idle_ns == 0 || cyc - gen >= 64 {
+		return true
+	}
+	t := vgc_pool_trim_ns[(gen + 1) & 63]
+	return now >= t && now - t >= vgc_pool_trim_idle_ns
+}
+
 fn vgc_pool_trim() {
+	now := vgc_pool_trim_stamp()
 	if vgc_heap.pool_bytes == 0 {
 		return
 	}
@@ -5486,7 +5551,8 @@ fn vgc_pool_trim() {
 		&& examined < vgc_pool_trim_max_examined {
 		examined++
 		nxt := o.next // capture: a decommit re-pushes o at the list head
-		if !o.decommitted && (over_goal || cyc - o.pool_gen >= vgc_pool_trim_age) {
+		if !o.decommitted && (over_goal || (cyc - o.pool_gen >= vgc_pool_trim_age
+			&& vgc_pool_trim_idle(cyc, o.pool_gen, now))) {
 			vgc_pool_trim_decommit(mut o)
 			decommits++
 		}
@@ -5506,7 +5572,7 @@ fn vgc_pool_trim() {
 		for s != unsafe { nil } && decommits < vgc_pool_trim_max_decommits
 			&& examined < vgc_pool_trim_max_examined {
 			examined++
-			if cyc - s.pool_gen >= vgc_pool_trim_age {
+			if cyc - s.pool_gen >= vgc_pool_trim_age && vgc_pool_trim_idle(cyc, s.pool_gen, now) {
 				prv := s.prev
 				vgc_pool_trim_decommit(mut s)
 				decommits++
@@ -5532,6 +5598,7 @@ fn vgc_pool_trim() {
 // back NOW, and pays the recommit faults if allocation resumes. Same locking
 // contract as vgc_pool_trim (STW sweep, central locks held).
 fn vgc_pool_trim_all() {
+	vgc_pool_trim_stamp()
 	if vgc_heap.pool_bytes == 0 {
 		return
 	}
