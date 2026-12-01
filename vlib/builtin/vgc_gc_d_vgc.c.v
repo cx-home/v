@@ -6169,6 +6169,9 @@ fn vgc_update_trigger() {
 		extra = vgc_headroom
 	}
 	extra = vgc_big_live_extra(extra, marked, vgc_scale_last, one)
+	// a program's floor under the goal (gc_set_goal_floor_mb,
+	// https://github.com/cx-home/cx-core-code/issues/324): over the terms above, under the clamps below
+	extra = vgc_goal_floor_extra(extra, marked, vgc_goal_floor_bytes)
 	mut goal := marked + extra
 	// the grow gate's credit (cx-private#1916, vgc_d_vgc.c.v)
 	vgc_grow_gate_credit += vgc_grow_gate_rate_pct * 10
@@ -6266,6 +6269,7 @@ fn vgc_update_trigger() {
 		if share < hr_min {
 			share = hr_min
 		}
+		share = vgc_goal_floor_extra(share, marked, vgc_goal_floor_bytes)
 		if marked + share < goal {
 			goal = marked + share
 		}

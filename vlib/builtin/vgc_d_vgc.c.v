@@ -2259,6 +2259,32 @@ fn vgc_set_gc_percent(percent int) int {
 	return prev
 }
 
+// vgc_goal_floor_bytes is a floor under the pacer's goal (the marked set plus its extra) and under
+// a minor's trigger, while a program asks for one (gc_set_goal_floor_mb); 0: none, the pacing as
+// it adapts. Unlike the pin (vgc_pin_headroom, for the life of the process) it is taken back: cx's
+// columnar bulk session sets it at its first put-docs call and its close clears it
+// (https://github.com/cx-home/cx-core-code/issues/324: the calls allocate the same bytes for a
+// cx build --native program's rows and the walker's, but the native process marks 5-45 MB inside
+// them and the walker's 45-80 MB, so at the same GOGC term it collected ~1.8x as often).
+__global vgc_goal_floor_bytes = u64(0)
+
+// vgc_set_goal_floor sets the floor (0 clears it) and answers the previous one.
+fn vgc_set_goal_floor(bytes u64) u64 {
+	prev := vgc_goal_floor_bytes
+	vgc_goal_floor_bytes = bytes
+	return prev
+}
+
+// vgc_goal_floor_extra answers the growth the next collection waits for over a marked set of
+// `marked` bytes: `extra`, or what brings the goal up to `floor` when marked + extra is under it.
+@[inline]
+fn vgc_goal_floor_extra(extra u64, marked u64, floor u64) u64 {
+	if floor > marked && extra < floor - marked {
+		return floor - marked
+	}
+	return extra
+}
+
 // vgc_pinned_headroom_mb answers the pinned headroom in MB, 0 while the pacer adapts.
 fn vgc_pinned_headroom_mb() int {
 	if vgc_headroom_pinned {
