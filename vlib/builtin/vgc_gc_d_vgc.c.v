@@ -5700,6 +5700,23 @@ pub fn vgc_climb_selftest() u32 {
 	if vgc_climb_hr(600 * mb, 512 * mb, true) != 600 * mb {
 		return 7 // never raises past hr; the clamp below lowers it
 	}
+	// https://github.com/cx-home/v/issues/101: the program kept a quarter of the cores busy over
+	// the interval (ns of process CPU against ns of wall x cores)
+	ms := u64(1000 * 1000)
+	if !vgc_climb_busy_enough(28 * 10 * ms, 10 * ms, 28, true)
+		|| !vgc_climb_busy_enough(7 * 10 * ms, 10 * ms, 28, true) {
+		return 8 // every core, and exactly a quarter of them: busy
+	}
+	if vgc_climb_busy_enough(2 * 10 * ms, 10 * ms, 28, true)
+		|| vgc_climb_busy_enough(6 * 10 * ms, 10 * ms, 28, true) {
+		return 9 // 64 sleeping writers' 2 cores' worth, and just under a quarter: the doubling
+	}
+	if !vgc_climb_busy_enough(2 * 10 * ms, 10 * ms, 28, false) {
+		return 10 // VGC_CLIMB_BUSY=0: the thread count alone
+	}
+	if !vgc_climb_busy_enough(0, 10 * ms, 28, true) || !vgc_climb_busy_enough(5 * ms, 0, 28, true) {
+		return 11 // the process clock not read, or no interval measured: as before
+	}
 	return 0
 }
 
