@@ -3214,7 +3214,14 @@ pub fn vgc_init() {
 	}
 	pcu_env := C.getenv(c'VGC_POOL_COMP_UNLOCKED')
 	if pcu_env != unsafe { nil } {
-		vgc_pool_comp_unlocked = if C.atoll(pcu_env) != 0 { u64(1) } else { u64(0) }
+		pcu := C.atoll(pcu_env)
+		vgc_pool_comp_unlocked = if pcu >= 2 {
+			u64(2)
+		} else if pcu == 1 {
+			u64(1)
+		} else {
+			u64(0)
+		}
 	}
 	pgc_env := C.getenv(c'VGC_POOL_GOAL_COMP')
 	if pgc_env != unsafe { nil } {
@@ -5741,6 +5748,10 @@ fn vgc_committed_above_goal() bool {
 // pool mutation holds and the collector holds across its cycle, so the pool
 // is exclusive while it runs.
 fn vgc_pool_compensate(nbytes u64) {
+	if vgc_pool_comp_unlocked >= 2 {
+		vgc_pool_compensate_unlocked_walk(nbytes)
+		return
+	}
 	C.vgc_mutex_lock(&vgc_heap.free_spans_lock)
 	if vgc_heap.pool_bytes < vgc_compensate_min_run * u64(vgc_page_size) {
 		C.vgc_mutex_unlock(&vgc_heap.free_spans_lock)
@@ -5774,7 +5785,7 @@ fn vgc_pool_compensate(nbytes u64) {
 	for done < nbytes && vgc_compensate_cursor_arena < vgc_heap.narenas
 		&& runs.n < vgc_comp_runs_max {
 		took, next, finished := vgc_pool_compensate_arena(vgc_compensate_cursor_arena,
-			vgc_compensate_cursor_page, nbytes - done, mut runs)
+			vgc_compensate_cursor_page, nbytes - done, mut runs, true)
 		done += took
 		if finished {
 			vgc_compensate_cursor_arena++
@@ -5789,6 +5800,113 @@ fn vgc_pool_compensate(nbytes u64) {
 	if runs.n > 0 {
 		vgc_pool_comp_finish(runs)
 	}
+}
+
+// vgc_pool_compensate_unlocked_walk is vgc_pool_compensate with its page-map walk off the pool
+// lock (cx-home/v#100, the default; VGC_POOL_COMP_UNLOCKED=1 walks under the lock). The walk —
+// in https://github.com/cx-home/cx-core-code/issues/309's q01 profile 40 of the compensation's
+// 47 thread-samples under the lock, its mmap 7 — reads the page map with no lock: page_span slots
+// are read atomically, and a descriptor is never unmapped (vgc_retire_span_desc zeroes it and it
+// is recycled), so a stale read is a wrong answer, never a fault. Under the lock, the idle
+// oversized spans go first as before; then every run the walk found is checked again
+// (vgc_pool_run_still_hot: each span still a hot pooled head inside the run) and detached, or
+// dropped when it changed meanwhile; the cursor moves to where the walk stopped (to the start
+// when a collection began a new cycle meanwhile). The detached runs are decommitted after the
+// lock (vgc_pool_comp_finish), as with VGC_POOL_COMP_UNLOCKED=1.
+fn vgc_pool_compensate_unlocked_walk(nbytes u64) {
+	if vgc_heap.pool_bytes < vgc_compensate_min_run * u64(vgc_page_size) {
+		return
+	}
+	cyc := vgc_heap.gc_cycle
+	mut arena := vgc_compensate_cursor_arena
+	mut page := vgc_compensate_cursor_page
+	if vgc_compensate_cursor_cycle != cyc {
+		arena = 0
+		page = 0
+	}
+	narenas := int(C.vgc_atomic_load_u32(&u32(voidptr(&vgc_heap.narenas))))
+	mut found := VGC_CompRuns{}
+	mut walked := u64(0)
+	for walked < nbytes && arena < narenas && found.n < vgc_comp_runs_max {
+		took, next, finished := vgc_pool_compensate_arena(arena, page, nbytes - walked, mut found,
+			false)
+		walked += took
+		if finished {
+			arena++
+			page = 0
+		} else {
+			page = next
+		}
+	}
+	C.vgc_mutex_lock(&vgc_heap.free_spans_lock)
+	if vgc_heap.pool_bytes < vgc_compensate_min_run * u64(vgc_page_size) {
+		C.vgc_mutex_unlock(&vgc_heap.free_spans_lock)
+		return
+	}
+	pc0 := C.vgc_now_ns()
+	mut done := u64(0)
+	// idle oversized spans first (cx-private#2052, as vgc_pool_compensate)
+	mut o := vgc_heap.free_oversized
+	for o != unsafe { nil } && done < nbytes {
+		nxt := o.next // capture: a decommit re-pushes o at the list head
+		if !o.decommitted {
+			done += u64(o.npages) * u64(vgc_page_size)
+			vgc_pool_trim_decommit(mut o)
+		}
+		o = unsafe { nxt }
+	}
+	mut runs := VGC_CompRuns{}
+	for i in 0 .. found.n {
+		if done >= nbytes {
+			break
+		}
+		r := found.r[i]
+		if !vgc_pool_run_still_hot(r) {
+			C.vgc_atomic_add_u64(&vgc_large_lock_n[18], 1)
+			continue
+		}
+		vgc_pool_detach_run(r.arena, r.start, r.npages)
+		runs.r[runs.n] = r
+		runs.n++
+		done += r.npages * u64(vgc_page_size)
+	}
+	if vgc_heap.gc_cycle == cyc {
+		vgc_compensate_cursor_cycle = cyc
+		vgc_compensate_cursor_arena = arena
+		vgc_compensate_cursor_page = page
+	}
+	C.vgc_atomic_add_u64(&vgc_large_lock_n[11], 1)
+	C.vgc_atomic_add_u64(&vgc_large_lock_n[12], C.vgc_now_ns() - pc0)
+	C.vgc_mutex_unlock(&vgc_heap.free_spans_lock)
+	if runs.n > 0 {
+		vgc_pool_comp_finish(runs)
+	}
+}
+
+// vgc_pool_run_still_hot answers, under free_spans_lock, whether the run [start, start + npages)
+// an unlocked walk found is still a run of hot pooled spans: page by page, each slot the head of
+// a pooled, not-in-use, committed span of the pooled range that ends inside the run, the last one
+// at its end (cx-home/v#100).
+fn vgc_pool_run_still_hot(r VGC_CompRun) bool {
+	a := unsafe { &vgc_heap.arenas[r.arena] }
+	if a.size > vgc_arena_size || a.page_span == unsafe { nil } {
+		return false
+	}
+	end := r.start + usize(r.npages)
+	if end > a.used / vgc_page_size {
+		return false
+	}
+	mut p := r.start
+	for p < end {
+		s := unsafe { &VGC_Span(voidptr(C.vgc_atomic_load_u64(&u64(voidptr(&a.page_span[p]))))) }
+		if s == unsafe { nil } || s.npages == 0 || s.base < a.base
+			|| (s.base - a.base) / vgc_page_size != p || !s.pooled || s.in_use || s.decommitted
+			|| s.npages > u32(vgc_max_pooled_pages) || p + usize(s.npages) > end {
+			return false
+		}
+		p += usize(s.npages)
+	}
+	return p == end
 }
 
 // cx-home/v#100: the runs one vgc_pool_compensate detached from the pool under free_spans_lock,
@@ -5813,8 +5931,9 @@ mut:
 // full, and the next carve's compensation resumes it
 const vgc_comp_runs_max = 8
 
-// VGC_POOL_COMP_UNLOCKED=0: the head (vgc_pool_compensate decommits each run holding the pool lock)
-__global vgc_pool_comp_unlocked = u64(1)
+// VGC_POOL_COMP_UNLOCKED: 2 (the default) walks the page map without the pool lock and decommits
+// after it; 1 walks under the lock and decommits after it; 0 is the head (both under the lock)
+__global vgc_pool_comp_unlocked = u64(2)
 
 // vgc_pool_detach_run takes the run [start, start + npages) of one arena — address-adjacent hot
 // pooled spans — off the pool under free_spans_lock (cx-home/v#100). Each span is then in flight:
@@ -5893,7 +6012,10 @@ fn vgc_pool_comp_finish(runs VGC_CompRuns) {
 // free_spans_lock: `pooled`, the hot/cold state and every pooled span's base
 // and npages change only under it; an in-use span's base and npages never
 // change, and pages past the arena's carved end have nil slots.
-fn vgc_pool_compensate_arena(arena_idx int, start usize, want u64, mut runs VGC_CompRuns) (u64, usize, bool) {
+// With locked=false (cx-home/v#100) the caller holds no lock: the walk only
+// records the runs it finds, and vgc_pool_compensate_unlocked_walk checks
+// each again under the lock before it takes it.
+fn vgc_pool_compensate_arena(arena_idx int, start usize, want u64, mut runs VGC_CompRuns, locked bool) (u64, usize, bool) {
 	a := unsafe { &vgc_heap.arenas[arena_idx] }
 	if a.size > vgc_arena_size || a.page_span == unsafe { nil } {
 		return 0, 0, true
@@ -5904,8 +6026,12 @@ fn vgc_pool_compensate_arena(arena_idx int, start usize, want u64, mut runs VGC_
 	mut run_start := usize(0)
 	mut run := u64(0)
 	for p <= used_pages {
-		vgc_compensate_scanned++
-		C.vgc_atomic_add_u64(&vgc_large_lock_n[16], 1)
+		if locked {
+			vgc_compensate_scanned++
+			C.vgc_atomic_add_u64(&vgc_large_lock_n[16], 1)
+		} else {
+			C.vgc_atomic_add_u64(&vgc_large_lock_n[17], 1)
+		}
 		mut s := unsafe { &VGC_Span(nil) }
 		if p < used_pages {
 			s = unsafe { &VGC_Span(voidptr(C.vgc_atomic_load_u64(&u64(voidptr(&a.page_span[p]))))) }
@@ -5920,14 +6046,14 @@ fn vgc_pool_compensate_arena(arena_idx int, start usize, want u64, mut runs VGC_
 			p += usize(s.npages)
 			if run >= vgc_compensate_min_run && took + run * u64(vgc_page_size) >= want {
 				// the run reaches the request: take it to here, resume after it
-				vgc_pool_comp_take_run(arena_idx, run_start, run, mut runs)
+				vgc_pool_comp_take_run(arena_idx, run_start, run, mut runs, locked)
 				took += run * u64(vgc_page_size)
 				return took, p, false
 			}
 			continue
 		}
 		if run >= vgc_compensate_min_run {
-			vgc_pool_comp_take_run(arena_idx, run_start, run, mut runs)
+			vgc_pool_comp_take_run(arena_idx, run_start, run, mut runs, locked)
 			took += run * u64(vgc_page_size)
 			if runs.n >= vgc_comp_runs_max {
 				// the buffer is full: resume at this span next time
@@ -5946,7 +6072,20 @@ fn vgc_pool_compensate_arena(arena_idx int, start usize, want u64, mut runs VGC_
 
 // vgc_pool_comp_take_run takes one run a compensation chose: detached for vgc_pool_comp_finish
 // (cx-home/v#100), or decommitted here under the lock (VGC_POOL_COMP_UNLOCKED=0, the head).
-fn vgc_pool_comp_take_run(arena_idx int, start usize, npages u64, mut runs VGC_CompRuns) {
+fn vgc_pool_comp_take_run(arena_idx int, start usize, npages u64, mut runs VGC_CompRuns, locked bool) {
+	if !locked {
+		// an unlocked walk only records the run; vgc_pool_compensate_unlocked_walk checks and
+		// detaches it under the lock
+		if runs.n < vgc_comp_runs_max {
+			runs.r[runs.n] = VGC_CompRun{
+				arena:  arena_idx
+				start:  start
+				npages: npages
+			}
+			runs.n++
+		}
+		return
+	}
 	if vgc_pool_comp_unlocked != 0 && runs.n < vgc_comp_runs_max {
 		vgc_pool_detach_run(arena_idx, start, npages)
 		runs.r[runs.n] = VGC_CompRun{
