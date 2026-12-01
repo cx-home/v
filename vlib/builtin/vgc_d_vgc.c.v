@@ -2260,6 +2260,22 @@ fn vgc_set_gc_percent(percent int) int {
 }
 
 // vgc_pinned_headroom_mb answers the pinned headroom in MB, 0 while the pacer adapts.
+// vgc_headroom_floor_bytes is a floor under the pacer's extra (the larger of the headroom and the
+// GOGC term) and under a minor's share of it, while a program asks for one
+// (gc_set_headroom_floor_mb); 0: none, the pacing as it adapts. Unlike the pin (vgc_pin_headroom,
+// for the life of the process) it is taken back: cx's columnar bulk session sets it at its first
+// put-docs call and its close clears it (https://github.com/cx-home/cx-core-code/issues/324: a
+// cx build --native program marks 5-45 MB inside put-docs where the walker's process marks 45-80,
+// so at the same term it collected ~1.8x as often for the same writes).
+__global vgc_headroom_floor_bytes = u64(0)
+
+// vgc_set_headroom_floor sets the floor (0 clears it) and answers the previous one.
+fn vgc_set_headroom_floor(bytes u64) u64 {
+	prev := vgc_headroom_floor_bytes
+	vgc_headroom_floor_bytes = bytes
+	return prev
+}
+
 fn vgc_pinned_headroom_mb() int {
 	if vgc_headroom_pinned {
 		return int(vgc_headroom / (1024 * 1024))

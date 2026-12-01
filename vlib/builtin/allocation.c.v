@@ -729,6 +729,36 @@ pub fn gc_gc_percent() int {
 	}
 }
 
+// gc_set_headroom_floor_mb keeps at least `mb` MB of growth between the collector's collections —
+// a floor under the pacer's headroom and GOGC term, which follow the marked set — until it is
+// cleared, and answers the previous floor in MB. 0 clears it (the pacing adapts as before); a
+// negative value leaves it and answers it; 0 with no collector that paces. Unlike
+// gc_pin_headroom_mb it is not for the life of the process: a bulk load whose process marks little
+// keeps the stops of a larger one for its stretch and gives the memory back after it (cx's
+// columnar put-docs session, https://github.com/cx-home/cx-core-code/issues/324). The soft heap
+// limit and the arena capacity still clamp the goal. It takes effect at the next collection's
+// trigger.
+pub fn gc_set_headroom_floor_mb(mb int) int {
+	$if vgc ? {
+		if mb < 0 {
+			return int(vgc_headroom_floor_bytes / (1024 * 1024))
+		}
+		return int(vgc_set_headroom_floor(u64(mb) * 1024 * 1024) / (1024 * 1024))
+	} $else {
+		return 0
+	}
+}
+
+// gc_headroom_floor_mb answers the floor gc_set_headroom_floor_mb set, in MB (0: none, or with no
+// collector that paces).
+pub fn gc_headroom_floor_mb() int {
+	$if vgc ? {
+		return int(vgc_headroom_floor_bytes / (1024 * 1024))
+	} $else {
+		return 0
+	}
+}
+
 // gc_pinned_headroom_mb answers the headroom the collector's pacer is pinned at, in MB (by
 // gc_pin_headroom_mb or VGC_NEXT_GC_MB); 0 while it adapts, or with no collector that paces.
 pub fn gc_pinned_headroom_mb() int {
