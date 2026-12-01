@@ -2970,6 +2970,10 @@ pub fn vgc_init() {
 	}
 	vgc_heap.gc_enabled = 1
 	vgc_heap.gc_percent = 100
+	// cx-home/v#100 (measurement only): VGC_LOCK_PROBE=1 prints vgc_large_lock_n at exit
+	if C.getenv(c'VGC_LOCK_PROBE') != unsafe { nil } {
+		C.atexit(vgc_lock_probe_print)
+	}
 	// VGC_GC_PERCENT: the GOGC term (gc_set_percent; decimal, > 0)
 	pct_env := C.getenv(c'VGC_GC_PERCENT')
 	if pct_env != unsafe { nil } {
@@ -8516,6 +8520,12 @@ __global vgc_lfree_total_pooled = u64(0)
 // decommits (vgc_os_decommit calls) they made holding it, [14] run decommits made after it
 // (vgc_pool_comp_finish), [15] hardware-page edges decommitted under it at the finish.
 __global vgc_large_lock_n = [16]u64{}
+
+fn vgc_lock_probe_print() {
+	for i in 0 .. 16 {
+		C.fprintf(C.stderr, c'VGC_LOCK_PROBE %d %llu\n', i, C.vgc_atomic_load_u64(&vgc_large_lock_n[i]))
+	}
+}
 
 // vgc_pool_lock_counted takes lk (free_spans_lock: which=0; vgc_heap.lock: which=1) as
 // vgc_mutex_lock does, counting the take and whether it had to wait (cx-home/v#100).
