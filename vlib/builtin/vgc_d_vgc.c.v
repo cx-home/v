@@ -5905,6 +5905,7 @@ fn vgc_pool_compensate_arena(arena_idx int, start usize, want u64, mut runs VGC_
 	mut run := u64(0)
 	for p <= used_pages {
 		vgc_compensate_scanned++
+		C.vgc_atomic_add_u64(&vgc_large_lock_n[16], 1)
 		mut s := unsafe { &VGC_Span(nil) }
 		if p < used_pages {
 			s = unsafe { &VGC_Span(voidptr(C.vgc_atomic_load_u64(&u64(voidptr(&a.page_span[p]))))) }
@@ -8514,8 +8515,10 @@ __global vgc_lfree_total_pooled = u64(0)
 // refills' pool takes (10 pages or less), [10] of which found it held.
 // [11] vgc_pool_compensate runs past its floor check, [12] ns they held the pool lock, [13] run
 // decommits (vgc_os_decommit calls) they made holding it, [14] run decommits made after it
-// (vgc_pool_comp_finish), [15] hardware-page edges decommitted under it at the finish.
-__global vgc_large_lock_n = [16]u64{}
+// (vgc_pool_comp_finish), [15] hardware-page edges decommitted under it at the finish, [16] page-map
+// slots the compensation's walk visited holding the pool lock, [17] slots it visited without it,
+// [18] runs the walk found that were no longer hot pooled at the lock (dropped).
+__global vgc_large_lock_n = [19]u64{}
 
 // vgc_pool_lock_counted takes lk (free_spans_lock: which=0; vgc_heap.lock: which=1) as
 // vgc_mutex_lock does, counting the take and whether it had to wait (cx-home/v#100).
@@ -8538,8 +8541,8 @@ fn vgc_pool_lock_counted(lk &u32, which int) {
 // vgc_pool_lock_counted, the large path's wait and hold ns, the stash refills' takes, and
 // vgc_pool_compensate's runs, hold ns and where its decommits ran.
 pub fn vgc_large_lock_probe() []u64 {
-	mut r := []u64{cap: 16}
-	for i in 0 .. 16 {
+	mut r := []u64{cap: 19}
+	for i in 0 .. 19 {
 		r << C.vgc_atomic_load_u64(&vgc_large_lock_n[i])
 	}
 	return r
