@@ -1371,6 +1371,24 @@ __global vgc_headroom_oversub = true
 // cycles, 587 ms of pause in 1.04-1.12 s; Python 3.12 Pool(56) 0.78 s); pinned at 384 MB, 9 cycles
 // and 0.70 s. A cheap reading still halves it. VGC_HEADROOM_CLIMB=0 keeps the doubling.
 __global vgc_headroom_climb = true
+// https://github.com/cx-home/v/issues/101: the jump is for allocating threads that QUEUE for a
+// core — past the core count each stop holds threads that were running or waiting to run, so the
+// doubling's stops are the wall. Threads past the core count that are asleep (64 writers on one
+// journal, each waiting on a device flush: 1-3 cores' worth of CPU on 28) are not that: one burst
+// on one of them (two collections 12 ms apart, a 5 ms pause) read expensive and took the headroom
+// 8 -> 86 MB over a 10 MB marked set, the 64 threads carved into it (arenas 21 -> 65, the free
+// pool 24 -> 139-177 MB) and peak RSS went 89-118 -> 128-229 MB; the doubling answers that
+// reading with 16 MB. So the jump also asks that the PROGRAM kept at least a quarter of the cores
+// busy over the mutator interval the reading covers: the process's CPU time between the cycle
+// before's end and this cycle's start (vgc_gc_proc_cpu_t0 - vgc_gc_proc_cpu_end) against a
+// quarter of the interval x the cores. A quarter, not all of them: the workers of the #2040 shape
+// are still starting when their first expensive reading comes, and a box other programs keep
+// half busy gives this one half (many_workers/render.v at 56 workers, dev2 at load 17: at a
+// half the jump came two doublings late). Where the process clock is not read (0) the jump
+// stands as before. VGC_CLIMB_BUSY=0: threads past the core count alone, as the head.
+__global vgc_climb_busy = true
+__global vgc_gc_proc_cpu_t0 = u64(0)
+__global vgc_gc_proc_cpu_end = u64(0)
 // https://github.com/cx-home/cx-private/issues/2040: a stop that holds more mutators than the free
 // CPUs keeps its markers through the mark back-off (vgc_mark_plan_count). VGC_MARK_HELD_FULL=0: the
 // back-off's target caps it, as before.
@@ -2820,6 +2838,7 @@ fn C.atoll(&char) i64
 fn C.getenv(&char) &char
 fn C.vgc_now_ns() u64
 fn C.vgc_thread_cpu_ns() u64
+fn C.vgc_process_cpu_ns() u64
 
 // vgc_init initializes the vgc heap: it fills the size-class tables, enables the
 // collector and reads the `VGC_NEXT_GC_MB` environment override for the initial
@@ -3106,6 +3125,10 @@ pub fn vgc_init() {
 	climb_env := C.getenv(c'VGC_HEADROOM_CLIMB')
 	if climb_env != unsafe { nil } && C.atoll(climb_env) == 0 {
 		vgc_headroom_climb = false
+	}
+	climb_busy_env := C.getenv(c'VGC_CLIMB_BUSY')
+	if climb_busy_env != unsafe { nil } && C.atoll(climb_busy_env) == 0 {
+		vgc_climb_busy = false
 	}
 	lift_many_env := C.getenv(c'VGC_ONE_LIFT_MANY')
 	if lift_many_env != unsafe { nil } && C.atoll(lift_many_env) != 0 {

@@ -180,6 +180,7 @@ fn vgc_gc_start() {
 	}
 	vgc_gc_t0 = C.vgc_now_ns() // cycle-cost measurement for the adaptive pacer (#71)
 	vgc_gc_cpu_t0 = C.vgc_thread_cpu_ns() // cx-home/v#42: the cost in CPU time
+	vgc_gc_proc_cpu_t0 = C.vgc_process_cpu_ns() // cx-home/v#101: the program's CPU up to this cycle
 	vgc_gc_wait_cpu = 0
 	// cx-home/v#16: this cycle's marker count, and the pool threads created
 	// BEFORE the world stops (see vgc_mark_workers_cfg).
@@ -1851,6 +1852,7 @@ fn vgc_gc_start_concurrent() {
 	vgc_minor_this_cycle = false
 	vgc_gc_t0 = C.vgc_now_ns() // the pacer's cycle cost (#71): the whole cycle, middle included
 	vgc_gc_cpu_t0 = C.vgc_thread_cpu_ns() // cx-home/v#42: the cost in CPU time
+	vgc_gc_proc_cpu_t0 = C.vgc_process_cpu_ns() // cx-home/v#101: the program's CPU up to this cycle
 	vgc_gc_wait_cpu = 0
 	vgc_mark_nworkers_cur = vgc_mark_plan()
 	vgc_walk_nworkers_cur = vgc_walk_plan()
@@ -5667,6 +5669,17 @@ fn vgc_climb_jumps(nts int, ncpu int, on bool) bool {
 	return on && ncpu >= 4 && nts > ncpu
 }
 
+// vgc_climb_busy_enough says whether the program kept at least a quarter of the cores busy over a mutator
+// interval (vgc_climb_busy doc, vgc_d_vgc.c.v; https://github.com/cx-home/v/issues/101): cpu_ns is
+// the process's CPU time over the interval_ns of wall time. True when the rule is off, when the
+// process clock was not read (0), or when no interval was measured.
+fn vgc_climb_busy_enough(cpu_ns u64, interval_ns u64, ncpu int, on bool) bool {
+	if !on || cpu_ns == 0 || interval_ns == 0 || ncpu < 1 {
+		return true
+	}
+	return cpu_ns * 4 >= interval_ns * u64(ncpu)
+}
+
 // vgc_climb_hr is the headroom after the ceiling hr_max is known: hr_max on a jump, else hr.
 fn vgc_climb_hr(hr u64, hr_max u64, jump bool) u64 {
 	if jump && hr < hr_max {
@@ -5994,8 +6007,15 @@ fn vgc_update_trigger() {
 		}
 		// https://github.com/cx-home/cx-private/issues/2040: past the core count an expensive
 		// reading takes hr to the ceiling below (vgc_headroom_climb doc, vgc_d_vgc.c.v)
+		// https://github.com/cx-home/v/issues/101: and only when the program kept a quarter of
+		// the cores busy over the interval the reading covers (vgc_climb_busy doc)
+		mut mut_cpu := u64(0)
+		if vgc_gc_proc_cpu_end != 0 && vgc_gc_proc_cpu_t0 > vgc_gc_proc_cpu_end {
+			mut_cpu = vgc_gc_proc_cpu_t0 - vgc_gc_proc_cpu_end
+		}
 		climb := expensive && vgc_headroom_per_thread && vgc_heap.gc_cycle > 0
 			&& vgc_climb_jumps(nts, vgc_walk_ncpu, vgc_headroom_climb)
+			&& vgc_climb_busy_enough(mut_cpu, interval, vgc_walk_ncpu, vgc_climb_busy)
 		// https://github.com/cx-home/v/issues/94: one allocating thread's lift off the
 		// quarter (vgc_one_thread_lift doc, vgc_d_vgc.c.v). A forced cycle (gc_collect, an
 		// OOM retry) is not a reading of the mutator's cost: its pause sits against the
@@ -6126,6 +6146,7 @@ fn vgc_update_trigger() {
 		vgc_headroom = hr
 	}
 	vgc_gc_last_end = now
+	vgc_gc_proc_cpu_end = C.vgc_process_cpu_ns()
 
 	// https://github.com/cx-home/cx-private/issues/2052: the marked bytes in large
 	// pointer-free spans count at vgc_large_noscan_pct %, the rest at GOGC %

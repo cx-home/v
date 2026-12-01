@@ -1315,6 +1315,21 @@ static inline uint64_t vgc_thread_cpu_ns(void) {
 }
 #endif
 
+// The whole process's CPU time, every thread's (cx-home/v#101): what the
+// mutators and the collector have run since the process began. The pacer reads
+// it at a cycle's start and at the cycle before's end to learn how many cores'
+// worth of work the program did between them. 0 where it is not read (Windows:
+// the pacer then judges as before it had the reading).
+#ifdef _WIN32
+static inline uint64_t vgc_process_cpu_ns(void) { return 0; }
+#else
+static inline uint64_t vgc_process_cpu_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+#endif
+
 // ============================================================
 // Simple mutex (adaptive spinlock with backoff)
 // ============================================================
