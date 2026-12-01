@@ -27,7 +27,16 @@
 //   - no run decommit was made holding the pool lock (the head: every one);
 //   - every buffer reads back its own bytes when it is dropped, beside threads whose
 //     compensation decommits pooled runs (a run decommitted after the lock is never live).
-// VGC_POOL_COMP_UNLOCKED=0 is the head (the decommits under the lock).
+// The walk that finds the runs (vgc_pool_compensate_arena, a page-map scan from the cycle's
+// cursor) ran under the lock too: in #309's q01 profile 40 of the compensation's 47 samples under
+// the lock are the walk, 7 its mmap. The walk now runs without the lock — page_span slots are read
+// atomically and a descriptor is never unmapped (a retired one is zeroed and recycled) — and each
+// run it found is checked again under the lock (every span still a hot pooled head of the run)
+// before it is detached. Bars (test_compensate_walks_without_the_pool_lock): the walk visited
+// slots, none holding the lock (the head: every one), and the runs dropped at the check are under
+// a quarter of those found.
+// VGC_POOL_COMP_UNLOCKED=0 is the head (walk and decommits under the lock); 1 walks under the
+// lock and decommits after it.
 //
 // Run: ./v -gc vgc test bench/parallel-alloc/vgc_pool_compensate_unlocked_test.v
 module main
@@ -91,5 +100,41 @@ fn test_compensate_decommits_after_the_pool_lock() {
 	assert d[11] > 0, 'the compensation did not run: the workload no longer reaches it'
 	assert d[14] > 0, 'no run was decommitted after the pool lock'
 	assert d[13] == 0, '${d[13]} run decommits made holding the pool lock'
+	assert bad == 0, '${bad} buffers lost their bytes'
+}
+
+fn test_compensate_walks_without_the_pool_lock() {
+	gc_collect()
+	mut live := [][]u8{}
+	for i in 0 .. 8000 {
+		mut x := []u8{len: 4000}
+		x[0] = u8(i)
+		live << x
+	}
+	l0 := vgc_large_lock_probe()
+	mut ts := []thread int{}
+	for t in 0 .. nthreads {
+		ts << spawn worker(t, rounds)
+	}
+	mut bad := 0
+	for t in ts {
+		bad += t.wait()
+	}
+	l1 := vgc_large_lock_probe()
+	mut d := []u64{}
+	for i in 0 .. l1.len {
+		d << l1[i] - l0[i]
+	}
+	for i, x in live {
+		if x[0] != u8(i) {
+			bad++
+		}
+	}
+	found := d[13] + d[14] + d[18]
+	println('compensate ${d[11]} runs | walk slots under the lock ${d[16]}, without it ${d[17]} | runs found ${found}, dropped at the lock ${d[18]} | run decommits under the lock ${d[13]} after it ${d[14]} | bad ${bad}')
+	assert d[11] > 0, 'the compensation did not run'
+	assert d[17] > 0, 'the walk visited no slot without the pool lock'
+	assert d[16] == 0, 'the walk visited ${d[16]} slots holding the pool lock'
+	assert d[18] * 4 < found, '${d[18]} of ${found} runs were no longer hot pooled at the lock'
 	assert bad == 0, '${bad} buffers lost their bytes'
 }
