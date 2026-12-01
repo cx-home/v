@@ -4404,9 +4404,17 @@ fn vgc_get_free_span(npages u32, kind u8) (&VGC_Span, bool) {
 	if npages == 0 {
 		return unsafe { nil }, false
 	}
-	C.vgc_mutex_lock(&vgc_heap.free_spans_lock)
+	tw := C.vgc_now_ns()
+	vgc_pool_lock_counted(&vgc_heap.free_spans_lock, 0)
+	th := C.vgc_now_ns()
 	span, cold := vgc_get_free_span_locked(npages, vgc_pool_split_cap(npages), kind)
+	te := C.vgc_now_ns()
 	C.vgc_mutex_unlock(&vgc_heap.free_spans_lock)
+	C.vgc_atomic_add_u64(&vgc_large_lock_n[6], th - tw)
+	C.vgc_atomic_add_u64(&vgc_large_lock_n[7], te - th)
+	if te - th > 20000 {
+		C.vgc_atomic_add_u64(&vgc_large_lock_n[8], 1)
+	}
 	return span, cold
 }
 
@@ -5241,7 +5249,12 @@ fn vgc_get_free_span_cached(cache_idx int, npages u32, kind u8) (&VGC_Span, bool
 		return s, cold
 	}
 	c.pool_lock_takes++
-	C.vgc_mutex_lock(&vgc_heap.free_spans_lock)
+	C.vgc_atomic_add_u64(&vgc_large_lock_n[9], 1)
+	mut idle9 := u32(0)
+	if !C.vgc_atomic_cas_u32(&vgc_heap.free_spans_lock, &idle9, 1) {
+		C.vgc_atomic_add_u64(&vgc_large_lock_n[10], 1)
+		C.vgc_mutex_lock(&vgc_heap.free_spans_lock)
+	}
 	// Exact fit, hot first then cold, up to the batch; the recommits of cold
 	// spans are left to the pops above (the trim files a pooled span cold after
 	// two cycles — at a server's 40 cycles/s that is most of the pool, and each
@@ -5729,6 +5742,11 @@ fn vgc_pool_compensate(nbytes u64) {
 		C.vgc_mutex_unlock(&vgc_heap.free_spans_lock)
 		return
 	}
+	pc0 := C.vgc_now_ns()
+	defer {
+		C.vgc_atomic_add_u64(&vgc_large_lock_n[11], 1)
+		C.vgc_atomic_add_u64(&vgc_large_lock_n[12], C.vgc_now_ns() - pc0)
+	}
 	if vgc_compensate_cursor_cycle != vgc_heap.gc_cycle {
 		vgc_compensate_cursor_cycle = vgc_heap.gc_cycle
 		vgc_compensate_cursor_arena = 0
@@ -5831,6 +5849,7 @@ fn vgc_pool_compensate_arena(arena_idx int, start usize, want u64) (u64, usize, 
 // which is a no-op on unix and harmless on committed pages under Windows.
 fn vgc_pool_decommit_run(arena_idx int, start usize, npages u64) {
 	a := unsafe { &vgc_heap.arenas[arena_idx] }
+	C.vgc_atomic_add_u64(&vgc_large_lock_n[13], 1)
 	vgc_pool_decommit_pages(a.base + start * vgc_page_size, usize(npages) * vgc_page_size)
 	end := start + usize(npages)
 	mut p := start
@@ -6821,7 +6840,7 @@ fn vgc_span_alloc_once(npages_in u32, floor u32, may_wait bool) (&VGC_Span, bool
 		return recycled, false
 	}
 
-	C.vgc_mutex_lock(&vgc_heap.lock)
+	vgc_pool_lock_counted(&vgc_heap.lock, 1)
 	// Try to find space in existing arenas
 	mut base, mut arena_idx := vgc_arena_tail_take(nbytes, kind)
 	mut new_arena := false
@@ -8365,6 +8384,46 @@ __global vgc_lfree_bytes = u64(0)
 __global vgc_lfree_pooled = u64(0)
 __global vgc_lfree_total_n = u64(0)
 __global vgc_lfree_total_pooled = u64(0)
+
+// cx-home/v#100: the pool lock (free_spans_lock) and the heap lock taken by a request with no
+// stash (over vgc_tpool_max_pages pages): takes, and the takes that found the lock held — split
+// by a collection in flight (gc_phase not off: the collector holds both locks across its cycle)
+// or not (another mutator). [0] pool takes, [1] pool waits beside no collection, [2] pool waits
+// during a collection, [3..5] the same for the heap lock (vgc_large_lock_probe).
+// [6] ns waited for the pool lock (large path), [7] ns held, [8] holds over 20 us, [9] stash
+// refills' pool takes (10 pages or less), [10] of which found it held.
+// [11] vgc_pool_compensate runs past its floor check, [12] ns they held the pool lock, [13] run
+// decommits (vgc_os_decommit calls) they made holding it, [14] run decommits made after it
+// (vgc_pool_comp_finish), [15] hardware-page edges decommitted under it at the finish.
+__global vgc_large_lock_n = [16]u64{}
+
+// vgc_pool_lock_counted takes lk (free_spans_lock: which=0; vgc_heap.lock: which=1) as
+// vgc_mutex_lock does, counting the take and whether it had to wait (cx-home/v#100).
+@[inline]
+fn vgc_pool_lock_counted(lk &u32, which int) {
+	C.vgc_atomic_add_u64(&vgc_large_lock_n[which * 3], 1)
+	mut idle := u32(0)
+	if C.vgc_atomic_cas_u32(lk, &idle, 1) {
+		return
+	}
+	if C.vgc_atomic_load_u32(&vgc_heap.gc_phase) != vgc_phase_off {
+		C.vgc_atomic_add_u64(&vgc_large_lock_n[which * 3 + 2], 1)
+	} else {
+		C.vgc_atomic_add_u64(&vgc_large_lock_n[which * 3 + 1], 1)
+	}
+	C.vgc_mutex_lock(lk)
+}
+
+// vgc_large_lock_probe answers vgc_large_lock_n (cx-home/v#100): the takes and waits of
+// vgc_pool_lock_counted, the large path's wait and hold ns, the stash refills' takes, and
+// vgc_pool_compensate's runs, hold ns and where its decommits ran.
+pub fn vgc_large_lock_probe() []u64 {
+	mut r := []u64{cap: 16}
+	for i in 0 .. 16 {
+		r << C.vgc_atomic_load_u64(&vgc_large_lock_n[i])
+	}
+	return r
+}
 
 // vgc_large_free_probe answers the large objects freed explicitly so far and how many of their
 // spans the free pooled itself (vgc_large_free_pool); the rest waited for a sweep
