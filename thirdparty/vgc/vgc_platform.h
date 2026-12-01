@@ -1790,24 +1790,54 @@ static inline void vgc_clear_dead_stack(uintptr_t limit_lo, uintptr_t limit_hi) 
 // reserves and writes only after the collection kept a dropped block a sibling
 // call left at that depth (vgc_force_collect's fp-0x10 under clang -O0 without
 // -d vgc_concurrent: vgc_const_word_test's 4 MB carve). vgc_clear_caller_dead_stack
-// is what an entry calls FIRST, from a frame with no locals of its own: its own
-// frame is the zeroed array, declared first so it reaches up to the frame
-// record, laid directly under the caller's frame — so the entry's body,
-// called next from the same frame, lands on zeroed stack. The guard is
-// vgc_clear_dead_stack's (the thread's known stack lacks the room, or the SP
-// is off it), read from the thread's own bounds: no argument, so the caller
-// keeps no local to compute one.
+// is what an entry calls FIRST, from a frame with no locals of its own, so the
+// entry's body, called next from the same frame, is laid on cleared stack.
+// No C frame can clear the stack it is laid on: whatever slot it reserves and
+// does not write stays (the x86_64 stack-protector canary's alignment hole at
+// rbp-0x10, the 8 bytes under arm64's saved x27/x28 — the body's own slots
+// there read a dropped block: vgc_const_word_test rc 3 on ardec-dev3). So the
+// VGC_CALLER_CLEAR_BYTES under the stack pointer are zeroed first in the
+// entry's own frame (inlined, no frame of its own: gcc / clang on arm64 and
+// x86_64; nothing below the stack pointer is live in a frame that calls out),
+// then the 8 KB below as vgc_clear_dead_stack zeroes them, under its guard
+// (the thread's known stack lacks the room, or the SP is off it) read from
+// the thread's own bounds — no argument, so the caller keeps no local.
+#define VGC_CALLER_CLEAR_BYTES 512
 #if defined(_MSC_VER) && !defined(__clang__)
-  __declspec(noinline) static void vgc_clear_caller_dead_stack(void) {
+  __declspec(noinline) static void vgc_clear_caller_dead_stack_below(void) {
 #else
-  VGC_NO_ASAN __attribute__((noinline)) static void vgc_clear_caller_dead_stack(void) {
+  VGC_NO_ASAN __attribute__((noinline)) static void vgc_clear_caller_dead_stack_below(void) {
 #endif
-    volatile uintptr_t pad[VGC_DEAD_STACK_BYTES / sizeof(uintptr_t)];
     uintptr_t lo = 0, hi = 0;
     uintptr_t sp = vgc_real_sp();
     if (vgc_get_stack_bounds(&lo, &hi) && lo < hi && (sp < lo + 8 * VGC_DEAD_STACK_BYTES || sp > hi)) return;
-    for (size_t i = 0; i < VGC_DEAD_STACK_BYTES / sizeof(uintptr_t); i++) pad[i] = 0;
+    vgc_zero_dead_stack();
 }
+#if (defined(__clang__) || defined(__GNUC__)) && !defined(__TINYC__) && (defined(__aarch64__) || defined(__x86_64__))
+  __attribute__((always_inline)) static inline void vgc_clear_caller_dead_stack(void) {
+  #if defined(__aarch64__)
+    __asm__ __volatile__(
+        "mov x9, sp\n\t"
+        "sub x10, x9, #" "512" "\n\t"
+        "1:\n\t"
+        "stp xzr, xzr, [x10], #16\n\t"
+        "cmp x10, x9\n\t"
+        "b.lo 1b\n\t"
+        ::: "x9", "x10", "memory", "cc");
+  #else
+    __asm__ __volatile__(
+        "lea -512(%%rsp), %%rdi\n\t"
+        "mov $64, %%ecx\n\t"
+        "xor %%eax, %%eax\n\t"
+        "cld\n\t"
+        "rep stosq\n\t"
+        ::: "rdi", "rcx", "rax", "memory", "cc");
+  #endif
+    vgc_clear_caller_dead_stack_below();
+  }
+#else
+  static inline void vgc_clear_caller_dead_stack(void) { vgc_clear_caller_dead_stack_below(); }
+#endif
 
 // ── Waiting out a stop-the-world (cx-private#1893) ─────────────────────────
 // A mutator parked at a safepoint used to spin on gc_stop_flag with the CPU's
