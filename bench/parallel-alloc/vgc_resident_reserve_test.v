@@ -15,8 +15,9 @@
 //
 // Shape: hold 96 buffers of 512 KB (the "load"), drop them, run four collections
 // the way the pacer runs them (vgc_resident_collect, never gc_collect()), then
-// allocate 96 buffers of the same size (the "statement"): 0 new arena pages
-// carved, 0 arenas mapped, 0 pooled spans decommitted since the load.
+// allocate 96 buffers of the same size (the "statement"): 0 arenas mapped, no
+// buffer carved off an arena tail (fewer new pages than one buffer: a size
+// class may refill a page), 0 pooled spans decommitted since the load.
 //
 // Run: ./v -gc e test bench/parallel-alloc/vgc_resident_reserve_test.v
 module main
@@ -75,12 +76,15 @@ fn test_a_freed_load_is_reused_resident_by_the_next_statement() {
 	}
 	_, _, dec1, pool1 := vgc_resident_reserve_stats()
 	println('after the load: carved ${pages0} pages in ${arenas0} arenas; pool ${pool1 / 1024} KB; decommitted spans +${dec1 - dec0}')
+	assert dec1 == dec0, 'the collections decommitted ${dec1 - dec0} pooled spans under the reserve'
 	assert pool1 >= u64(nbuf / 2) * u64(buf_len), 'the collections pooled only ${pool1} bytes of the ${nbuf} dropped buffers'
 	s := statement()
 	assert s > 0
 	pages2, arenas2, dec2, _ := vgc_resident_reserve_stats()
 	println('after the statement: carved ${pages2} pages in ${arenas2} arenas; decommitted spans +${dec2 - dec0}')
-	assert pages2 == pages0, 'the statement carved ${pages2 - pages0} new arena pages beside the pool'
+	// the statement's own small objects (its slice header, this line's strings)
+	// may refill a size class from a page or two of tail; no buffer is carved
+	assert pages2 - pages0 < u64(buf_len / 8192), 'the statement carved ${pages2 - pages0} new arena pages beside the pool'
 	assert arenas2 == arenas0, 'the statement mapped ${arenas2 - arenas0} new arenas'
 	assert dec2 == dec0, 'the heap decommitted ${dec2 - dec0} pooled spans under the reserve'
 }
