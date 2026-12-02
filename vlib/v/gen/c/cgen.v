@@ -142,7 +142,7 @@ mut:
 	tmp_var_ptr                          map[string]bool   // indicates if the tmp var passed to or_block() is a ptr
 	labeled_loops                        map[string]&ast.Stmt
 	contains_ptr_cache                   map[ast.Type]bool
-	vgc_ss_types                         map[string]bool // cx-home/v#74: C names of reference-carrying aggregates (-d vgc_shadow_stack)
+	vgc_ss_types                         map[string]bool     // cx-home/v#74: C names of reference-carrying aggregates (-d vgc_shadow_stack)
 	vgc_ss_sym                           map[string]int      // cx-home/v#74: their type indexes
 	vgc_ss_opt                           map[string]ast.Type // cx-home/v#74: an option / result C name -> its V type
 	vgc_ss_refs                          map[string][]string // cx-home/v#74: a C type -> the references to read of a local of it (vgc_ss_refs_of)
@@ -220,6 +220,9 @@ mut:
 	closure_frame_arg_tmps               map[int]string
 	borrowed_closure_params              map[string]bool // '<fkey>#<arg index>' of every fn parameter its function only ever calls (cx-home/v#103); built once in gen(), read-only after
 	closure_arg_stmt_call_pos            int = -1 // pos of the call that is the whole of the statement being written, -1 otherwise
+	closure_value_call_poss              []int    // pos of each call of the statement being written whose value is used and whose closure arguments are destroyed when the statement ends (cx-home/v#104)
+	closure_stmt_end_tmps                []string // those closures, hoisted in front of the statement
+	closure_stmt_end_arg_poss            []int    // and the pos of the argument each one replaced
 	indent                               int
 	empty_line                           bool
 	assign_op                            token.Kind // *=, =, etc (for array_set)
@@ -3632,7 +3635,9 @@ fn (mut g Gen) pop_local_closure_cleanup_preserve_vars(start int) {
 
 fn (mut g Gen) cleanup_for_c_init_local_closure_vars(node ast.ForCStmt, vars []ast.Var) {
 	for var in vars {
-		if local_closure_var_escapes_in_node(ast.Node(ast.Stmt(node)), var.name) {
+		if local_closure_var_escapes_in_node(ast.Node(ast.Stmt(node)), var.name,
+			g.borrowed_closure_params)
+		{
 			continue
 		}
 		g.writeln('\tbuiltin__closure__closure_try_destroy((voidptr)${g.var_cname(var)});')
@@ -3753,7 +3758,7 @@ fn local_closure_var_mentioned_in_node(node ast.Node, name string) bool {
 	return false
 }
 
-fn local_closure_var_escapes_in_node(node ast.Node, name string) bool {
+fn local_closure_var_escapes_in_node(node ast.Node, name string, borrowed map[string]bool) bool {
 	match node {
 		ast.Expr {
 			match node {
@@ -3772,33 +3777,53 @@ fn local_closure_var_escapes_in_node(node ast.Node, name string) bool {
 				ast.CallExpr {
 					if local_closure_direct_call(node, name) {
 						for arg in node.args {
-							if local_closure_var_escapes_in_node(ast.Node(arg), name) {
+							if local_closure_var_escapes_in_node(ast.Node(arg), name, borrowed) {
 								return true
 							}
 						}
 						return local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.or_block)),
-							name)
+							name, borrowed)
+					}
+					// handed to a parameter its function only calls (cx-home/v#104):
+					// the closure cannot outlive that call, so this is no escape
+					if closure_call_borrows_var(node, name, borrowed) {
+						if local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.left)), name,
+							borrowed)
+						{
+							return true
+						}
+						key := node.fkey()
+						for i, arg in node.args {
+							if closure_arg_is_borrowed_var(arg, name, key, i, borrowed) {
+								continue
+							}
+							if local_closure_var_escapes_in_node(ast.Node(arg), name, borrowed) {
+								return true
+							}
+						}
+						return local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.or_block)),
+							name, borrowed)
 					}
 				}
 				ast.ArrayInit {
 					if node.has_len
-						&& local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.len_expr)), name) {
+						&& local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.len_expr)), name, borrowed) {
 						return true
 					}
 					if node.has_cap
-						&& local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.cap_expr)), name) {
+						&& local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.cap_expr)), name, borrowed) {
 						return true
 					}
 					if node.has_init
-						&& local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.init_expr)), name) {
+						&& local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.init_expr)), name, borrowed) {
 						return true
 					}
 					if node.elem_type_expr !is ast.EmptyExpr
-						&& local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.elem_type_expr)), name) {
+						&& local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.elem_type_expr)), name, borrowed) {
 						return true
 					}
 					if node.has_update_expr
-						&& local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.update_expr)), name) {
+						&& local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.update_expr)), name, borrowed) {
 						return true
 					}
 				}
@@ -3828,28 +3853,34 @@ fn local_closure_var_escapes_in_node(node ast.Node, name string) bool {
 					}
 				}
 				ast.ForCStmt {
-					if node.has_init && local_closure_var_escapes_in_node(ast.Node(node.init), name) {
+					if node.has_init
+						&& local_closure_var_escapes_in_node(ast.Node(node.init), name, borrowed) {
 						return true
 					}
 					if node.has_cond
-						&& local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.cond)), name) {
+						&& local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.cond)), name, borrowed) {
 						return true
 					}
-					if node.has_inc && local_closure_var_escapes_in_node(ast.Node(node.inc), name) {
+					if node.has_inc
+						&& local_closure_var_escapes_in_node(ast.Node(node.inc), name, borrowed) {
 						return true
 					}
 				}
 				ast.ForStmt {
 					if !node.is_inf
-						&& local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.cond)), name) {
+						&& local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.cond)), name, borrowed) {
 						return true
 					}
 				}
 				ast.ForInStmt {
-					if local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.cond)), name) {
+					if local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.cond)), name,
+						borrowed)
+					{
 						return true
 					}
-					if local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.high)), name) {
+					if local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.high)), name,
+						borrowed)
+					{
 						return true
 					}
 				}
@@ -3857,12 +3888,12 @@ fn local_closure_var_escapes_in_node(node ast.Node, name string) bool {
 			}
 		}
 		ast.IfBranch {
-			if local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.cond)), name) {
+			if local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.cond)), name, borrowed) {
 				return true
 			}
 		}
 		ast.CallArg {
-			if local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.expr)), name) {
+			if local_closure_var_escapes_in_node(ast.Node(ast.Expr(node.expr)), name, borrowed) {
 				return true
 			}
 		}
@@ -3870,19 +3901,19 @@ fn local_closure_var_escapes_in_node(node ast.Node, name string) bool {
 	}
 
 	for child in node.children() {
-		if local_closure_var_escapes_in_node(child, name) {
+		if local_closure_var_escapes_in_node(child, name, borrowed) {
 			return true
 		}
 	}
 	return false
 }
 
-fn local_closure_var_escapes_in_stmts(stmts []ast.Stmt, var ast.Var) bool {
+fn local_closure_var_escapes_in_stmts(stmts []ast.Stmt, var ast.Var, borrowed map[string]bool) bool {
 	for stmt in stmts {
 		if local_closure_var_decl_stmt(stmt, var) {
 			continue
 		}
-		if local_closure_var_escapes_in_node(ast.Node(stmt), var.name) {
+		if local_closure_var_escapes_in_node(ast.Node(stmt), var.name, borrowed) {
 			return true
 		}
 	}
@@ -3963,7 +3994,7 @@ fn (g &Gen) has_local_closure_vars_to_cleanup2(scope &ast.Scope, start_pos int, 
 			if obj.pos.pos > end_pos
 				|| (obj.pos.pos < start_pos && obj.pos.line_nr == line_nr)
 				|| !g.local_closure_var_has_tracked_context(obj)
-				|| local_closure_var_escapes_in_stmts(stmts, obj) {
+				|| local_closure_var_escapes_in_stmts(stmts, obj, g.borrowed_closure_params) {
 				continue
 			}
 			return true
@@ -4021,7 +4052,7 @@ fn (mut g Gen) cleanup_local_closure_vars2(scope &ast.Scope, start_pos int, end_
 				|| (obj.pos.pos < start_pos && obj.pos.line_nr == line_nr)
 				|| !g.local_closure_var_has_tracked_context(obj)
 				|| g.local_closure_cleanup_preserves_var(obj)
-				|| local_closure_var_escapes_in_stmts(stmts, obj) {
+				|| local_closure_var_escapes_in_stmts(stmts, obj, g.borrowed_closure_params) {
 				continue
 			}
 			g.writeln('\tbuiltin__closure__closure_try_destroy((voidptr)${g.var_cname(obj)});')
@@ -4037,7 +4068,7 @@ fn (g &Gen) return_needs_local_closure_cleanup(node ast.Return) bool {
 	if g.fn_decl == unsafe { nil } {
 		return false
 	}
-	if g.for_c_init_autofree_cleanup_vars.len > 0 {
+	if g.for_c_init_autofree_cleanup_vars.len > 0 || g.closure_value_call_poss.len > 0 {
 		return true
 	}
 	return g.has_local_closure_vars_to_cleanup(node.pos.pos - 1, node.pos.line_nr, true, -1,
@@ -4048,6 +4079,7 @@ fn (mut g Gen) cleanup_local_closure_vars_on_return(node ast.Return) {
 	if g.fn_decl == unsafe { nil } {
 		return
 	}
+	g.closure_stmt_end_destroy()
 	old_closure_cleanup_ignore_keep := g.closure_cleanup_ignore_keep
 	g.closure_cleanup_ignore_keep = true
 	g.cleanup_local_closure_vars(node.pos.pos - 1, node.pos.line_nr, true, -1, g.fn_decl.stmts)
@@ -4828,6 +4860,10 @@ fn (mut g Gen) stmt(node ast.Stmt) {
 		} else {
 			eprintln('cgen: ${g.file.path:-30} | pos: ${node.pos.line_str():-39} | node: ${ntype} | ${node}')
 		}
+	}
+	closure_value_mark := g.closure_value_calls_begin(node)
+	defer {
+		g.closure_value_calls_end(closure_value_mark)
 	}
 	old_inside_call := g.inside_call
 	g.inside_call = false

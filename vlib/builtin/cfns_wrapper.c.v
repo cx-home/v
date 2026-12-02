@@ -135,7 +135,10 @@ fn vstable_sort_merge(source voidptr, dest voidptr, left usize, mid usize, right
 	}
 }
 
-@[inline; unsafe]
+// vqsort only calls sort_cb while it sorts (its trace lines print the pointer):
+// a capturing closure given to it can be destroyed once it returns
+// (cx-home/v#104, `closure_borrow` in vlib/v/gen/c/closure_borrowed_params.v).
+@[closure_borrow; inline; unsafe]
 fn vqsort(base voidptr, nmemb usize, size usize, sort_cb FnSortCB) {
 	$if trace_vqsort ? {
 		C.fprintf(C.stderr, c'vqsort base: %p, nmemb: %6uld, size: %6uld, sort_cb: %p\n', base,
