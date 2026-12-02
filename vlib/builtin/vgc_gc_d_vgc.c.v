@@ -4829,7 +4829,11 @@ fn vgc_verify_mark_closure_n(report bool) int {
 			end := obj_addr + usize(span.elem_size)
 			mut addr := obj_addr
 			for addr + sizeof(usize) <= end {
-				val := C.vgc_load_word(addr)
+				mut val := C.vgc_load_word(addr)
+				// cx-home/v#105 R4: a closure word reaches its context, as in vgc_shade
+				if val - vgc_closure_lo < vgc_closure_len {
+					val = vgc_closure_ctx_of(val)
+				}
 				if val >= vgc_arena_lo && val < vgc_arena_hi {
 					tspan := vgc_find_span(voidptr(val))
 					if tspan != unsafe { nil } && tspan.in_use && tspan.elem_size != 0
@@ -4885,11 +4889,17 @@ fn vgc_rootfind_region(lo usize, hi usize, kind int) {
 		// the mark-closure verifier already covers, NOT an external root. (Region-
 		// level exclusion is too coarse: a /proc/maps mapping can straddle the
 		// arena bound.) Only NON-arena holders are true missed roots.
-		if addr >= vgc_arena_lo && addr < vgc_arena_hi {
+		// cx-home/v#105 R4: the closure range's metadata pages hold every slot's
+		// context, a dead slot's too until it is reclaimed — bookkeeping, not a root
+		if (addr >= vgc_arena_lo && addr < vgc_arena_hi) || addr - vgc_closure_lo < vgc_closure_len {
 			addr += sizeof(usize)
 			continue
 		}
-		val := C.vgc_load_word(addr)
+		mut val := C.vgc_load_word(addr)
+		// cx-home/v#105 R4: a closure word held outside the heap reaches its context
+		if val - vgc_closure_lo < vgc_closure_len {
+			val = vgc_closure_ctx_of(val)
+		}
 		if val >= vgc_arena_lo && val < vgc_arena_hi {
 			span := vgc_find_span(voidptr(val))
 			if span != unsafe { nil } && span.in_use && span.elem_size != 0
