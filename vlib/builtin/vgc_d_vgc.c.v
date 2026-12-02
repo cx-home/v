@@ -3266,6 +3266,10 @@ pub fn vgc_init() {
 	if pcu_env != unsafe { nil } {
 		vgc_pool_comp_unlocked = if C.atoll(pcu_env) != 0 { u64(1) } else { u64(0) }
 	}
+	rr_env := C.getenv(c'VGC_RESIDENT_RESERVE')
+	if rr_env != unsafe { nil } {
+		vgc_resident_reserve_on = C.atoll(rr_env) != 0
+	}
 	pgc_env := C.getenv(c'VGC_POOL_GOAL_COMP')
 	if pgc_env != unsafe { nil } {
 		vgc_pool_goal_comp = C.atoll(pgc_env) != 0
@@ -5517,10 +5521,51 @@ const vgc_pool_trim_age = u32(2)
 // cumulative (vgc_resident_reserve_stats; https://github.com/cx-home/cx-core-code/issues/273
 // P1b). Guarded by free_spans_lock (the STW sweep holds it too).
 __global vgc_pool_decommit_spans = u64(0)
+
+// THE RESIDENT RESERVE (https://github.com/cx-home/cx-core-code/issues/273 P1b): the heap
+// keeps the spans a program freed resident, up to the peak of committed span pages
+// (carved arena pages less the cold, decommitted pool) the process has already
+// reached, and hands them out before it carves. A one-run cx query frees its load's
+// scratch and then allocates its first statement's arrays: the aged trim had
+// returned those spans to the OS two collections after the load, so every page of
+// the first statement faulted back in. Under the reserve neither the trim nor the
+// carve-side compensation decommits; a carve or a cold pop that takes the committed
+// pages past the reserve is compensated by the excess only, so the peak does not
+// rise where the hot pool can cover it (RTMEM-1's invariant). gc_collect() still
+// returns the whole pool (vgc_pool_trim_all: an explicit request).
+// VGC_RESIDENT_RESERVE=0 switches it off (the head's aged trim and whole-carve
+// compensation). vgc_resident_peak is written under free_spans_lock (the
+// compensation holds it; the sweep's trim runs with it held).
+__global vgc_resident_reserve_on = true
+__global vgc_resident_peak = u64(0)
+
+// vgc_committed_span_bytes: carved arena bytes less the cold (decommitted) pool —
+// the span pages the process holds committed (racy across arenas; a pacing read).
+fn vgc_committed_span_bytes() u64 {
+	n := int(C.vgc_atomic_load_u32(&u32(voidptr(&vgc_heap.narenas))))
+	mut carved := u64(0)
+	for i in 0 .. n {
+		carved += u64(vgc_heap.arenas[i].used)
+	}
+	cold := vgc_heap.pool_trimmed_bytes
+	if carved <= cold {
+		return 0
+	}
+	return carved - cold
+}
 const vgc_pool_trim_max_decommits = 128
 const vgc_pool_trim_max_examined = 2048
 
 fn vgc_pool_trim() {
+	if vgc_resident_reserve_on {
+		// the committed pages never exceed the reserve once it is noted here, so
+		// the trim has nothing above it to return: the pool stays resident
+		committed := vgc_committed_span_bytes()
+		if committed > vgc_resident_peak {
+			vgc_resident_peak = committed
+		}
+		return
+	}
 	if vgc_heap.pool_bytes == 0 {
 		return
 	}
@@ -5796,9 +5841,27 @@ fn vgc_committed_above_goal() bool {
 // pages, holding no allocator lock; it takes free_spans_lock, which every
 // pool mutation holds and the collector holds across its cycle, so the pool
 // is exclusive while it runs.
-fn vgc_pool_compensate(nbytes u64) {
+fn vgc_pool_compensate(nbytes_in u64) {
 	C.vgc_mutex_lock(&vgc_heap.free_spans_lock)
+	mut nbytes := nbytes_in
+	mut committed0 := u64(0)
+	if vgc_resident_reserve_on {
+		// the carve (or cold pop) is in the committed pages already: compensate
+		// only what it took past the reserve, and raise the reserve by what the
+		// pool cannot cover (noted again after the decommits, below)
+		committed0 = vgc_committed_span_bytes()
+		if committed0 <= vgc_resident_peak {
+			C.vgc_mutex_unlock(&vgc_heap.free_spans_lock)
+			return
+		}
+		if committed0 - vgc_resident_peak < nbytes {
+			nbytes = committed0 - vgc_resident_peak
+		}
+	}
 	if vgc_heap.pool_bytes < vgc_compensate_min_run * u64(vgc_page_size) {
+		if vgc_resident_reserve_on {
+			vgc_resident_peak = committed0
+		}
 		C.vgc_mutex_unlock(&vgc_heap.free_spans_lock)
 		return
 	}
@@ -5841,6 +5904,10 @@ fn vgc_pool_compensate(nbytes u64) {
 	}
 	C.vgc_atomic_add_u64(&vgc_large_lock_n[11], 1)
 	C.vgc_atomic_add_u64(&vgc_large_lock_n[12], C.vgc_now_ns() - pc0)
+	if vgc_resident_reserve_on && committed0 > done && committed0 - done > vgc_resident_peak {
+		// the pool could not cover the whole excess: the process's peak rose
+		vgc_resident_peak = committed0 - done
+	}
 	C.vgc_mutex_unlock(&vgc_heap.free_spans_lock)
 	if runs.n > 0 {
 		vgc_pool_comp_finish(runs)
