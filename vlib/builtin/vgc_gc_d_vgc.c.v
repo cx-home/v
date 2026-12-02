@@ -6246,6 +6246,13 @@ fn vgc_update_trigger() {
 	vgc_pace_cur_prev = vgc_grow_gate_prev_marked
 	vgc_burst = vgc_heap.gc_cycle > 0 && vgc_burst_next(vgc_burst_pace != 0, burst_cheap,
 		vgc_own_forced, vgc_grow_gate_prev_marked, since_alloc, marked)
+	if vgc_burst_trace != 0 {
+		// the burst predicate's readings, one line a cycle (VGC_BURST_TRACE=1; an instrument)
+		C.fprintf(C.stderr, c'[burst] gc=%llu marked=%llu prev=%llu since=%llu pause_us=%llu interval_us=%llu cheap=%d forced=%d burst=%d lns=%llu threads=%d\n',
+			u64(vgc_heap.gc_cycle), marked, vgc_grow_gate_prev_marked, since_alloc,
+			vgc_pace_cur_pause / 1000, vgc_pace_cur_interval / 1000, int(burst_cheap),
+			int(vgc_own_forced), int(vgc_burst), vgc_marked_large_noscan, vgc_scale_last)
+	}
 	mut lns := vgc_marked_large_noscan
 	if lns > marked {
 		lns = marked
