@@ -1934,7 +1934,9 @@ fn (mut g Gen) gen_anon_fn(mut node ast.AnonFn) {
 	// reclaimed lifetime's closures captured stayed reachable (79 MB over 20k
 	// frames, closure_lifetime_api_test's boehm run; cx-private#1894), and the
 	// release's free_uncollectable is a plain free there.
-	ctx_dup := if g.pref.gc_mode == .vgc {
+	// cx-home/v#105: with -d vgc_closure_owned the collector keeps a context
+	// through its closure's slot, so the context is an ordinary collectable block.
+	ctx_dup := if g.pref.gc_mode == .vgc && 'vgc_closure_owned' !in g.pref.compile_defines {
 		'builtin__memdup_uncollectable'
 	} else {
 		'builtin__memdup'

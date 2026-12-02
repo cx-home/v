@@ -1,4 +1,4 @@
-// vtest vflags: -gc vgc -enable-globals
+// vtest vflags: -gc vgc -enable-globals -d vgc_closure_owned
 // A capturing closure that no cgen proof reaches (cx-home/v#103, #104) lived
 // until `closure.release`: its context was a pinned root (cx-home/v#105). With
 // the collector owning closure contexts, a context lives while a word that

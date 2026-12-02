@@ -26,6 +26,9 @@ fn closure_alloc_platform() &u8 {
 			return unsafe { nil }
 		}
 	} $else {
+		$if vgc_closure_owned ? {
+			return closure_region_carve()
+		}
 		// Main OS environments use mmap to get aligned pages
 		p = unsafe {
 			C.mmap(0, g_closure.v_page_size * 2, C.PROT_READ | C.PROT_WRITE,
@@ -105,4 +108,40 @@ fn closure_init_once_platform() {
 	} $else {
 		C.v_closure_init_once(closure_init_body)
 	}
+}
+
+// cx-home/v#105: under -d vgc_closure_owned every slot page pair comes from one
+// reserved range, so the collector can tell a closure pointer by one compare
+// (builtin.vgc_closure_region) and shade the context its slot holds. The range
+// is reserved PROT_NONE once; each pair is made read-write as it is carved and
+// the collector's bound grows with it (it reads only carved pages).
+const closure_region_size = usize(1) << 30
+
+__global g_closure_region_lo = &u8(unsafe { nil })
+__global g_closure_region_used = usize(0)
+
+fn closure_region_carve() &u8 {
+	pair := usize(g_closure.v_page_size) * 2
+	if isnil(g_closure_region_lo) {
+		mut r := unsafe {
+			&u8(C.mmap(0, closure_region_size, C.PROT_NONE, C.MAP_ANONYMOUS | C.MAP_PRIVATE, -1, 0))
+		}
+		if r == &u8(C.MAP_FAILED) {
+			panic('closure: cannot reserve the closure range (cx-home/v#105)')
+		}
+		g_closure_region_lo = r
+	}
+	if g_closure_region_used + pair > closure_region_size {
+		panic('closure: the closure range is full (cx-home/v#105)')
+	}
+	p := unsafe { g_closure_region_lo + g_closure_region_used }
+	if unsafe { C.mprotect(p, pair, C.PROT_READ | C.PROT_WRITE) } != 0 {
+		return unsafe { nil }
+	}
+	g_closure_region_used += pair
+	$if vgc_closure_owned ? {
+		vgc_closure_region(g_closure_region_lo, g_closure_region_used,
+			usize(g_closure.v_page_size), usize(closure_size))
+	}
+	return p
 }
