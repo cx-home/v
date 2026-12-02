@@ -7220,20 +7220,75 @@ fn (mut g Gen) ref_or_deref_arg(arg ast.CallArg, expected_type_ ast.Type, lang a
 		// cx-home/v#105 part 5: a closure handed to C keeps its context pinned
 		pos := g.out.len
 		g.ref_or_deref_arg_ex(arg, expected_type_, lang, is_smartcast, false)
-		a := g.out.cut_to(pos).trim_space()
-		// __typeof__ does not evaluate its operand: the argument runs once
-		g.write('((__typeof__(&*(${a})))builtin__closure__closure_pin_c((voidptr)(${a})))')
+		g.closure_pin_c_wrap_from(pos)
 		return
 	}
 	g.ref_or_deref_arg_ex(arg, expected_type_, lang, is_smartcast, false)
+}
+
+// closure_c_pin_enabled: cx-home/v#105 part 5 — under -d vgc_closure_owned a
+// closure whose only later reference is in C memory keeps its context pinned.
+fn (mut g Gen) closure_c_pin_enabled() bool {
+	return g.pref.gc_mode == .vgc && 'vgc_closure_owned' in g.pref.compile_defines
+		&& g.cur_mod.name !in ['builtin', 'closure', 'builtin.closure']
+}
+
+// closure_pin_c_wrap_from wraps the expression written since `pos` in
+// closure_pin_c, keeping its C type; __typeof__ does not evaluate its operand,
+// so the expression still runs once.
+fn (mut g Gen) closure_pin_c_wrap_from(pos int) {
+	a := g.out.cut_to(pos).trim_space()
+	g.write('((__typeof__(&*(${a})))builtin__closure__closure_pin_c((voidptr)(${a})))')
+}
+
+// closure_pin_c_target_is_pure: an expression that can be written twice
+// (a variable or a field chain of one; no call, no index).
+fn closure_pin_c_target_is_pure(e ast.Expr) bool {
+	return match e {
+		ast.Ident { true }
+		ast.SelectorExpr { closure_pin_c_target_is_pure(e.expr) }
+		ast.ParExpr { closure_pin_c_target_is_pure(e.expr) }
+		else { false }
+	}
+}
+
+// closure_pin_c_after_store (cx-home/v#105 part 5): `c_struct.cb = f` stores a
+// fn value into a field of a C struct, which may live in C memory the collector
+// never scans — pin the stored closure's context, as a C call's fn argument is.
+// The field is read back after the store when its owner can be written twice;
+// otherwise a plain variable on the right is pinned instead.
+fn (mut g Gen) closure_pin_c_after_store(node ast.AssignStmt) {
+	if node.op != .assign || !g.closure_c_pin_enabled() {
+		return
+	}
+	for i, lx in node.left {
+		if lx !is ast.SelectorExpr || i >= node.left_types.len {
+			continue
+		}
+		sel := lx as ast.SelectorExpr
+		if g.table.final_sym(g.unwrap_generic(node.left_types[i])).kind != .function {
+			continue
+		}
+		if g.table.final_sym(g.unwrap_generic(sel.expr_type)).language != .c {
+			continue
+		}
+		if closure_pin_c_target_is_pure(sel.expr) {
+			g.write('builtin__closure__closure_pin_c((voidptr)(')
+			g.expr(lx)
+			g.writeln('));')
+		} else if i < node.right.len && node.right[i] is ast.Ident {
+			g.write('builtin__closure__closure_pin_c((voidptr)(')
+			g.expr(node.right[i])
+			g.writeln('));')
+		}
+	}
 }
 
 // closure_arg_needs_c_pin: under -d vgc_closure_owned, an argument of a C call
 // that is a fn value, or a fn value cast to another type (voidptr), may be a
 // capturing closure whose only later reference C holds (cx-home/v#105 part 5).
 fn (mut g Gen) closure_arg_needs_c_pin(arg ast.CallArg) bool {
-	if g.pref.gc_mode != .vgc || 'vgc_closure_owned' !in g.pref.compile_defines
-		|| g.cur_mod.name in ['builtin', 'closure', 'builtin.closure'] {
+	if !g.closure_c_pin_enabled() {
 		return false
 	}
 	if g.table.final_sym(g.unwrap_generic(arg.typ)).kind == .function {

@@ -1059,6 +1059,14 @@ fn (mut g Gen) struct_init_field(sfield ast.StructInitField, language ast.Langua
 			}
 		}
 	}
+	if field_unwrap_sym.kind == .function && g.cur_struct_init_typ != 0
+		&& g.table.final_sym(g.cur_struct_init_typ).language == .c && g.closure_c_pin_enabled() {
+		// cx-home/v#105 part 5: a C struct value may be copied into C memory
+		pos := g.out.len
+		g.struct_init_field_value(sfield)
+		g.closure_pin_c_wrap_from(pos)
+		return
+	}
 	g.struct_init_field_value(sfield)
 }
 
