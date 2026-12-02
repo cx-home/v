@@ -652,8 +652,10 @@ pub fn vgc_mark_held_selftest() u32 {
 	if vgc_stop_weighs(30 * us, ms, 20) || vgc_mark_plan_count(8, 30 * us, ms, 20, 0, true, 0, big, true) != 1 {
 		return 4
 	}
-	// the stop weighs once the work times the held mutators reaches the line
-	if !vgc_stop_weighs(50 * us, ms, 20) || vgc_stop_weighs(5 * ms, ms, 1) {
+	// the stop weighs once the work times the held mutators reaches the line; one held
+	// thread weighs as two (https://github.com/cx-home/cx-core-code/issues/324, case 19)
+	if !vgc_stop_weighs(50 * us, ms, 20) || !vgc_stop_weighs(5 * ms, ms, 1)
+		|| vgc_stop_weighs(400 * us, ms, 1) {
 		return 5
 	}
 	// one mutator (free 0): one marker per ms of work, as before
@@ -742,6 +744,36 @@ pub fn vgc_mark_held_selftest() u32 {
 	// the floor bounds it: 30 held on 28 free over a 5 ms mark — the quarter (7)
 	if vgc_mark_plan_count(8, 5 * ms, ms, 30, 28, true, 2, big, true) != 7 {
 		return 18
+	}
+	// https://github.com/cx-home/cx-core-code/issues/324: a stop that holds ONE program
+	// thread plans as a stop that holds two. The lone thread waits out its own mark
+	// as a second one would, and cx runs the same program both ways: a built
+	// executable on the main thread alone, the plain run on a second thread its main
+	// thread waits for. Held one, the plan gave the built executable one marker for
+	// its 1.9-2.05 ms mark until a mark crossed 2 ms (63-155 collections, about a
+	// million rows of w26 gen), where the plain run took the under-the-line floor from
+	// its early marks and stayed parallel: gen 1M 2,181-2,193 ms against 2,130-2,135
+	// (pbm1, release 1e648c2b7), 2,141-2,152 with a second marker; the plain run on
+	// one marker (VGC_MARK_WORKERS=1) 2,197-2,207. A one-paced stop (several false),
+	// a marked set over the floor, a free box (the weighed stop is offered 8 CPUs):
+	// the same count for one held thread as for two at every step of a growing mark.
+	for w in [u64(300), 400, 600, 900, 1200, 1900] {
+		work := w * us
+		free1 := if vgc_stop_weighs(work, ms, 1) { 8 } else { 0 }
+		free2 := if vgc_stop_weighs(work, ms, 2) { 8 } else { 0 }
+		if vgc_mark_plan_count(8, work, ms, 1, free1, true, 0, big, false) != vgc_mark_plan_count(8,
+			work, ms, 2, free2, true, 0, big, false) {
+			return 19
+		}
+	}
+	// a 600 us mark on one held thread: the under-the-line floor, four markers; a
+	// 400 us one (twice it is under the line) and a busy box (free 0): one
+	free600 := if vgc_stop_weighs(600 * us, ms, 1) { 8 } else { 0 }
+	free400 := if vgc_stop_weighs(400 * us, ms, 1) { 8 } else { 0 }
+	if vgc_mark_plan_count(8, 600 * us, ms, 1, free600, true, 0, big, false) != 4
+		|| vgc_mark_plan_count(8, 400 * us, ms, 1, free400, true, 0, big, false) != 1
+		|| vgc_mark_plan_count(8, 600 * us, ms, 1, 0, true, 0, big, false) != 1 {
+		return 20
 	}
 	return 0
 }
