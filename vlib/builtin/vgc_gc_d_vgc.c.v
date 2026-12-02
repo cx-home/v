@@ -2888,7 +2888,10 @@ fn vgc_scan_stack_range(lo usize, hi usize, w int) {
 	mut addr := lo
 	for addr + sizeof(usize) <= hi {
 		mut next := hi
-		n := C.vgc_stack_candidates(addr, hi, vgc_arena_lo, vgc_arena_hi, &hits[0], 64, &next)
+		// cx-home/v#105 R5: one pass reads the closure range too; vgc_shade turns a closure word
+		// into its context
+		n := C.vgc_stack_candidates2(addr, hi, vgc_arena_lo, vgc_arena_hi, vgc_closure_lo,
+			vgc_closure_lo + vgc_closure_len, &hits[0], 64, &next)
 		for k in 0 .. n {
 			at := hits[k]
 			val := C.vgc_load_word_u(at) // cx-home/v#92: unchecked by ASan
@@ -2906,28 +2909,6 @@ fn vgc_scan_stack_range(lo usize, hi usize, w int) {
 				}
 			} $else {
 				vgc_shade(val, w)
-			}
-		}
-		addr = next
-	}
-	if vgc_closure_len != 0 {
-		vgc_scan_stack_closures(lo, hi, w)
-	}
-}
-
-// cx-home/v#105: the stack words that point at a closure slot (the byte scan
-// again, over the closure range's bounds); each shades the slot's context.
-fn vgc_scan_stack_closures(lo usize, hi usize, w int) {
-	mut hits := [64]usize{}
-	mut addr := lo
-	for addr + sizeof(usize) <= hi {
-		mut next := hi
-		n := C.vgc_stack_candidates(addr, hi, vgc_closure_lo, vgc_closure_lo + vgc_closure_len,
-			&hits[0], 64, &next)
-		for k in 0 .. n {
-			ctx := vgc_closure_ctx_of(C.vgc_load_word_u(hits[k]))
-			if ctx != 0 {
-				vgc_shade(ctx, w)
 			}
 		}
 		addr = next
