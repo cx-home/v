@@ -721,11 +721,15 @@ pub fn vgc_mark_held_selftest() u32 {
 	if vgc_mark_plan_count(8, 60 * us, ms, 28, 28, true, 0, vgc_headroom_floor_lo, true) != 7 {
 		return 14
 	}
-	// a cycle paced as one thread plans as the head did over the floor too: a server
+	// a cycle paced as one thread does not take the quarter over the floor: a server
 	// whose 3-4 MB marked set crosses 4 MB (87 held at http-json-echo k=28) gets four
-	// markers under the line and one per ms over it, not 21 (misc-epic-70)
+	// markers under the line, not 21 (misc-epic-70).
+	// https://github.com/cx-home/cx-core-code/issues/324: and the same four OVER the
+	// line (it was one per ms: one marker for a 1.3 ms mark) — misc-epic-70 measured
+	// the quarter's 21 markers against four, never one against four, and one marker
+	// just over the line beside four just under it is the trap case 21 states.
 	if vgc_mark_plan_count(8, 60 * us, ms, 87, 28, true, 0, big, false) != 4
-		|| vgc_mark_plan_count(8, 1300 * us, ms, 87, 28, true, 0, big, false) != 1
+		|| vgc_mark_plan_count(8, 1300 * us, ms, 87, 28, true, 0, big, false) != 4
 		|| vgc_mark_plan_count(8, 1300 * us, ms, 87, 28, true, 0, huge, true) != 21 {
 		return 15
 	}
@@ -775,6 +779,55 @@ pub fn vgc_mark_held_selftest() u32 {
 		|| vgc_mark_plan_count(8, 600 * us, ms, 1, 0, true, 0, big, false) != 1 {
 		return 20
 	}
+	// https://github.com/cx-home/cx-core-code/issues/324: a stop that weighs its work
+	// (free CPUs) and is paced as one thread keeps the under-the-line floor on BOTH
+	// sides of the line, as cx-home/v#62 gave a stop paced as several. The floor held
+	// only under the line: 600 us of work fielded four markers and 1.9 ms one. cx's
+	// built w26 (pbm1-n324m1, release 3977a22a8 on the collector of case 19): gc 4
+	// marked 627 us on one marker, gc 5 344 us on four — recorded 4 x 344 = 1,376 us,
+	// over the line, under two — and gc 6 to the end (155 of 156 collections of 2M
+	// rows) ran one marker on a 1.6-1.9 ms mark; the plain run's four-marker mark
+	// took 518 us (2,072 us, two lines) and it kept two to four: gen 1M built 2,177-
+	// 2,199 ms against 2,131-2,133, 1.0215. Four markers on every collection
+	// (VGC_MARK_PAR_MIN_US=500 as a stand-in, pbm1-n324gz): 2,093-2,096 ms at 2.25 s
+	// of CPU against 2.17 s on one marker.
+	// one held thread, four free CPUs, 11 MB marked, paced as one:
+	m11 := u64(11) * 1024 * 1024
+	if vgc_mark_plan_count(8, 1376 * us, ms, 1, 4, true, 0, m11, false) != 4
+		|| vgc_mark_plan_count(8, 1900 * us, ms, 1, 4, true, 0, m11, false) != 4 {
+		return 21
+	}
+	// the count never drops as the work grows from 600 us to 8 ms, and from four
+	// lines up it is one marker per line as before (5 ms: five, 8 ms: the eight)
+	mut last := 0
+	for w in [u64(600), 999, 1000, 1376, 1900, 2072, 3000, 3999, 4000, 5000, 8000] {
+		n := vgc_mark_plan_count(8, w * us, ms, 1, 4, true, 0, m11, false)
+		if n < last || n < 4 {
+			return 22
+		}
+		last = n
+	}
+	if vgc_mark_plan_count(8, 5 * ms, ms, 1, 4, true, 0, m11, false) != 5
+		|| vgc_mark_plan_count(8, 8 * ms, ms, 1, 4, true, 0, m11, false) != 8 {
+		return 22
+	}
+	// three free CPUs: three; a stop that does not weigh (free 0: a busy box, or work
+	// under half the line on one thread) plans as before — one per ms over the line
+	if vgc_mark_plan_count(8, 1900 * us, ms, 1, 3, true, 0, m11, false) != 3
+		|| vgc_mark_plan_count(8, 1900 * us, ms, 1, 0, true, 0, m11, false) != 1
+		|| vgc_mark_plan_count(8, 3 * ms, ms, 1, 0, true, 0, m11, false) != 3
+		|| vgc_mark_plan_count(8, 400 * us, ms, 1, 0, true, 0, m11, false) != 1 {
+		return 23
+	}
+	// two held (the plain cx run) plan the same as one at every step, over the line too
+	for w in [u64(600), 1376, 1900, 3000, 5000] {
+		if vgc_mark_plan_count(8, w * us, ms, 1, 4, true, 0, m11, false) != vgc_mark_plan_count(8,
+			w * us, ms, 2, 4, true, 0, m11, false) {
+			return 24
+		}
+	}
+	// a stop paced as several is untouched by this rule: under the several-thread
+	// floor and with VGC_MARK_HELD_OVER_LINE=0 it is one per ms over the line (case 16)
 	return 0
 }
 
