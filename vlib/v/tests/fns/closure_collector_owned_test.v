@@ -356,7 +356,8 @@ fn closure_pool_worker(ch chan IntFn, out chan int) {
 	}
 }
 
-fn test_parked_in_a_channel_for_workers() {
+@[noinline]
+fn run_parked_in_a_channel() int {
 	ch := chan IntFn{cap: 512}
 	out := chan int{cap: 512}
 	// queue every closure first, collect while only the channel holds them
@@ -376,12 +377,20 @@ fn test_parked_in_a_channel_for_workers() {
 	}
 	ch.close()
 	ws.wait()
+	return sum
+}
+
+fn test_parked_in_a_channel_for_workers() {
+	before := used_mb()
+	sum := run_parked_in_a_channel()
 	mut want := 0
 	for r in 0 .. 400 {
 		want += r % 200 + 1
 	}
 	assert sum == want, 'closures parked in a channel ran with a wrong context: ${sum} != ${want}'
+	churn()
 	after := used_mb()
-	println('400 closures of 1 MB parked in a channel and run: ${after} MB live after')
-	assert after < 400, 'contexts of closures run from a channel were kept: ${after} MB'
+	grew := if after > before { after - before } else { u64(0) }
+	println('400 closures of 1 MB parked in a channel and run: +${grew} MB after (bound ${bound_mb} MB)')
+	assert grew < bound_mb, 'contexts of closures run from a channel were kept: +${grew} MB'
 }
