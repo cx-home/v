@@ -5059,7 +5059,15 @@ fn vgc_pool_keeps_whole(cand &VGC_Span, n u32, npages u32, cap u32) bool {
 		return false
 	}
 	if cap != 0 && n > cap {
-		return true
+		// under the resident reserve a HOT run is split before an arena tail is
+		// carved: the tail is pages the process never touched, the run pages it
+		// holds resident (https://github.com/cx-home/cx-core-code/issues/273 P1b: a
+		// one-run query's first statement carved its 65-page arrays off the tail
+		// beside the 6,240-page run its load freed, and each carve's compensation
+		// decommitted that run). A recurring size is still kept (below).
+		if !vgc_resident_reserve_on || cand.decommitted {
+			return true
+		}
 	}
 	// the span's own size recurs (s = n), or a recurring size the request
 	// would break still fits the run (a merged run: cx-home/v#58) — a size
@@ -5884,7 +5892,8 @@ fn vgc_pool_compensate(nbytes_in u64) {
 	mut o := vgc_heap.free_oversized
 	for o != unsafe { nil } && done < nbytes {
 		nxt := o.next // capture: a decommit re-pushes o at the list head
-		if !o.decommitted {
+		if !o.decommitted && (!vgc_resident_reserve_on
+			|| done + u64(o.npages) * u64(vgc_page_size) <= nbytes) {
 			done += u64(o.npages) * u64(vgc_page_size)
 			vgc_pool_trim_decommit(mut o)
 		}
@@ -6036,6 +6045,23 @@ fn vgc_pool_compensate_arena(arena_idx int, start usize, want u64, mut runs VGC_
 		head := s != unsafe { nil } && s.npages > 0 && s.base >= a.base
 			&& (s.base - a.base) / vgc_page_size == p
 		if head && s.pooled && !s.in_use && !s.decommitted && s.npages <= u32(vgc_max_pooled_pages) {
+			if vgc_resident_reserve_on
+				&& took + (run + u64(s.npages)) * u64(vgc_page_size) > want {
+				// under the resident reserve a compensation returns no more than the
+				// excess over the reserve: a span that would carry it past stays
+				// resident (https://github.com/cx-home/cx-core-code/issues/273 P1b: a
+				// 1-page carve's compensation decommitted a 6,240-page run whole)
+				if run >= vgc_compensate_min_run {
+					vgc_pool_comp_take_run(arena_idx, run_start, run, mut runs)
+					took += run * u64(vgc_page_size)
+					if runs.n >= vgc_comp_runs_max {
+						return took, p, false
+					}
+				}
+				run = 0
+				p += usize(s.npages)
+				continue
+			}
 			if run == 0 {
 				run_start = p
 			}
