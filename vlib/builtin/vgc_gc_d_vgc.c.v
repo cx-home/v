@@ -1452,8 +1452,12 @@ fn vgc_scan_perm_obj(lo usize, hi usize, w int) bool {
 	start := (lo + sizeof(usize) - 1) & ~(usize(sizeof(usize)) - 1)
 	mut addr := start
 	for addr + sizeof(usize) <= hi {
-		val := C.vgc_load_word(addr)
+		mut val := C.vgc_load_word(addr)
 		addr += sizeof(usize)
+		if val - vgc_closure_lo < vgc_closure_len {
+			// cx-home/v#105: a permanent object holding a closure holds its context
+			val = vgc_closure_ctx_of(val)
+		}
 		if val < vgc_arena_lo || val >= vgc_arena_hi {
 			continue
 		}
@@ -2906,6 +2910,28 @@ fn vgc_scan_stack_range(lo usize, hi usize, w int) {
 		}
 		addr = next
 	}
+	if vgc_closure_len != 0 {
+		vgc_scan_stack_closures(lo, hi, w)
+	}
+}
+
+// cx-home/v#105: the stack words that point at a closure slot (the byte scan
+// again, over the closure range's bounds); each shades the slot's context.
+fn vgc_scan_stack_closures(lo usize, hi usize, w int) {
+	mut hits := [64]usize{}
+	mut addr := lo
+	for addr + sizeof(usize) <= hi {
+		mut next := hi
+		n := C.vgc_stack_candidates(addr, hi, vgc_closure_lo, vgc_closure_lo + vgc_closure_len,
+			&hits[0], 64, &next)
+		for k in 0 .. n {
+			ctx := vgc_closure_ctx_of(C.vgc_load_word_u(hits[k]))
+			if ctx != 0 {
+				vgc_shade(ctx, w)
+			}
+		}
+		addr = next
+	}
 }
 
 // cx-home/v#92: ASan's fake stack. With detect_stack_use_after_return on, an
@@ -2994,6 +3020,15 @@ fn vgc_scan_thread_stack(idx int, lo usize, hi usize, spill_hi usize, w int) {
 // Shade marks an object grey (discovered but not yet scanned).
 // Translated from Go's shade() in mgcmark.go.
 fn vgc_shade(addr usize, w int) {
+	// cx-home/v#105: a closure slot keeps its context. Checked first: the closure
+	// range may lie between two arenas, inside [vgc_arena_lo, vgc_arena_hi).
+	if addr - vgc_closure_lo < vgc_closure_len {
+		ctx := vgc_closure_ctx_of(addr)
+		if ctx != 0 {
+			vgc_shade(ctx, w)
+		}
+		return
+	}
 	if addr < vgc_arena_lo || addr >= vgc_arena_hi {
 		return
 	}
