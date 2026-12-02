@@ -5512,6 +5512,11 @@ fn vgc_span_pop_finish(mut span VGC_Span) {
 // the cost stays flat meanwhile. RSS therefore tracks the recent working set
 // instead of the all-time high-water.
 const vgc_pool_trim_age = u32(2)
+
+// Pooled spans whose pages a trim or a compensation returned to the OS,
+// cumulative (vgc_resident_reserve_stats; https://github.com/cx-home/cx-core-code/issues/273
+// P1b). Guarded by free_spans_lock (the STW sweep holds it too).
+__global vgc_pool_decommit_spans = u64(0)
 const vgc_pool_trim_max_decommits = 128
 const vgc_pool_trim_max_examined = 2048
 
@@ -5611,6 +5616,7 @@ fn vgc_pool_trim_all() {
 // pool_bytes), flip the flag, re-push (cold list, pool_trimmed_bytes). The
 // pool_gen restamp on the cold push is irrelevant — cold spans never age.
 fn vgc_pool_trim_decommit(mut span VGC_Span) {
+	vgc_pool_decommit_spans++
 	vgc_pool_unlink(mut span)
 	vgc_pool_decommit_pages(span.base, usize(span.npages) * vgc_page_size)
 	span.decommitted = true
@@ -5927,6 +5933,7 @@ fn vgc_pool_comp_finish(runs VGC_CompRuns) {
 			mut s := unsafe { &VGC_Span(voidptr(C.vgc_atomic_load_u64(&u64(voidptr(&a.page_span[p]))))) }
 			n := usize(s.npages)
 			s.decommitted = true
+			vgc_pool_decommit_spans++
 			vgc_pool_push(mut s)
 			p += n
 		}
