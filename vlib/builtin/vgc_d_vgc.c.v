@@ -3176,6 +3176,10 @@ pub fn vgc_init() {
 	if climb_env != unsafe { nil } && C.atoll(climb_env) == 0 {
 		vgc_headroom_climb = false
 	}
+	pool_keep_env := C.getenv(c'VGC_POOL_KEEP')
+	if pool_keep_env != unsafe { nil } && C.atoll(pool_keep_env) == 0 {
+		vgc_pool_keep = false
+	}
 	climb_busy_env := C.getenv(c'VGC_CLIMB_BUSY')
 	if climb_busy_env != unsafe { nil } && C.atoll(climb_busy_env) == 0 {
 		vgc_climb_busy = false
@@ -5539,6 +5543,69 @@ fn vgc_span_pop_finish(mut span VGC_Span) {
 // the cost stays flat meanwhile. RSS therefore tracks the recent working set
 // instead of the all-time high-water.
 const vgc_pool_trim_age = u32(2)
+// https://github.com/cx-home/cx-private/issues/2037 (DESIGN-2037 M3 step 2): the pool keeps what
+// the next cycle can allocate, (goal - marked) + goal / 8 (vgc_pool_keep_bytes), and the excess
+// over it is returned in this sweep — oversized spans, then the sized lists largest first from
+// their oldest end, no age gate and no decommit cap (vgc_pool_trim_excess). The pooled spans
+// still committed sat ON TOP of the goal: cx's W2 row with M2 (pbm1-ce37hv 12-02, 52 s) held
+// marked 77 MB, goal 205, pool 283 MB, footprint 517 MB (= goal + pool within 5 %), and the aged,
+// 128-a-cycle trim returned ~4.6 MB a cycle of 51,046 spans. The working set a cycle re-pops is
+// inside (goal - marked), so cx #360's per-pool churn cannot come back through it.
+// VGC_POOL_KEEP=0: the aged trim alone, as the head.
+__global vgc_pool_keep = true
+
+fn vgc_pool_keep_bytes(goal u64, marked u64) u64 {
+	mut room := u64(0)
+	if goal > marked {
+		room = goal - marked
+	}
+	return room + goal / 8
+}
+
+// vgc_pool_keep_selftest checks vgc_pool_keep_bytes (bench/parallel-alloc/vgc_pool_excess_trim_test.v):
+// 0 = ok, else the number of the first failed case.
+pub fn vgc_pool_keep_selftest() u32 {
+	mb := u64(1024 * 1024)
+	// W2 with M2: goal 205, marked 77 -> 128 + 25.625 MB
+	if vgc_pool_keep_bytes(205 * mb, 77 * mb) != 128 * mb + 205 * mb / 8 {
+		return 1
+	}
+	// a goal under the marked set (a cycle that grew past it): the eighth alone
+	if vgc_pool_keep_bytes(64 * mb, 80 * mb) != 8 * mb {
+		return 2
+	}
+	if vgc_pool_keep_bytes(0, 0) != 0 {
+		return 3
+	}
+	return 0
+}
+
+fn vgc_pool_trim_excess() {
+	if !vgc_pool_keep || vgc_heap.gc_cycle == 0 {
+		return
+	}
+	keep := vgc_pool_keep_bytes(C.vgc_atomic_load_u64(&vgc_heap.next_gc), C.vgc_atomic_load_u64(&vgc_heap.heap_marked))
+	if vgc_heap.pool_bytes <= keep {
+		return
+	}
+	mut o := vgc_heap.free_oversized
+	for o != unsafe { nil } && vgc_heap.pool_bytes > keep {
+		nxt := o.next // capture: a decommit re-pushes o at the list head
+		if !o.decommitted {
+			vgc_pool_trim_decommit(mut o)
+		}
+		o = unsafe { nxt }
+	}
+	for idx := vgc_max_pooled_pages; idx >= 1 && vgc_heap.pool_bytes > keep; idx-- {
+		mut s := vgc_heap.free_spans_tail[idx]
+		for s != unsafe { nil } && vgc_heap.pool_bytes > keep {
+			prv := s.prev
+			vgc_pool_trim_decommit(mut s)
+			s = unsafe { prv }
+		}
+	}
+}
+
 const vgc_pool_trim_max_decommits = 128
 const vgc_pool_trim_max_examined = 2048
 
@@ -5546,6 +5613,7 @@ fn vgc_pool_trim() {
 	if vgc_heap.pool_bytes == 0 {
 		return
 	}
+	vgc_pool_trim_excess()
 	cyc := u32(vgc_heap.gc_cycle)
 	mut decommits := 0
 	mut examined := 0
