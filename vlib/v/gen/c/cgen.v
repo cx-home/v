@@ -177,6 +177,7 @@ mut:
 	inside_call                          bool
 	inside_curry_call                    bool // inside foo()()!, foo()()?, foo()()
 	inside_dump_fn                       bool
+	closure_pin_registrar                bool // cx-home/v#105 R2: the args of builtin's at_exit, which hands its fn to C.atexit
 	inside_c_extern                      bool // inside `@[c_extern] fn C.somename(param1 int, param2 voidptr, param3 &char) &char`
 	active_call_generic_names            []string
 	active_call_concrete_types           []ast.Type
