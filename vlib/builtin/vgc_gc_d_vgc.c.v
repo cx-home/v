@@ -3700,8 +3700,8 @@ fn vgc_mark_last_work() u64 {
 // stop (cx-private#1869). With four markers and four walkers the mean stop
 // went 482 -> 345 us. vgc_stop_weighed_cpus answers, for work below its
 // line, the CPUs the pool may take this stop: 0 when the work times the
-// registered mutators stays below the line (a one-thread program plans as
-// before), else the CPUs the rest of the box leaves free (vgc_box_free_cpus;
+// registered mutators stays below the line (one thread counts as two,
+// vgc_stop_weighs), else the CPUs the rest of the box leaves free (vgc_box_free_cpus;
 // 0 on a busy box). VGC_STOP_WEIGH=0: the lines alone, as before.
 fn vgc_stop_weighed_cpus(work u64, line u64) int {
 	if !vgc_stop_weigh {
@@ -3718,10 +3718,23 @@ fn vgc_stop_weighed_cpus(work u64, line u64) int {
 }
 
 // vgc_stop_weighs: does a stop that holds `held` mutators weigh its work by
-// them — more than one held, and the work times the held threads at the line.
+// them — the work times the held threads at the line.
+// https://github.com/cx-home/cx-core-code/issues/324: one held thread weighs as two.
+// It waits out its own mark as a second thread would, and an embedder that parks
+// its main thread on the program's (the plain cx run: two held) must plan as one
+// that runs the program on the main thread (cx's built executable: one held).
+// Held one, the built executable kept one marker on a 1.9-2.05 ms mark for its
+// first 63-155 collections, where the plain run took the under-the-line floor
+// from its early marks: w26 gen 1M 2,181-2,193 ms against 2,130-2,135 on pbm1,
+// 2,141-2,152 with a second marker. A one-thread mark under half the line still
+// plans one marker (vgc_mark_held_selftest cases 5, 19, 20).
 @[inline]
 fn vgc_stop_weighs(work u64, line u64, held int) bool {
-	return held > 1 && work * u64(held) >= line
+	if held < 1 {
+		return false
+	}
+	h := if held < 2 { u64(2) } else { u64(held) }
+	return work * h >= line
 }
 
 fn vgc_mark_plan() int {
