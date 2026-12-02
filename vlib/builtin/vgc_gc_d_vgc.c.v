@@ -4784,6 +4784,13 @@ fn vgc_drain_mark_work_n(budget int) int {
 //                   *looks* like a heap pointer can false-positive; confirm via
 //                   the object's size class / recorded type.)
 fn vgc_verify_mark_closure() {
+	vgc_verify_mark_closure_n(true)
+}
+
+// vgc_verify_mark_closure_n walks the heap as vgc_verify_mark_closure says and
+// answers the violation count; report=false prints nothing (cx-home/v#105 R4's
+// selftest counts the violations one changed mark bit makes).
+fn vgc_verify_mark_closure_n(report bool) int {
 	mut violations := 0
 	mut scan_viol := 0
 	for i in 0 .. vgc_heap.nspans {
@@ -4828,7 +4835,7 @@ fn vgc_verify_mark_closure() {
 						if tidx < tspan.nelems && C.vgc_bitmap_get(tspan.alloc_bits, tidx) != 0
 							&& C.vgc_bitmap_get(tspan.mark_bits, tidx) == 0 {
 							// Marked referrer -> allocated-but-unmarked referent: closure broken.
-							if violations < 40 {
+							if report && violations < 40 {
 								C.vgc_verify_report(u64(if span.noscan { 1 } else { 0 }),
 									u64(obj_addr), u64(span.elem_size), u64(addr - obj_addr), u64(
 									tspan.base + usize(tidx) * usize(tspan.elem_size)),
@@ -4845,11 +4852,12 @@ fn vgc_verify_mark_closure() {
 			}
 		}
 	}
-	if violations > 0 {
+	if report && violations > 0 {
 		// tag 0xC105 = "CLOS(ure)" total; tag 0x5CA0 = SCAN-only (definite-bug) subset.
 		C.vgc_say(0xc105, u64(violations))
 		C.vgc_say(0x5ca0, u64(scan_viol))
 	}
+	return violations
 }
 
 // vgc_rootfind_active gates the per-region scan: enumerate is only invoked when
