@@ -346,3 +346,42 @@ fn test_threads_create_closures_during_collections() {
 	println('8 threads x 60,000 closures, ${cycles} forced collections: ${bad} wrong answers')
 	assert bad == 0, '${bad} closures ran with a wrong context while threads created closures during collections'
 }
+
+// ---- parked for worker threads: closures queued in a channel ----------------
+
+fn closure_pool_worker(ch chan IntFn, out chan int) {
+	for {
+		f := <-ch or { break }
+		out <- f(3)
+	}
+}
+
+fn test_parked_in_a_channel_for_workers() {
+	ch := chan IntFn{cap: 512}
+	out := chan int{cap: 512}
+	// queue every closure first, collect while only the channel holds them
+	for r in 0 .. 400 {
+		seed := u8(r % 200 + 1)
+		ch <- capture(seed)
+	}
+	churn()
+	churn()
+	mut ws := []thread{}
+	for _ in 0 .. 4 {
+		ws << spawn closure_pool_worker(ch, out)
+	}
+	mut sum := 0
+	for _ in 0 .. 400 {
+		sum += <-out
+	}
+	ch.close()
+	ws.wait()
+	mut want := 0
+	for r in 0 .. 400 {
+		want += r % 200 + 1
+	}
+	assert sum == want, 'closures parked in a channel ran with a wrong context: ${sum} != ${want}'
+	after := used_mb()
+	println('400 closures of 1 MB parked in a channel and run: ${after} MB live after')
+	assert after < 400, 'contexts of closures run from a channel were kept: ${after} MB'
+}
