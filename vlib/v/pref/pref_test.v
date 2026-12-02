@@ -779,3 +779,37 @@ fn test_wayland_only_linux_session_surfaces_a_v_error_for_gg() {
 	assert output.contains('Wayland-only Linux session without `-d sokol_wayland`')
 	assert !output.contains('C error. This should never happen.')
 }
+
+// cx-home/v#105: a vgc build on a unix target owns closure contexts by default
+// (the collector keeps a capturing closure's context through its slot);
+// `-d vgc_closure_pinned` keeps the pinned contexts of before, and every other
+// collector, Windows and -freestanding never get the define.
+fn test_vgc_closure_owned_is_the_vgc_default() {
+	target := os.join_path(vroot, 'examples', 'hello_world.v')
+	def, _ := pref.parse_args_and_show_errors([], ['', '-os', 'linux', target], false)
+	assert def.gc_mode == .vgc
+	assert 'vgc_closure_owned' in def.compile_defines
+	assert 'vgc_closure_owned' in def.compile_defines_all
+	vgc, _ := pref.parse_args_and_show_errors([], ['', '-os', 'macos', '-gc', 'vgc', target],
+		false)
+	assert 'vgc_closure_owned' in vgc.compile_defines
+	e, _ := pref.parse_args_and_show_errors([], ['', '-os', 'linux', '-gc', 'e', target], false)
+	assert 'vgc_closure_owned' in e.compile_defines
+	assert e.compile_defines.filter(it == 'vgc_closure_owned').len == 1
+	pinned, _ := pref.parse_args_and_show_errors([], ['', '-os', 'linux', '-d',
+		'vgc_closure_pinned', target], false)
+	assert pinned.gc_mode == .vgc
+	assert 'vgc_closure_owned' !in pinned.compile_defines
+	boehm, _ := pref.parse_args_and_show_errors([], ['', '-os', 'linux', '-gc', 'boehm', target],
+		false)
+	assert 'vgc_closure_owned' !in boehm.compile_defines
+	none_gc, _ := pref.parse_args_and_show_errors([], ['', '-os', 'linux', '-gc', 'none', target],
+		false)
+	assert 'vgc_closure_owned' !in none_gc.compile_defines
+	win, _ := pref.parse_args_and_show_errors([], ['', '-os', 'windows', '-gc', 'vgc', target],
+		false)
+	assert 'vgc_closure_owned' !in win.compile_defines
+	bare, _ := pref.parse_args_and_show_errors([], ['', '-os', 'linux', '-freestanding', '-gc',
+		'vgc', target], false)
+	assert 'vgc_closure_owned' !in bare.compile_defines
+}
