@@ -52,7 +52,7 @@ fn test_sixteen_threads_adding_200_mb_live_over_200_mb_live_collect_at_most_once
 	}
 	outs := ths.wait()
 	c1 := gc_cycles()
-	dump('vgc_burst_pace', c1 - c0 + 1)
+	pace_dump('vgc_burst_pace', c1 - c0 + 1)
 	mut kept := u64(0)
 	for o in outs {
 		kept += u64(o.len)
@@ -92,8 +92,8 @@ fn today_extra(r VgcPaceRec, k VgcPaceKnobs) u64 {
 	return if e > cap { cap } else { e }
 }
 
-// dump prints the pacer's records of the last n cycles, oldest first (vgc_pace_rec)
-fn dump(tag string, n u64) {
+// pace_dump prints the pacer's records of the last n cycles, oldest first (vgc_pace_rec)
+fn pace_dump(tag string, n u64) {
 	m := if n > 16 { u64(16) } else { n }
 	for b := int(m) - 1; b >= 0; b-- {
 		r := vgc_pace_rec(b)
