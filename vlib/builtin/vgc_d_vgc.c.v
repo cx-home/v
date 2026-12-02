@@ -943,6 +943,45 @@ __global vgc_perturb_count = u64(0)
 // Fast bounds check for pointer validation
 __global vgc_arena_lo = usize(0)
 __global vgc_arena_hi = usize(0)
+
+// cx-home/v#105: the closure region. Under -d vgc_closure_owned the closure
+// runtime takes its slot pages from one reserved range and a closure's context
+// is an ordinary collectable object: a word that points at a closure slot in
+// [vgc_closure_lo, vgc_closure_lo + vgc_closure_len) shades the context stored
+// in the slot's metadata word, one page below it (vgc_closure_ctx_of). The
+// range is laid out in pairs of pages, [metadata page | executable page].
+__global vgc_closure_lo = usize(0)
+__global vgc_closure_len = usize(0)
+__global vgc_closure_page = usize(0)
+__global vgc_closure_slot = usize(0)
+
+// vgc_closure_region is called by the closure runtime each time it carves a
+// page pair from its range (the collector reads only carved pages).
+pub fn vgc_closure_region(lo voidptr, len usize, page usize, slot usize) {
+	vgc_closure_page = page
+	vgc_closure_slot = slot
+	vgc_closure_lo = usize(lo)
+	C.vgc_atomic_fence()
+	vgc_closure_len = len
+}
+
+// vgc_closure_ctx_of answers the context of the closure slot at addr (0 when
+// addr is not a slot's entry or the slot holds none). The caller has checked
+// addr - vgc_closure_lo < vgc_closure_len. A metadata word that points back
+// into the range is a free-list link, not a context.
+@[inline]
+fn vgc_closure_ctx_of(addr usize) usize {
+	off := addr - vgc_closure_lo
+	in_pair := off % (vgc_closure_page * 2)
+	if in_pair < vgc_closure_page || (in_pair - vgc_closure_page) % vgc_closure_slot != 0 {
+		return 0
+	}
+	ctx := unsafe { *(&usize(voidptr(addr - vgc_closure_page))) }
+	if ctx - vgc_closure_lo < vgc_closure_len {
+		return 0
+	}
+	return ctx
+}
 // Effective arena-count ceiling. Set by vgc_init: the DEFAULT is derived from
 // physical RAM (whole 64 MB arenas, clamped to [vgc_default_min_arenas,
 // vgc_max_arenas]) — the hard wall sits where further growth would be swap
