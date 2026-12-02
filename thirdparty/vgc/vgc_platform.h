@@ -4233,18 +4233,22 @@ static inline int vgc_touched_ranges(uintptr_t lo, uintptr_t hi, uintptr_t* los,
 #else
   #define VGC_WORD_MEMCPY memcpy
 #endif
-VGC_NO_ASAN VGC_STACK_SCAN_FN int vgc_stack_candidates(uintptr_t a, uintptr_t hi, uintptr_t alo, uintptr_t ahi,
-                                           uintptr_t* out, int cap, uintptr_t* next) {
+// cx-home/v#105 R5: vgc_stack_candidates2 reads the words once for two ranges, [alo, ahi) (the arenas'
+// bounds) and [blo, bhi) (the closure range; empty when no closure exists), instead of a second byte
+// pass over every stack for the closure range: one more unsigned compare a word.
+VGC_NO_ASAN VGC_STACK_SCAN_FN int vgc_stack_candidates2(uintptr_t a, uintptr_t hi, uintptr_t alo, uintptr_t ahi,
+                                           uintptr_t blo, uintptr_t bhi, uintptr_t* out, int cap, uintptr_t* next) {
     const uintptr_t W = sizeof(uintptr_t);
     if (cap < 1) {
         *next = a;
         return 0;
     }
-    if (hi < a || hi - a < W || ahi <= alo) {
+    const uintptr_t span = ahi > alo ? ahi - alo : 0;
+    const uintptr_t bspan = bhi > blo ? bhi - blo : 0;
+    if (hi < a || hi - a < W || (span == 0 && bspan == 0)) {
         *next = hi;
         return 0;
     }
-    const uintptr_t span = ahi - alo;
     const uintptr_t last = hi - W; // the last offset whose word lies below hi
     int n = 0;
     while (a <= last && last - a >= 7) {
@@ -4257,10 +4261,10 @@ VGC_NO_ASAN VGC_STACK_SCAN_FN int vgc_stack_candidates(uintptr_t a, uintptr_t hi
         VGC_WORD_MEMCPY(&v5, (const void*)(a + 5), W);
         VGC_WORD_MEMCPY(&v6, (const void*)(a + 6), W);
         VGC_WORD_MEMCPY(&v7, (const void*)(a + 7), W);
-        unsigned m = (unsigned)(v0 - alo < span) | (unsigned)(v1 - alo < span) << 1
-            | (unsigned)(v2 - alo < span) << 2 | (unsigned)(v3 - alo < span) << 3
-            | (unsigned)(v4 - alo < span) << 4 | (unsigned)(v5 - alo < span) << 5
-            | (unsigned)(v6 - alo < span) << 6 | (unsigned)(v7 - alo < span) << 7;
+        unsigned m = (unsigned)((v0 - alo < span) | (v0 - blo < bspan)) | (unsigned)((v1 - alo < span) | (v1 - blo < bspan)) << 1
+            | (unsigned)((v2 - alo < span) | (v2 - blo < bspan)) << 2 | (unsigned)((v3 - alo < span) | (v3 - blo < bspan)) << 3
+            | (unsigned)((v4 - alo < span) | (v4 - blo < bspan)) << 4 | (unsigned)((v5 - alo < span) | (v5 - blo < bspan)) << 5
+            | (unsigned)((v6 - alo < span) | (v6 - blo < bspan)) << 6 | (unsigned)((v7 - alo < span) | (v7 - blo < bspan)) << 7;
         if (m != 0) {
             for (unsigned k = 0; k < 8; k++) {
                 if ((m >> k) & 1u) {
@@ -4277,7 +4281,7 @@ VGC_NO_ASAN VGC_STACK_SCAN_FN int vgc_stack_candidates(uintptr_t a, uintptr_t hi
     for (; a <= last; a++) {
         uintptr_t v;
         VGC_WORD_MEMCPY(&v, (const void*)a, W);
-        if (v - alo < span) {
+        if ((v - alo < span) | (v - blo < bspan)) {
             out[n++] = a;
             if (n == cap) {
                 *next = a + 1;
@@ -4287,6 +4291,19 @@ VGC_NO_ASAN VGC_STACK_SCAN_FN int vgc_stack_candidates(uintptr_t a, uintptr_t hi
     }
     *next = hi;
     return n;
+}
+
+VGC_NO_ASAN VGC_STACK_SCAN_FN int vgc_stack_candidates(uintptr_t a, uintptr_t hi, uintptr_t alo, uintptr_t ahi,
+                                           uintptr_t* out, int cap, uintptr_t* next) {
+    if (ahi <= alo) {
+        if (cap >= 1) {
+            *next = hi;
+        } else {
+            *next = a;
+        }
+        return 0;
+    }
+    return vgc_stack_candidates2(a, hi, alo, ahi, 0, 0, out, cap, next);
 }
 
 #endif // VGC_PLATFORM_H
