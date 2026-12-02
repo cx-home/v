@@ -1835,6 +1835,14 @@ fn (mut g Gen) c_call_name(node ast.CallExpr, cname string) string {
 	return alias_name
 }
 
+// closure_ctx_tagged: under -d vgc_closure_owned (cx-home/v#105) a capturing
+// closure's context begins with a word the closure runtime sets to its slot's
+// tag, so a slot whose context block was freed and handed to another object
+// is known dead (closure_region_reclaim) even though the block reads allocated.
+fn (g &Gen) closure_ctx_tagged() bool {
+	return g.pref.gc_mode == .vgc && 'vgc_closure_owned' in g.pref.compile_defines
+}
+
 fn (mut g Gen) closure_ctx(node ast.FnDecl) string {
 	mut fn_name := node.name
 	generic_names := if node.is_anon {
@@ -1941,7 +1949,14 @@ fn (mut g Gen) gen_anon_fn(mut node ast.AnonFn) {
 	} else {
 		'builtin__memdup'
 	}
-	g.write('builtin__closure__closure_create_with_data(${fn_name}, (${ctx_struct}*) ${ctx_dup}(&(${ctx_struct}){')
+	// cx-home/v#105 R3: an owned context carries its slot's tag in its first
+	// word (closure_ctx_tagged); closure_create_tagged writes it.
+	create_fn := if g.closure_ctx_tagged() {
+		'builtin__closure__closure_create_tagged(${fn_name}, '
+	} else {
+		'builtin__closure__closure_create_with_data(${fn_name}, '
+	}
+	g.write('${create_fn}(${ctx_struct}*) ${ctx_dup}(&(${ctx_struct}){')
 	g.indent++
 	for var in node.inherited_vars {
 		mut has_inherited := false
@@ -2030,7 +2045,11 @@ fn (mut g Gen) gen_anon_fn(mut node ast.AnonFn) {
 		}
 	}
 	g.indent--
-	g.write('}, sizeof(${ctx_struct})), true)')
+	if g.closure_ctx_tagged() {
+		g.write('}, sizeof(${ctx_struct})))')
+	} else {
+		g.write('}, sizeof(${ctx_struct})), true)')
+	}
 
 	g.empty_line = false
 }
@@ -2047,6 +2066,12 @@ fn (mut g Gen) gen_anon_fn_decl(mut node ast.AnonFn) {
 		if ctx_struct !in g.closure_structs {
 			g.closure_structs << ctx_struct
 			g.definitions.writeln('${ctx_struct} {')
+			if g.closure_ctx_tagged() {
+				// cx-home/v#105 R3: the slot tag, first so the closure runtime
+				// finds it without the struct's layout; the body reads its
+				// captures by name, and the literal leaves it 0
+				g.definitions.writeln('\tusize _v105_slot;')
+			}
 			for var in node.inherited_vars {
 				mut resolved_var_typ := g.closure_inherited_var_type(node, var)
 				// When the variable is auto-heap promoted, the closure struct

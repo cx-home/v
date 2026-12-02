@@ -1005,6 +1005,24 @@ pub fn vgc_closure_ctx_freed(ctx voidptr) bool {
 	return idx < span.nelems && C.vgc_bitmap_get(span.alloc_bits, idx) == 0
 }
 
+// vgc_closure_ctx_word answers the first word of the object at ctx when ctx
+// lies in a span in use, else 0 (cx-home/v#105 R3: the closure runtime reads a
+// context's slot tag through it; a span let go is never read).
+pub fn vgc_closure_ctx_word(ctx voidptr) usize {
+	a := usize(ctx)
+	if a < vgc_arena_lo || a >= vgc_arena_hi {
+		return 0
+	}
+	span := vgc_find_span(ctx)
+	if span == unsafe { nil } || !span.in_use || span.elem_size == 0 {
+		return 0
+	}
+	if a + sizeof(usize) > span.base + usize(span.elem_size) * usize(span.nelems) {
+		return 0
+	}
+	return unsafe { *(&usize(ctx)) }
+}
+
 // vgc_closure_ctx_of answers the context of the closure slot at addr (0 when
 // addr is not a slot's entry or the slot holds none). The caller has checked
 // addr - vgc_closure_lo < vgc_closure_len. A metadata word that points back
