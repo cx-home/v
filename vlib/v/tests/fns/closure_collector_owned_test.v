@@ -349,17 +349,26 @@ fn test_threads_create_closures_during_collections() {
 
 // ---- parked for worker threads: closures queued in a channel ----------------
 
-fn closure_pool_worker(ch chan IntFn, out chan int) {
+struct Pool {
+	ch  chan IntFn
+	out chan int
+}
+
+fn closure_pool_worker(p &Pool) {
 	for {
-		f := <-ch or { break }
-		out <- f(3)
+		f := <-p.ch or { break }
+		p.out <- f(3)
 	}
 }
 
 @[noinline]
 fn run_parked_in_a_channel() int {
-	ch := chan IntFn{cap: 512}
-	out := chan int{cap: 512}
+	p := &Pool{
+		ch:  chan IntFn{cap: 512}
+		out: chan int{cap: 512}
+	}
+	ch := p.ch
+	out := p.out
 	// queue every closure first, collect while only the channel holds them
 	for r in 0 .. 400 {
 		seed := u8(r % 200 + 1)
@@ -369,7 +378,7 @@ fn run_parked_in_a_channel() int {
 	churn()
 	mut ws := []thread{}
 	for _ in 0 .. 4 {
-		ws << spawn closure_pool_worker(ch, out)
+		ws << spawn closure_pool_worker(p)
 	}
 	mut sum := 0
 	for _ in 0 .. 400 {
