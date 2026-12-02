@@ -1825,3 +1825,42 @@ pub fn vgc_verify_closure_hop_selftest(holder voidptr, ctx voidptr) (u32, int, i
 	}
 	return 0, n_marked, n_unmarked
 }
+
+// vgc_span_init_zero_selftest (cx-home/v#105 S8): under -d vgc_closonly / -d vgc_verify
+// a span handed out again starts zeroed, so the closure verifier never reads a
+// previous size class's words in a slot whose owner was stopped between the
+// slot's claim and its own memset (the S8 soak's NOSCAN 'c105' lines: the
+// span's newest slot, free_index = slot + 1, holding an old context's bytes).
+// The span is a descriptor over a malloc'd buffer filled with 0xab; its slot is
+// a live span's, whose in-use bit is already set, so vgc_span_init's publish
+// changes no heap bit. Answers the bytes left nonzero (-1: no live span found).
+pub fn vgc_span_init_zero_selftest() int {
+	probe := unsafe { malloc(64) }
+	live := vgc_find_span(probe)
+	if live == unsafe { nil } || !live.in_use {
+		return -1
+	}
+	class_idx := u8(C.vgc_size_class(u32(48)))
+	npages := C.vgc_get_class_npages(int(class_idx))
+	n := usize(npages) * usize(vgc_page_size)
+	buf := unsafe { C.malloc(n) }
+	if buf == unsafe { nil } {
+		return -1
+	}
+	unsafe { C.memset(buf, 0xab, n) }
+	mut s := VGC_Span{
+		base:   usize(buf)
+		npages: u32(npages)
+		slot:   live.slot
+	}
+	vgc_span_init(mut s, class_idx, true)
+	mut left := 0
+	for i in 0 .. n {
+		if unsafe { (&u8(buf))[i] } != 0 {
+			left++
+		}
+	}
+	unsafe { C.free(buf) }
+	_ = probe
+	return left
+}
