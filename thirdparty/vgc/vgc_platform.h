@@ -3035,9 +3035,48 @@ static inline int vgc_thread_regs(int idx, uintptr_t* sp_out, uintptr_t* regs, i
     #elif defined(__aarch64__)
       for (int i = 0; i < 31 && c < 32; i++) s->regs[c++] = (uintptr_t)uc->uc_mcontext.regs[i];
       s->sp = (uintptr_t)uc->uc_mcontext.sp;
+      // cx-home/v#105 R1: the NEON lanes, as the darwin stop reads them. A closure
+      // thunk hands its context to the body in d17 (ldr d17, ctx; ldr x16, fn;
+      // br x16): between the thunk's first instruction and the body's copy to
+      // its frame the context is in that lane alone, and a collector-owned
+      // context is no pinned root. The kernel's signal frame keeps the lanes in
+      // the fpsimd record of __reserved (head: magic, size; then fpsr, fpcr,
+      // vregs[32] at byte 16).
+      {
+          const unsigned char* r = (const unsigned char*)uc->uc_mcontext.__reserved;
+          size_t off = 0;
+          while (off + 16 <= sizeof(uc->uc_mcontext.__reserved)) {
+              const uint32_t* h = (const uint32_t*)(r + off);
+              uint32_t magic = h[0], size = h[1];
+              if (magic == 0 || size < 16) break;
+              if (magic == 0x46508001u) { // FPSIMD_MAGIC
+                  if (off + 16 + 512 <= sizeof(uc->uc_mcontext.__reserved)) {
+                      const uint64_t* v = (const uint64_t*)(r + off + 16);
+                      for (int i = 0; i < 64 && c < VGC_SUSP_MAXREG; i++) s->regs[c++] = (uintptr_t)v[i];
+                  }
+                  break;
+              }
+              off += size;
+          }
+      }
     #elif defined(__x86_64__)
       for (int i = 0; i < NGREG && c < 32; i++) s->regs[c++] = (uintptr_t)uc->uc_mcontext.gregs[i];
       s->sp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+      // cx-home/v#105 R1: the XMM lanes, as the darwin stop reads them. A closure
+      // thunk hands its context to the body in xmm15 (movq xmm15, ctx; jmp fn):
+      // until the body copies it to its frame the context is in that lane alone
+      // (the general registers above include rip, which names the slot before
+      // the thunk's first instruction ran).
+      {
+          __typeof__(uc->uc_mcontext.fpregs) fp = uc->uc_mcontext.fpregs;
+          if (fp != 0) {
+              for (int i = 0; i < 16 && c + 1 < VGC_SUSP_MAXREG; i++) {
+                  const uint32_t* e = (const uint32_t*)&fp->_xmm[i];
+                  s->regs[c++] = ((uintptr_t)e[1] << 32) | (uintptr_t)e[0];
+                  s->regs[c++] = ((uintptr_t)e[3] << 32) | (uintptr_t)e[2];
+              }
+          }
+      }
     #else
       s->sp = (uintptr_t)__builtin_frame_address(0); // best-effort fallback
     #endif
