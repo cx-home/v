@@ -354,19 +354,35 @@ fn closure_is_managed(exec_ptr voidptr) bool {
 	return false
 }
 
+// cx-home/v#105: the live map is keyed by the slot address with its high bits
+// flipped, so a scan of the map's memory never meets a closure pointer (which
+// would keep every context alive under -d vgc_closure_owned).
+const closure_live_mask = usize(0xa5a5) << 48
+
+@[inline]
+fn closure_live_key(exec_ptr voidptr) voidptr {
+	return voidptr(usize(exec_ptr) ^ closure_live_mask)
+}
+
 fn closure_live_set(exec_ptr voidptr, data voidptr, owns_data bool) {
 	g_closure.next_generation++
-	g_closure.live[exec_ptr] = ClosureLiveInfo{
-		ctx:        data
+	// under -d vgc_closure_owned the collector keeps the context through the slot;
+	// the map holds none (any other collector keeps it reachable through here)
+	mut kept := data
+	$if vgc_closure_owned ? {
+		kept = unsafe { nil }
+	}
+	g_closure.live[closure_live_key(exec_ptr)] = ClosureLiveInfo{
+		ctx:        kept
 		owns_data:  owns_data
 		generation: g_closure.next_generation
 	}
 }
 
 fn closure_live_delete(exec_ptr voidptr) ClosureLiveInfo {
-	if info := g_closure.live[exec_ptr] {
-		g_closure.live[exec_ptr] = ClosureLiveInfo{}
-		g_closure.live.delete(exec_ptr)
+	if info := g_closure.live[closure_live_key(exec_ptr)] {
+		g_closure.live[closure_live_key(exec_ptr)] = ClosureLiveInfo{}
+		g_closure.live.delete(closure_live_key(exec_ptr))
 		return info
 	}
 	return ClosureLiveInfo{}
@@ -452,7 +468,7 @@ fn closure_lifetime_track_no_lock(exec_ptr voidptr) {
 	if state.suspended > 0 {
 		return
 	}
-	info := g_closure.live[exec_ptr] or { return }
+	info := g_closure.live[closure_live_key(exec_ptr)] or { return }
 	state.records << ClosureLifetimeRecord{
 		exec_ptr:   exec_ptr
 		generation: info.generation
@@ -475,7 +491,7 @@ fn closure_release_no_lock(exec_ptr voidptr, generation u64) bool {
 	if !closure_is_managed(exec_ptr) {
 		return false
 	}
-	info := g_closure.live[exec_ptr] or { return false }
+	info := g_closure.live[closure_live_key(exec_ptr)] or { return false }
 	if generation != 0 && info.generation != generation {
 		return false
 	}
@@ -487,7 +503,12 @@ fn closure_release_no_lock(exec_ptr voidptr, generation u64) bool {
 		// release (unpin + free); a plain free would strand the pin. This is
 		// the ONE reclamation point (try_destroy and the scoped-lifetime
 		// generation reclaim both funnel here). No-op difference outside vgc.
-		unsafe { free_uncollectable(data) }
+		$if vgc_closure_owned ? {
+			// a collectable context: free it now, the caller has ended the closure
+			unsafe { free(data) }
+		} $else {
+			unsafe { free_uncollectable(data) }
+		}
 	}
 	unsafe {
 		mut p := closure_slot_meta(exec_ptr)
