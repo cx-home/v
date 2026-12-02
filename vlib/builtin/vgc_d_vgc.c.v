@@ -974,6 +974,16 @@ pub fn vgc_closure_region(lo voidptr, len usize, page usize, slot usize) {
 	vgc_closure_len = len
 }
 
+// vgc_closure_pin / vgc_closure_unpin: a context whose closure was handed to C
+// (cx-home/v#105 part 5) is a root until closure.release.
+pub fn vgc_closure_pin(ctx voidptr) {
+	vgc_pin(ctx)
+}
+
+pub fn vgc_closure_unpin(ctx voidptr) {
+	vgc_unpin(ctx)
+}
+
 // vgc_closure_ctx_of answers the context of the closure slot at addr (0 when
 // addr is not a slot's entry or the slot holds none). The caller has checked
 // addr - vgc_closure_lo < vgc_closure_len. A metadata word that points back

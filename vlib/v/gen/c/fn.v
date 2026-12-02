@@ -7216,7 +7216,33 @@ fn (mut g Gen) write_mut_unwrapped_option_payload_arg(arg ast.CallArg, expected_
 
 @[inline]
 fn (mut g Gen) ref_or_deref_arg(arg ast.CallArg, expected_type_ ast.Type, lang ast.Language, is_smartcast bool) {
+	if lang == .c && g.closure_arg_needs_c_pin(arg) {
+		// cx-home/v#105 part 5: a closure handed to C keeps its context pinned
+		pos := g.out.len
+		g.ref_or_deref_arg_ex(arg, expected_type_, lang, is_smartcast, false)
+		a := g.out.cut_to(pos).trim_space()
+		// __typeof__ does not evaluate its operand: the argument runs once
+		g.write('((__typeof__(&*(${a})))builtin__closure__closure_pin_c((voidptr)(${a})))')
+		return
+	}
 	g.ref_or_deref_arg_ex(arg, expected_type_, lang, is_smartcast, false)
+}
+
+// closure_arg_needs_c_pin: under -d vgc_closure_owned, an argument of a C call
+// that is a fn value, or a fn value cast to another type (voidptr), may be a
+// capturing closure whose only later reference C holds (cx-home/v#105 part 5).
+fn (mut g Gen) closure_arg_needs_c_pin(arg ast.CallArg) bool {
+	if g.pref.gc_mode != .vgc || 'vgc_closure_owned' !in g.pref.compile_defines
+		|| g.cur_mod.name in ['builtin', 'closure', 'builtin.closure'] {
+		return false
+	}
+	if g.table.final_sym(g.unwrap_generic(arg.typ)).kind == .function {
+		return true
+	}
+	if arg.expr is ast.CastExpr {
+		return g.table.final_sym(g.unwrap_generic(arg.expr.expr_type)).kind == .function
+	}
+	return false
 }
 
 fn (mut g Gen) ref_or_deref_arg_ex(arg ast.CallArg, expected_type_ ast.Type, lang ast.Language, is_smartcast bool, is_variadic_arg bool) {

@@ -22,6 +22,7 @@ mut:
 	ctx        voidptr
 	owns_data  bool
 	generation u64
+	pinned     bool // cx-home/v#105 part 5: handed to C, its context pinned
 }
 
 struct ClosureLifetimeRecord {
@@ -505,6 +506,9 @@ fn closure_release_no_lock(exec_ptr voidptr, generation u64) bool {
 		// generation reclaim both funnel here). No-op difference outside vgc.
 		$if vgc_closure_owned ? {
 			// a collectable context: free it now, the caller has ended the closure
+			if info.pinned {
+				vgc_closure_unpin(data)
+			}
 			unsafe { free(data) }
 		} $else {
 			unsafe { free_uncollectable(data) }
