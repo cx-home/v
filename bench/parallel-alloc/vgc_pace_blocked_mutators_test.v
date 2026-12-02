@@ -1,5 +1,5 @@
 // vgc_pace_blocked_mutators_test.v — allocating threads that are BLOCKED most of the wall
-// do not double the headroom or lift the per-thread floor's cap on an expensive reading
+// do not raise the headroom or lift the per-thread floor's cap: their readings read cheap
 // (https://github.com/cx-home/cx-private/issues/2037, DESIGN-2037 slice M3).
 //
 // cx's W2 row (64 writers on one store, each waiting on its commit ~90 % of the wall)
@@ -12,9 +12,9 @@
 // interval saves them no stop. cx-home/v#101 kept such a reading from JUMPING to the
 // ceiling; it still doubled.
 // Bars:
-//   - white-box (vgc_pace_blocked_selftest): an expensive reading is set aside when the
-//     process kept under a quarter of a core busy per allocating thread over the mutator
-//     interval (two or more allocating threads, the process clock read); a busy server
+//   - white-box (vgc_pace_blocked_selftest): a reading reads cheap when the process kept
+//     under a quarter of a core busy per allocating thread over the mutator interval (two
+//     or more allocating threads, the process clock read); a busy server
 //     (#1910's http-json-echo: ~8 cores' worth over 10 allocating threads) and the
 //     #2040 batch (28 busy workers) still read it; VGC_PACE_BLOCKED=0 keeps the head;
 //   - a run: 64 threads that each allocate ~48 KB and then sleep, over a ~64 MB live set —

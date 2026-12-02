@@ -1388,6 +1388,29 @@ __global vgc_headroom_climb = true
 // half the jump came two doublings late). Where the process clock is not read (0) the jump
 // stands as before. VGC_CLIMB_BUSY=0: threads past the core count alone, as the head.
 __global vgc_climb_busy = true
+// https://github.com/cx-home/cx-private/issues/2037 (DESIGN-2037 M3): an expensive reading while
+// the allocating threads were BLOCKED most of the mutator interval reads CHEAP: the per-thread
+// floor's cap (vgc_headroom_floor_capped, cx-private#1910) holds and the headroom halves, whatever
+// the band read. Blocked: the process's CPU time over the interval (vgc_gc_proc_cpu_t0 -
+// vgc_gc_proc_cpu_end, as vgc_climb_busy) under a quarter of a core per allocating thread — the
+// larger of vgc_scale_threads' count and the threads over 64 KB at this stop (vgc_acct_threads),
+// two or more. The stop at the writers' start reads 64 threads over 64 KB where the stamp has
+// 21 of them; a server's few threads over 64 KB (2-7 of 87) leave its count as it was. cx's W2 row holds 64 writers that each wait on their commit ~90 % of the wall: every
+// stop finds them asleep (1-3 cores' worth of CPU on 28), the cycle's CPU against the short
+// interval reads expensive, the headroom doubled and the cap lifted to the per-thread floor x 64
+// under the flat cap's x10 — 2-4x a 90-186 MB marked set (footprint 1,315 MB; 688 MB with
+// VGC_HEADROOM_PER_THREAD=0, same ops). A larger interval saves nothing there: the mutators were
+// not running, so a stop costs them no work — the collector's cost against them is the cheap
+// band's. Set aside (hr and the cap standing) was not enough: the one reading at the writers'
+// start (the stamp counts 20 of 64, the spawn ~6 cores busy) doubled hr 64 -> 128 MB over a
+// 76 MB marked set, and no later reading ever halved it back (vgc_pace_blocked_mutators_test,
+// dev2 12-02: 3 of 6 runs); read cheap on the expensive band alone, the start's two readings (the
+// stamp's 21 threads, ~6 cores busy) took it to 256 MB, where the band reads neither and it stood. A server that runs its allocating threads
+// (cx-private#1910's http-json-echo k=8: ~8 cores' worth over ~10 threads) and the #2040 batch
+// (28 busy workers) still read it. Where the process clock is not read (0) the reading stands.
+// VGC_PACE_BLOCKED=0: the head (vgc_pace_blocked_mutators_test.v).
+__global vgc_pace_blocked = true
+__global vgc_pace_blocked_count = u64(0)
 __global vgc_gc_proc_cpu_t0 = u64(0)
 __global vgc_gc_proc_cpu_end = u64(0)
 // https://github.com/cx-home/cx-private/issues/2040: a stop that holds more mutators than the free
@@ -3156,6 +3179,10 @@ pub fn vgc_init() {
 	climb_busy_env := C.getenv(c'VGC_CLIMB_BUSY')
 	if climb_busy_env != unsafe { nil } && C.atoll(climb_busy_env) == 0 {
 		vgc_climb_busy = false
+	}
+	pace_blocked_env := C.getenv(c'VGC_PACE_BLOCKED')
+	if pace_blocked_env != unsafe { nil } && C.atoll(pace_blocked_env) == 0 {
+		vgc_pace_blocked = false
 	}
 	lift_many_env := C.getenv(c'VGC_ONE_LIFT_MANY')
 	if lift_many_env != unsafe { nil } && C.atoll(lift_many_env) != 0 {
