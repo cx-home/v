@@ -196,7 +196,13 @@ __global g_closure_reclaim_at = usize(0)
 
 // closure_region_reclaim (cx-home/v#105 part 2; closure mutex held): before a
 // new page pair is carved, every slot whose context the collector has freed
-// goes back on the free list and leaves the live map. A slot is in use while
+// goes back on the free list and leaves the live map. R3: a freed context's
+// block is often handed to the next context at once, so its allocation bit
+// reads set again; a tagged context (closure_create_tagged) whose first word
+// no longer holds its slot's tag tells the slot is dead all the same. The tag
+// is written under the closure mutex, so a slot in use always shows it while
+// its context lives; a wrong word can only keep a dead slot, never free a
+// live one. A slot is in use while
 // its function word is set (release clears it); its context word is the first
 // metadata word. A walk that finds less than a quarter of the slots free puts
 // the next walk off until the range has grown by half, so the walks stay
@@ -222,8 +228,21 @@ fn closure_region_reclaim() int {
 					}
 					seen++
 					ctx := p[0]
-					if isnil(ctx) || !vgc_closure_ctx_freed(ctx) {
+					if isnil(ctx) {
 						continue
+					}
+					if !vgc_closure_ctx_freed(ctx) {
+						// R3: the block reads allocated. A tagged context
+						// still holding this slot's tag is the slot's; one
+						// that does not was freed and handed out again (or
+						// its span let go), so the slot is dead.
+						if vgc_closure_ctx_word(ctx) == closure_slot_tag(exec) {
+							continue
+						}
+						info := g_closure.live[closure_live_key(exec)] or { continue }
+						if !info.tagged {
+							continue
+						}
 					}
 					closure_live_delete(exec)
 					p[1] = nil
