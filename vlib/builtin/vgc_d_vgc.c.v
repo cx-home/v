@@ -1285,8 +1285,9 @@ __global vgc_big_live_bytes = u64(64) * 1024 * 1024
 // q21 11.54 -> 10.22 with no collection at all). The rule (vgc_burst_next): while the cycles cost
 // the mutators more than the band's cheap line (pause over 1/vgc_overhead_shrink_div, ~2 %, of the
 // interval before it) AND a cycle frees less than a quarter of what was allocated since the one
-// before, the next goal's growth term is gc_percent over every marked byte (neither the noscan
-// quarter nor the big-live cap) and the grow gate stands down. The first cycle that is cheap, that
+// before, the next goal's growth term is gc_percent over every marked byte (the large pointer-free
+// bytes leave the noscan quarter), the big-live cap holds those bytes at gc_percent and the rest at
+// its 40 % (vgc_big_live_lift), and the grow gate stands down. The first cycle that is cheap, that
 // frees more, or that the program forced (gc_collect) returns to today's terms. Bound: during such a
 // burst the heap may reach 2x the live set instead of 1.25-1.4x; a steady program's goal does not
 // move (its cycles free what it allocated). VGC_BURST_PACE=0 turns it off (the head's pacing).
@@ -1335,10 +1336,22 @@ fn vgc_pace_extra(marked u64, lns u64, gc_percent u64, burst bool, one_term bool
 	if extra < headroom {
 		extra = headroom
 	}
-	if burst {
-		return extra // RED: 8e1eade7ce lifts the cap for every marked byte
+	return vgc_big_live_lift(extra, marked, if burst { lns } else { u64(0) }, gc_percent, threads,
+		one)
+}
+
+// vgc_big_live_lift is vgc_big_live_extra with `lift` of the marked bytes (the large pointer-free
+// bytes after a burst of live data, cx-core-code#273 P5 r2) capped at gc_percent instead of
+// vgc_big_live_pct: cap = pct of (marked - lift) + gc_percent of lift. lift = 0 is today's cap, so a
+// burst of small scanned objects (binary-trees building its tree, cx-examples#249) keeps it.
+fn vgc_big_live_lift(extra u64, marked u64, lift u64, gc_percent u64, threads int, one bool) u64 {
+	if vgc_big_live_pct == 0 || one || threads <= 1 || threads > vgc_walk_ncpu
+		|| marked < vgc_big_live_bytes || marked < u64(threads) * vgc_big_live_thread_bytes {
+		return extra
 	}
-	return vgc_big_live_extra(extra, marked, threads, one)
+	l := if lift > marked { marked } else { lift }
+	cap := (marked - l) * vgc_big_live_pct / 100 + l * gc_percent / 100
+	return if extra > cap { cap } else { extra }
 }
 
 // The pacer's last 16 cycles (vgc_pace_note; vgc_burst_pace_test.v reads them with vgc_pace_rec).
@@ -1449,12 +1462,7 @@ pub fn vgc_pace_knobs() VgcPaceKnobs {
 const vgc_big_live_thread_bytes = u64(8) * 1024 * 1024
 
 fn vgc_big_live_extra(extra u64, marked u64, threads int, one bool) u64 {
-	if vgc_big_live_pct == 0 || one || threads <= 1 || threads > vgc_walk_ncpu
-		|| marked < vgc_big_live_bytes || marked < u64(threads) * vgc_big_live_thread_bytes {
-		return extra
-	}
-	cap := marked * vgc_big_live_pct / 100
-	return if extra > cap { cap } else { extra }
+	return vgc_big_live_lift(extra, marked, 0, 100, threads, one)
 }
 // The low clamp of ONE allocating thread's floor, clamp(1 x marked, lo1,
 // live_floor) (cx-home/v#14, vgc_update_trigger), and the first collection's
