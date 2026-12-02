@@ -30,7 +30,9 @@ fn test_the_burst_rule_reads_cost_and_survival() {
 fn add_live(n int) [][]u8 {
 	mut out := [][]u8{cap: n}
 	for i in 0 .. n {
-		out << []u8{len: blk, init: u8(i)}
+		mut b := []u8{len: blk}
+		b[i % blk] = u8(i)
+		out << b
 	}
 	return out
 }
