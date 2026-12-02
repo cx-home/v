@@ -114,8 +114,17 @@ fn closure_init_once_platform() {
 // reserved range, so the collector can tell a closure pointer by one compare
 // (builtin.vgc_closure_region) and shade the context its slot holds. The range
 // is reserved PROT_NONE once; each pair is made read-write as it is carved and
-// the collector's bound grows with it (it reads only carved pages).
-const closure_region_size = usize(1) << 30
+// the collector's bound grows with it (it reads only carved pages). R3: 16 GB
+// on a 64-bit target, as the nursery reserves (vgc_nursery_reserve) — 1 GB was
+// a wall at ~16.7 M live closures, where closure_region_carve panics; 1 GB on a
+// 32-bit target. Only carved pairs are committed.
+@[inline]
+fn closure_region_size() usize {
+	if sizeof(usize) == 8 {
+		return usize(u64(1) << 34)
+	}
+	return usize(1) << 30
+}
 
 __global g_closure_region_lo = &u8(unsafe { nil })
 __global g_closure_region_used = usize(0)
@@ -124,14 +133,14 @@ fn closure_region_carve() &u8 {
 	pair := usize(g_closure.v_page_size) * 2
 	if isnil(g_closure_region_lo) {
 		mut r := unsafe {
-			&u8(C.mmap(0, closure_region_size, C.PROT_NONE, C.MAP_ANONYMOUS | C.MAP_PRIVATE, -1, 0))
+			&u8(C.mmap(0, closure_region_size(), C.PROT_NONE, C.MAP_ANONYMOUS | C.MAP_PRIVATE, -1, 0))
 		}
 		if r == &u8(C.MAP_FAILED) {
 			panic('closure: cannot reserve the closure range (cx-home/v#105)')
 		}
 		g_closure_region_lo = r
 	}
-	if g_closure_region_used + pair > closure_region_size {
+	if g_closure_region_used + pair > closure_region_size() {
 		panic('closure: the closure range is full (cx-home/v#105)')
 	}
 	p := unsafe { g_closure_region_lo + g_closure_region_used }
