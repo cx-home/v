@@ -1242,7 +1242,71 @@ pub fn vgc_stack_scan_selftest() u32 {
 		|| next != base + 167 {
 		return 3
 	}
+	// check 4 (cx-home/v#105 R5): one pass over two ranges — the arenas' bounds and the closure
+	// range's — answers the offsets of both in address order, the union of two one-range passes,
+	// for every start and a cap of 1, 3 and 64; an empty second range answers the first alone
+	blo := usize(0x7000_0000)
+	bhi := usize(0x7100_0000)
+	vgc_sst_put(base + 66, blo) // the closure range's low bound: in
+	vgc_sst_put(base + 130, bhi - 1) // its last address: in
+	vgc_sst_put(base + 140, bhi) // its high bound: out
+	for lo_off in 0 .. 17 {
+		lo := base + usize(lo_off)
+		n0, h0 := vgc_sst_ref2(lo, base + 168, alo, ahi, blo, bhi)
+		if n0 < 7 {
+			return 4
+		}
+		for cap in [1, 3, 64]! {
+			n1, h1 := vgc_sst_scan2(lo, base + 168, alo, ahi, blo, bhi, cap)
+			if n1 != n0 || h1 != h0 {
+				return 4
+			}
+		}
+		na, ha := vgc_sst_ref(lo, base + 168, alo, ahi)
+		n2, h2 := vgc_sst_scan2(lo, base + 168, alo, ahi, 0, 0, 64)
+		if n2 != na || h2 != ha {
+			return 4
+		}
+	}
 	return 0
+}
+
+// the offsets vgc_stack_candidates2 answers over [lo, hi) for two ranges, cap at a time
+fn vgc_sst_scan2(lo usize, hi usize, alo usize, ahi usize, blo usize, bhi usize, cap int) (int, u64) {
+	mut hits := [64]usize{}
+	mut n := 0
+	mut h := u64(0)
+	mut addr := lo
+	for addr + sizeof(usize) <= hi {
+		mut next := hi
+		k := C.vgc_stack_candidates2(addr, hi, alo, ahi, blo, bhi, &hits[0], cap, &next)
+		if k < 0 || k > cap || (k == 0 && next <= addr) {
+			return -1, h
+		}
+		for i in 0 .. k {
+			n++
+			h = h * 1000003 + u64(hits[i] - lo) + 1
+		}
+		addr = next
+	}
+	return n, h
+}
+
+// the byte loop over two ranges, as the reference
+fn vgc_sst_ref2(lo usize, hi usize, alo usize, ahi usize, blo usize, bhi usize) (int, u64) {
+	mut n := 0
+	mut h := u64(0)
+	mut addr := lo
+	for addr + sizeof(usize) <= hi {
+		mut val := usize(0)
+		unsafe { C.memcpy(&val, voidptr(addr), sizeof(usize)) }
+		if (val >= alo && val < ahi) || (val >= blo && val < bhi) {
+			n++
+			h = h * 1000003 + u64(addr - lo) + 1
+		}
+		addr++
+	}
+	return n, h
 }
 
 // vgc_arena_of_selftest (cx-platform-store#55): vgc_arena_of — the arena lookup of the pool's span
