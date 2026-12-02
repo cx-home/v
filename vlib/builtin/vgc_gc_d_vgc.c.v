@@ -6111,6 +6111,7 @@ fn vgc_update_trigger() {
 			hr_min = afloor
 		}
 	}
+	mut burst_cheap := true // cx-core-code#273 P5: a pinned headroom reads no band: no burst
 	if !vgc_headroom_pinned {
 		// Cycle cost vs mutator progress. pause = this cycle (t0 stamped at the
 		// winning gc_phase CAS, so it includes the stop protocol + mark + sweep);
@@ -6201,6 +6202,9 @@ fn vgc_update_trigger() {
 		}
 		expensive := over && !blocked
 		cheap := blocked || (!over && cost * vgc_overhead_shrink_div < interval)
+		// cx-core-code#273 P5: the band's cheap line (a blocked reading reads cheap, M3; the
+		// band weighs the stop's cost, cx-core-code#324): no burst
+		burst_cheap = blocked || cost * vgc_overhead_shrink_div < interval
 		if expensive {
 			hr *= 2 // GC overhead > ~2%: buy throughput with space
 			vgc_headroom_floor_capped = false
@@ -6350,9 +6354,19 @@ fn vgc_update_trigger() {
 	// https://github.com/cx-home/cx-private/issues/2052: the marked bytes in large
 	// pointer-free spans count at vgc_large_noscan_pct %, the rest at GOGC %
 	// (vgc_large_noscan_pct doc, vgc_d_vgc.c.v)
+	// https://github.com/cx-home/cx-core-code/issues/273 P5: a burst of live allocation
+	// (vgc_burst_next doc, vgc_d_vgc.c.v) paces every marked byte at gc_percent
+	all_alloc := C.vgc_atomic_load_u64(&vgc_heap.total_alloc)
+	since_alloc := if all_alloc > vgc_heap.total_alloc_at_gc {
+		all_alloc - vgc_heap.total_alloc_at_gc
+	} else {
+		u64(0)
+	}
+	vgc_burst = vgc_heap.gc_cycle > 0 && vgc_burst_next(vgc_burst_pace != 0, burst_cheap,
+		vgc_own_forced, vgc_grow_gate_prev_marked, since_alloc, marked)
 	mut lns := vgc_marked_large_noscan
-	if lns > marked {
-		lns = marked
+	if lns > marked || vgc_burst {
+		lns = if vgc_burst { u64(0) } else { marked }
 	}
 	mut extra := (marked - lns) * gc_percent / 100
 	if vgc_large_noscan_pct < gc_percent {
@@ -6367,7 +6381,9 @@ fn vgc_update_trigger() {
 	if extra < vgc_headroom {
 		extra = vgc_headroom
 	}
-	extra = vgc_big_live_extra(extra, marked, vgc_scale_last, one)
+	if !vgc_burst {
+		extra = vgc_big_live_extra(extra, marked, vgc_scale_last, one)
+	}
 	// a program's floor under the goal (gc_set_goal_floor_mb,
 	// https://github.com/cx-home/cx-core-code/issues/324): over the terms above, under the clamps below
 	extra = vgc_goal_floor_extra(extra, marked, vgc_goal_floor_bytes)
