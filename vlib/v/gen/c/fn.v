@@ -6528,7 +6528,12 @@ fn (mut g Gen) call_args(node ast.CallExpr) {
 	g.inside_if_result = false
 	g.inside_match_result = false
 	g.expected_fixed_arr = true
+	// cx-home/v#105 R2: builtin's at_exit hands its fn to C.atexit inside builtin,
+	// where cgen pins nothing — its argument is pinned at the call instead
+	prev_closure_pin_registrar := g.closure_pin_registrar
+	g.closure_pin_registrar = node.language == .v && !node.is_method && node.name == 'at_exit'
 	defer {
+		g.closure_pin_registrar = prev_closure_pin_registrar
 		g.expected_fixed_arr = false
 		g.inside_if_option = prev_inside_if_option
 		g.inside_match_option = prev_inside_match_option
@@ -7216,12 +7221,20 @@ fn (mut g Gen) write_mut_unwrapped_option_payload_arg(arg ast.CallArg, expected_
 
 @[inline]
 fn (mut g Gen) ref_or_deref_arg(arg ast.CallArg, expected_type_ ast.Type, lang ast.Language, is_smartcast bool) {
-	if lang == .c && g.closure_arg_needs_c_pin(arg) {
-		// cx-home/v#105 part 5: a closure handed to C keeps its context pinned
-		pos := g.out.len
-		g.ref_or_deref_arg_ex(arg, expected_type_, lang, is_smartcast, false)
-		g.closure_pin_c_wrap_from(pos)
-		return
+	if lang == .c || g.closure_pin_registrar {
+		pin := g.closure_arg_c_pin_kind(arg)
+		if pin != 0 {
+			// cx-home/v#105 part 5 / R2: a closure handed to C keeps its context pinned
+			pos := g.out.len
+			g.ref_or_deref_arg_ex(arg, expected_type_, lang, is_smartcast, false)
+			if pin == 1 {
+				g.closure_pin_c_wrap_from(pos)
+			} else {
+				a := g.out.cut_to(pos).trim_space()
+				g.write('builtin__closure__closure_pin_c((voidptr)(${a}))')
+			}
+			return
+		}
 	}
 	g.ref_or_deref_arg_ex(arg, expected_type_, lang, is_smartcast, false)
 }
@@ -7284,20 +7297,31 @@ fn (mut g Gen) closure_pin_c_after_store(node ast.AssignStmt) {
 	}
 }
 
-// closure_arg_needs_c_pin: under -d vgc_closure_owned, an argument of a C call
-// that is a fn value, or a fn value cast to another type (voidptr), may be a
-// capturing closure whose only later reference C holds (cx-home/v#105 part 5).
-fn (mut g Gen) closure_arg_needs_c_pin(arg ast.CallArg) bool {
-	if !g.closure_c_pin_enabled() {
-		return false
+// closure_arg_c_pin_kind: under -d vgc_closure_owned, an argument of a C call
+// may be a capturing closure whose only later reference C holds (cx-home/v#105
+// part 5 / R2). 1: a fn value, or a fn value cast to another type — wrapped
+// keeping its C type; 2: a voidptr, which may be a closure cast away from its
+// fn type earlier (a voidptr variable, a V function's voidptr parameter) —
+// closure_pin_c's range check decides at run time; 0: no closure can be in it.
+// A program with no anonymous fn has no closure, so nothing is wrapped there.
+fn (mut g Gen) closure_arg_c_pin_kind(arg ast.CallArg) int {
+	if !g.closure_c_pin_enabled() || !g.table.used_features.anon_fn {
+		return 0
 	}
-	if g.table.final_sym(g.unwrap_generic(arg.typ)).kind == .function {
-		return true
+	typ := g.unwrap_generic(arg.typ)
+	if g.table.final_sym(typ).kind == .function {
+		return 1
 	}
 	if arg.expr is ast.CastExpr {
-		return g.table.final_sym(g.unwrap_generic(arg.expr.expr_type)).kind == .function
+		if g.table.final_sym(g.unwrap_generic(arg.expr.expr_type)).kind == .function {
+			return 1
+		}
 	}
-	return false
+	if typ.is_voidptr() && typ.nr_muls() == 0 && !typ.has_option_or_result() && !arg.is_mut
+		&& arg.expr !is ast.Nil {
+		return 2
+	}
+	return 0
 }
 
 fn (mut g Gen) ref_or_deref_arg_ex(arg ast.CallArg, expected_type_ ast.Type, lang ast.Language, is_smartcast bool, is_variadic_arg bool) {
