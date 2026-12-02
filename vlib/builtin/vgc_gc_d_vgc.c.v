@@ -5756,6 +5756,72 @@ pub fn vgc_pace_blocked_selftest() u32 {
 	return 0
 }
 
+// vgc_pace_one_cost answers the cycle cost the pacer's band reads (vgc_update_trigger):
+// `pause` is the collecting thread's time in the cycle, `mark_wall` the mark's wall time on
+// `markers` markers, `work` the markers' summed time (markers x wall), `est1` the mark's
+// one-marker estimate (the one-marker rate times the marked set; 0 = no rate yet), `one`
+// whether the stop paces as one allocating thread.
+// The head's reading: the pause, whatever the marker count.
+fn vgc_pace_one_cost(pause u64, mark_wall u64, markers int, work u64, est1 u64, one bool, on bool) u64 {
+	return pause
+}
+
+// vgc_pace_one_cost_selftest checks vgc_pace_one_cost (bench/parallel-alloc/
+// vgc_pace_one_cost_test.v): 0 = ok, else the number of the first failed case.
+// https://github.com/cx-home/cx-core-code/issues/324: a stop paced as one allocating thread
+// reads its mark as one marker would have run it, so markers shorten the stop and never the
+// headroom. The numbers are cx's built w26 on pbm1 (pbm1-n324m1, pbm1-n324c2): 11 MB marked,
+// a 1.9 ms mark on one marker in a 2.12 ms cycle, 0.63 ms on four in a 0.85 ms cycle, a
+// 10 ms mutator interval at 8 MB of headroom.
+pub fn vgc_pace_one_cost_selftest() u32 {
+	us := u64(1000)
+	interval := 10000 * us
+	one_marker := vgc_pace_one_cost(2120 * us, 1900 * us, 1, 1900 * us, 0, true, true)
+	// 1: one marker reads its pause, and that reads over the band's grow line
+	if one_marker != 2120 * us || one_marker * vgc_overhead_grow_div <= interval {
+		return 1
+	}
+	// 2: the same mark on four markers, no one-marker rate yet: the markers' summed time
+	// stands for the mark (850 - 630 + 2,520 us) and reads over the grow line as well —
+	// the pause alone (850 us, 8.5 %) sat inside the band and left the headroom at its floor
+	four := vgc_pace_one_cost(850 * us, 630 * us, 4, 2520 * us, 0, true, true)
+	if four != 2740 * us || four * vgc_overhead_grow_div <= interval {
+		return 2
+	}
+	// 3: with the one-marker rate known and under the summed time, the estimate stands for
+	// the mark: the four-marker cycle reads exactly what the one-marker cycle read
+	if vgc_pace_one_cost(850 * us, 630 * us, 4, 2520 * us, 1900 * us, true, true) != one_marker {
+		return 3
+	}
+	// 4: an estimate over the summed time is not used
+	if vgc_pace_one_cost(850 * us, 630 * us, 4, 2520 * us, 4000 * us, true, true) != four {
+		return 4
+	}
+	// 5: equal work on 1..8 markers never reads cheaper than on one
+	work := 1900 * us
+	for n in 2 .. 9 {
+		wall := work / u64(n)
+		c := vgc_pace_one_cost(220 * us + wall, wall, n, wall * u64(n), 0, true, true)
+		if c + u64(n) < one_marker {
+			return 5
+		}
+	}
+	// 6: a stop paced as several allocating threads reads its pause, as before
+	if vgc_pace_one_cost(850 * us, 630 * us, 4, 2520 * us, 1900 * us, false, true) != 850 * us {
+		return 6
+	}
+	// 7: VGC_PACE_ONE_WORK=0: the pause
+	if vgc_pace_one_cost(850 * us, 630 * us, 4, 2520 * us, 1900 * us, true, false) != 850 * us {
+		return 7
+	}
+	// 8: no mark measured, or summed time not over the wall: the pause
+	if vgc_pace_one_cost(850 * us, 0, 4, 2520 * us, 0, true, true) != 850 * us
+		|| vgc_pace_one_cost(850 * us, 630 * us, 4, 600 * us, 0, true, true) != 850 * us {
+		return 8
+	}
+	return 0
+}
+
 // vgc_climb_hr is the headroom after the ceiling hr_max is known: hr_max on a jump, else hr.
 fn vgc_climb_hr(hr u64, hr_max u64, jump bool) u64 {
 	if jump && hr < hr_max {
