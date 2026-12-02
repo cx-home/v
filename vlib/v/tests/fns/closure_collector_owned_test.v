@@ -300,3 +300,49 @@ fn test_slots_of_collected_contexts_are_reused() {
 	println('closure range after 300,000 dropped closures: ${region} MB (bound 8 MB; about 19 MB without reuse)')
 	assert region < 8, 'slots were not reused: the closure range is ${region} MB after 300,000 dropped closures'
 }
+
+// ---- part 2: threads create and drop closures while collections run --------
+
+fn closure_churn_worker(id int, n int) int {
+	mut bad := 0
+	mut keep := []IntFn{}
+	for i in 0 .. n {
+		a := []u8{len: 64, init: u8(id)}
+		x := i
+		f := fn [a, x] (j int) int {
+			return int(a[j % a.len]) * 1_000_000 + x
+		}
+		if i % 16 == 0 {
+			keep << f
+		}
+		if f(i) != id * 1_000_000 + i {
+			bad++
+		}
+	}
+	for k, f in keep {
+		if f(0) != id * 1_000_000 + k * 16 {
+			bad++
+		}
+	}
+	return bad
+}
+
+fn test_threads_create_closures_during_collections() {
+	mut ts := []thread int{}
+	for id in 1 .. 9 {
+		ts << spawn closure_churn_worker(id, 60_000)
+	}
+	mut done := false
+	mut cycles := 0
+	for !done {
+		gc_collect()
+		cycles++
+		done = cycles >= 40
+	}
+	mut bad := 0
+	for t in ts {
+		bad += t.wait()
+	}
+	println('8 threads x 60,000 closures, ${cycles} forced collections: ${bad} wrong answers')
+	assert bad == 0, '${bad} closures ran with a wrong context while threads created closures during collections'
+}
