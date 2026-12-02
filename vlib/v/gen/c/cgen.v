@@ -4912,6 +4912,9 @@ fn (mut g Gen) stmt(node ast.Stmt) {
 		ast.AssignStmt {
 			g.write_v_source_line_info_stmt(node)
 			g.assign_stmt(node)
+			if !g.inside_for_c_stmt {
+				g.closure_pin_c_after_store(node)
+			}
 		}
 		ast.AssertStmt {
 			g.write_v_source_line_info_stmt(node)
