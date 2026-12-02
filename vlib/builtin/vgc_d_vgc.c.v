@@ -1404,7 +1404,12 @@ __global vgc_burst = false
 // was allocated since the cycle before, and what it freed (prev_marked + alloc - marked) is under a
 // quarter of that allocation.
 fn vgc_burst_next(on bool, cheap bool, forced bool, prev_marked u64, alloc u64, marked u64) bool {
-	return false // RED stub: the rule is not written yet
+	if !on || cheap || forced || alloc == 0 {
+		return false
+	}
+	had := prev_marked + alloc
+	freed := if had > marked { had - marked } else { u64(0) }
+	return freed * 4 < alloc
 }
 
 // vgc_burst_pacing reports whether the pacer's last goal was a burst goal (vgc_burst_pace_test.v).
@@ -6607,6 +6612,9 @@ fn vgc_grow_gate_defers(nbytes usize) bool {
 	}
 	if C.vgc_atomic_load_u32(&vgc_grow_gate_hold) != 0 {
 		return false // a reclaim-and-retry loop is running: it carves if it must
+	}
+	if vgc_burst {
+		return false // cx-core-code#273 P5: a burst of live data — the collection would free nothing
 	}
 	cycle := vgc_heap.gc_cycle
 	if vgc_grow_gate_fired && cycle == vgc_grow_gate_cycle {
