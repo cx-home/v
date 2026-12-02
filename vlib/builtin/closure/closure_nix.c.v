@@ -146,18 +146,27 @@ fn closure_region_carve() &u8 {
 	return p
 }
 
-// closure_pin_c pins the context of a capturing closure handed to a C function
-// (cx-home/v#105 part 5): C memory and the stacks of threads C starts are not
-// scanned, so such a context lives until closure.release, as every context did
-// before the collector owned them. cgen wraps each fn-typed argument of a C call
-// in it under -d vgc_closure_owned; a plain function or nil comes back as is.
-@[markused]
+// closure_pin_c pins the context of a capturing closure handed to C
+// (cx-home/v#105 part 5 / R2): C memory and the stacks of threads C starts are
+// not scanned, so such a context lives until closure.release, as every context
+// did before the collector owned them. cgen wraps each fn-typed or voidptr
+// argument of a C call (and builtin at_exit's) in it under -d vgc_closure_owned;
+// anything outside the closure range (a plain function, data, nil) comes back
+// as is after one range compare.
+@[inline; markused]
 fn closure_pin_c(f voidptr) voidptr {
 	$if vgc_closure_owned ? {
-		exec := closure_exec_ptr(f)
-		if isnil(f) || usize(exec) - usize(g_closure_region_lo) >= g_closure_region_used {
-			return f
+		if usize(closure_exec_ptr(f)) - usize(g_closure_region_lo) < g_closure_region_used {
+			closure_pin_c_slow(f)
 		}
+	}
+	return f
+}
+
+@[markused; noinline]
+fn closure_pin_c_slow(f voidptr) {
+	$if vgc_closure_owned ? {
+		exec := closure_exec_ptr(f)
 		closure_mtx_lock_platform()
 		key := closure_live_key(exec)
 		if mut info := g_closure.live[key] {
@@ -172,7 +181,6 @@ fn closure_pin_c(f voidptr) voidptr {
 		}
 		closure_mtx_unlock_platform()
 	}
-	return f
 }
 
 __global g_closure_reclaim_at = usize(0)
