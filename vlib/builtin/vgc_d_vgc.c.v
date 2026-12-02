@@ -1316,6 +1316,133 @@ pub fn vgc_burst_goal_probe() u64 {
 	return C.vgc_atomic_load_u64(&vgc_heap.next_gc)
 }
 
+// vgc_pace_extra is the goal's growth term over `marked` (vgc_update_trigger): the marked bytes in
+// large pointer-free spans (`lns`, at most `marked`) at vgc_large_noscan_pct % (cx-private#2052), the
+// rest at gc_percent; ONE allocating thread's term when `one_term` (cx-home/v#56); at least the
+// headroom; then the big-live cap (cx-examples#249). After a burst of live data (`burst`,
+// cx-core-code#273 P5) the large pointer-free bytes grow it at gc_percent and the cap holds
+// them at gc_percent too (vgc_big_live_lift) — a burst of small scanned objects computes today's term.
+fn vgc_pace_extra(marked u64, lns u64, gc_percent u64, burst bool, one_term bool, one_extra u64, headroom u64, threads int, one bool) u64 {
+	mut extra := (marked - lns) * gc_percent / 100
+	if burst || vgc_large_noscan_pct >= gc_percent {
+		extra += lns * gc_percent / 100
+	} else {
+		extra += lns * vgc_large_noscan_pct / 100
+	}
+	if one_term {
+		extra = one_extra
+	}
+	if extra < headroom {
+		extra = headroom
+	}
+	if burst {
+		return extra // RED: 8e1eade7ce lifts the cap for every marked byte
+	}
+	return vgc_big_live_extra(extra, marked, threads, one)
+}
+
+// The pacer's last 16 cycles (vgc_pace_note; vgc_burst_pace_test.v reads them with vgc_pace_rec).
+__global vgc_pace_n = u64(0)
+__global vgc_pace_r_cycle = [16]u64{}
+__global vgc_pace_r_marked = [16]u64{}
+__global vgc_pace_r_lns = [16]u64{}
+__global vgc_pace_r_headroom = [16]u64{}
+__global vgc_pace_r_threads = [16]u64{}
+// flags: 1 one, 2 one_term, 4 burst, 8 forced
+__global vgc_pace_r_flags = [16]u64{}
+__global vgc_pace_r_one_extra = [16]u64{}
+__global vgc_pace_r_extra = [16]u64{}
+// cycles whose goal was a burst goal, since start (vgc_burst_pace_test.v)
+__global vgc_burst_cycles = u64(0)
+
+fn vgc_pace_note(cycle u64, marked u64, lns u64, headroom u64, threads int, flags u64, one_extra u64, extra u64) {
+	i := vgc_pace_n & 15
+	vgc_pace_r_cycle[i] = cycle
+	vgc_pace_r_marked[i] = marked
+	vgc_pace_r_lns[i] = lns
+	vgc_pace_r_headroom[i] = headroom
+	vgc_pace_r_threads[i] = u64(threads)
+	vgc_pace_r_flags[i] = flags
+	vgc_pace_r_one_extra[i] = one_extra
+	vgc_pace_r_extra[i] = extra
+	vgc_pace_n++
+	if flags & 4 != 0 {
+		vgc_burst_cycles++
+	}
+}
+
+// VgcPaceRec is one cycle's pacing inputs and the growth term it set (vgc_pace_rec).
+pub struct VgcPaceRec {
+pub:
+	ok        bool
+	cycle     u64
+	marked    u64
+	lns       u64 // marked bytes in large pointer-free spans, at most marked
+	headroom  u64
+	threads   int
+	one       bool // one allocating thread (the big-live cap's exemption)
+	one_term  bool // ONE thread's term set the growth (cx-home/v#56)
+	one_extra u64
+	burst     bool
+	forced    bool
+	extra     u64 // the growth term after the big-live cap, before the program's floor
+}
+
+// vgc_pace_rec returns the record of the cycle `back` cycles before the newest (0 = newest, < 16).
+pub fn vgc_pace_rec(back int) VgcPaceRec {
+	if back < 0 || back > 15 || u64(back) >= vgc_pace_n {
+		return VgcPaceRec{}
+	}
+	i := (vgc_pace_n - 1 - u64(back)) & 15
+	f := vgc_pace_r_flags[i]
+	return VgcPaceRec{
+		ok:        true
+		cycle:     vgc_pace_r_cycle[i]
+		marked:    vgc_pace_r_marked[i]
+		lns:       vgc_pace_r_lns[i]
+		headroom:  vgc_pace_r_headroom[i]
+		threads:   int(vgc_pace_r_threads[i])
+		one:       f & 1 != 0
+		one_term:  f & 2 != 0
+		one_extra: vgc_pace_r_one_extra[i]
+		burst:     f & 4 != 0
+		forced:    f & 8 != 0
+		extra:     vgc_pace_r_extra[i]
+	}
+}
+
+// vgc_pace_count returns how many cycles the pacer has recorded, and vgc_burst_cycle_count how many
+// of them set a burst goal (vgc_burst_pace_test.v).
+pub fn vgc_pace_count() u64 {
+	return vgc_pace_n
+}
+
+pub fn vgc_burst_cycle_count() u64 {
+	return vgc_burst_cycles
+}
+
+// VgcPaceKnobs: the pacer's percentages and bounds, for a test that computes a goal by hand.
+pub struct VgcPaceKnobs {
+pub:
+	gc_percent            u64
+	large_noscan_pct      u64
+	big_live_pct          u64
+	big_live_bytes        u64
+	big_live_thread_bytes u64
+	ncpu                  int
+}
+
+pub fn vgc_pace_knobs() VgcPaceKnobs {
+	return VgcPaceKnobs{
+		gc_percent:            u64(vgc_heap.gc_percent)
+		large_noscan_pct:      vgc_large_noscan_pct
+		big_live_pct:          vgc_big_live_pct
+		big_live_bytes:        vgc_big_live_bytes
+		big_live_thread_bytes: vgc_big_live_thread_bytes
+		ncpu:                  vgc_walk_ncpu
+	}
+}
+
 // ... and at least this much of it a thread: cx-private#2040's json-codec 1 MB holds ~7.3 MB a
 // thread (146-149 MB marked at k=20, 401-420 MB at k=56) and read 0.61 -> 1.12-1.22 s at k=20
 // under 40 % (dev2, 20 threads on 28 CPUs); binary-trees' lowest [par] cycle holds 9.6 MB a thread.

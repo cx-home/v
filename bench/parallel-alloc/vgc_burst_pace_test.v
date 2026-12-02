@@ -59,8 +59,34 @@ fn test_sixteen_threads_adding_200_mb_live_over_200_mb_live_collect_at_most_once
 	println('vgc_burst_pace: cycles during the burst=${c1 - c0} kept_blocks=${kept} base=${base.len} calm_goal_mb=${calm_goal / mb} burst=${vgc_burst_pacing()}')
 	assert kept == u64(per * nthreads)
 	assert c1 - c0 <= 1, 'a burst of ${burst_mb} MB of live large pointer-free data over ${live_mb} MB live ran ${c1 - c0} collections (at most 1)'
-	// one calm cycle after the burst: today's terms again
+	// (b) one calm cycle after the burst: today's terms again, the growth term to the byte
 	gc_collect()
 	assert !vgc_burst_pacing(), 'a calm (forced, cheap) cycle left the burst pacing on'
+	r := vgc_pace_rec(0)
+	k := vgc_pace_knobs()
+	want := today_extra(r, k)
+	println('vgc_burst_pace: calm cycle ${r.cycle} marked_mb=${r.marked / mb} lns_mb=${r.lns / mb} threads=${r.threads} one=${r.one} extra=${r.extra} today=${want}')
+	assert r.ok && !r.burst
+	assert r.extra == want, 'after a calm cycle the growth term is ${r.extra}, today\'s is ${want}'
 	assert base.len == live_mb * mb / blk
+}
+
+// today_extra computes the growth term the head (669037fbd6) sets from one cycle's inputs, by hand
+// from the knobs: large pointer-free bytes at vgc_large_noscan_pct %, the rest at gc_percent, ONE
+// thread's term when it applied, at least the headroom, then the big-live cap (cx-examples#249).
+fn today_extra(r VgcPaceRec, k VgcPaceKnobs) u64 {
+	ns := if k.large_noscan_pct < k.gc_percent { k.large_noscan_pct } else { k.gc_percent }
+	mut e := (r.marked - r.lns) * k.gc_percent / 100 + r.lns * ns / 100
+	if r.one_term {
+		e = r.one_extra
+	}
+	if e < r.headroom {
+		e = r.headroom
+	}
+	if k.big_live_pct == 0 || r.one || r.threads <= 1 || r.threads > k.ncpu
+		|| r.marked < k.big_live_bytes || r.marked < u64(r.threads) * k.big_live_thread_bytes {
+		return e
+	}
+	cap := r.marked * k.big_live_pct / 100
+	return if e > cap { cap } else { e }
 }

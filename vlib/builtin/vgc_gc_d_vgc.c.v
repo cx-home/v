@@ -6164,25 +6164,30 @@ fn vgc_update_trigger() {
 	vgc_burst = vgc_heap.gc_cycle > 0 && vgc_burst_next(vgc_burst_pace != 0, burst_cheap,
 		vgc_own_forced, vgc_grow_gate_prev_marked, since_alloc, marked)
 	mut lns := vgc_marked_large_noscan
-	if lns > marked || vgc_burst {
-		lns = if vgc_burst { u64(0) } else { marked }
-	}
-	mut extra := (marked - lns) * gc_percent / 100
-	if vgc_large_noscan_pct < gc_percent {
-		extra += lns * vgc_large_noscan_pct / 100
-	} else {
-		extra += lns * gc_percent / 100
+	if lns > marked {
+		lns = marked
 	}
 	// one allocating thread: the GOGC term at vgc_one_thread_pct (cx-home/v#56)
-	if one && vgc_one_thread_small(marked) && vgc_headroom_adaptive_floor && !vgc_headroom_pinned {
-		extra = vgc_one_thread_term(marked) * gc_percent / 100
+	one_term := one && vgc_one_thread_small(marked) && vgc_headroom_adaptive_floor
+		&& !vgc_headroom_pinned
+	one_extra := if one_term { vgc_one_thread_term(marked) * gc_percent / 100 } else { u64(0) }
+	mut extra := vgc_pace_extra(marked, lns, gc_percent, vgc_burst, one_term, one_extra,
+		vgc_headroom, vgc_scale_last, one)
+	mut pflags := u64(0)
+	if one {
+		pflags |= 1
 	}
-	if extra < vgc_headroom {
-		extra = vgc_headroom
+	if one_term {
+		pflags |= 2
 	}
-	if !vgc_burst {
-		extra = vgc_big_live_extra(extra, marked, vgc_scale_last, one)
+	if vgc_burst {
+		pflags |= 4
 	}
+	if vgc_own_forced {
+		pflags |= 8
+	}
+	vgc_pace_note(u64(vgc_heap.gc_cycle), marked, lns, vgc_headroom, vgc_scale_last, pflags,
+		one_extra, extra)
 	// a program's floor under the goal (gc_set_goal_floor_mb,
 	// https://github.com/cx-home/cx-core-code/issues/324): over the terms above, under the clamps below
 	extra = vgc_goal_floor_extra(extra, marked, vgc_goal_floor_bytes)
