@@ -35,6 +35,7 @@ fn test_four_threads_adding_100_mb_live_over_100_mb_live_collect_at_most_once() 
 	}
 	outs := ths.wait()
 	c1 := gc_cycles()
+	dump('vgc_burst_pace_small', c1 - c0 + 1)
 	mut kept := u64(0)
 	for o in outs {
 		kept += u64(o.len)
@@ -43,4 +44,16 @@ fn test_four_threads_adding_100_mb_live_over_100_mb_live_collect_at_most_once() 
 	assert kept == u64(per * nthreads)
 	assert c1 - c0 <= 1, 'a burst of ${burst_mb} MB of live large pointer-free data over ${live_mb} MB live on ${nthreads} threads ran ${c1 - c0} collections (at most 1)'
 	assert base.len == live_mb * mb / blk
+}
+
+// dump prints the pacer's records of the last n cycles, oldest first (vgc_pace_rec)
+fn dump(tag string, n u64) {
+	m := if n > 16 { u64(16) } else { n }
+	for b := int(m) - 1; b >= 0; b-- {
+		r := vgc_pace_rec(b)
+		if !r.ok {
+			continue
+		}
+		println('${tag}: cycle ${r.cycle} marked_mb=${r.marked / (1024 * 1024)} lns_mb=${r.lns / (1024 * 1024)} prev_mb=${r.prev / (1024 * 1024)} since_mb=${r.since / (1024 * 1024)} pause_us=${r.pause / 1000} interval_us=${r.interval / 1000} threads=${r.threads} one=${r.one} forced=${r.forced} burst=${r.burst} extra_mb=${r.extra / (1024 * 1024)}')
+	}
 }
