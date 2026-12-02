@@ -1381,6 +1381,42 @@ fn vgc_small_live(marked u64) bool {
 // VGC_BIG_LIVE_PCT sets the percent (0: off, the head's pacing); VGC_BIG_LIVE_MB the bound.
 __global vgc_big_live_pct = u64(40)
 __global vgc_big_live_bytes = u64(64) * 1024 * 1024
+// BURST PACING (https://github.com/cx-home/cx-core-code/issues/273 piece P5, rule 1b): a burst of
+// LIVE allocation is paced as live data, not as garbage. cx's columnar statements add 50-100 % to a
+// 200-360 MB live set in ~10 ms on 16 workers; the goal after each cycle was 1.25-1.4x what it
+// marked (large pointer-free bytes grow it by vgc_large_noscan_pct = 25 %, several threads over a
+// big live set cap it at vgc_big_live_pct = 40 %), so one statement crossed it two to four times,
+// and the grow gate added a probe before each new arena — every crossing a stop of all 16 workers
+// for 0.4-0.9 ms that freed almost nothing (pbm1-dc273g: q01 11.87 -> 9.05 ms, q07 6.67 -> 4.85,
+// q21 11.54 -> 10.22 with no collection at all). The rule (vgc_burst_next): while the cycles cost
+// the mutators more than the band's cheap line (pause over 1/vgc_overhead_shrink_div, ~2 %, of the
+// interval before it) AND a cycle frees less than a quarter of what was allocated since the one
+// before, the next goal's growth term is gc_percent over every marked byte (neither the noscan
+// quarter nor the big-live cap) and the grow gate stands down. The first cycle that is cheap, that
+// frees more, or that the program forced (gc_collect) returns to today's terms. Bound: during such a
+// burst the heap may reach 2x the live set instead of 1.25-1.4x; a steady program's goal does not
+// move (its cycles free what it allocated). VGC_BURST_PACE=0 turns it off (the head's pacing).
+__global vgc_burst_pace = u64(1)
+__global vgc_burst = false
+
+// vgc_burst_next answers whether the next goal is paced as a burst of live data: the rule is on, the
+// cycle just ended was not cheap (`cheap`: the band's < ~2 % reading), it was not forced, something
+// was allocated since the cycle before, and what it freed (prev_marked + alloc - marked) is under a
+// quarter of that allocation.
+fn vgc_burst_next(on bool, cheap bool, forced bool, prev_marked u64, alloc u64, marked u64) bool {
+	return false // RED stub: the rule is not written yet
+}
+
+// vgc_burst_pacing reports whether the pacer's last goal was a burst goal (vgc_burst_pace_test.v).
+pub fn vgc_burst_pacing() bool {
+	return vgc_burst
+}
+
+// vgc_burst_goal_probe reports the pacer's current goal (heap bytes) (vgc_burst_pace_test.v).
+pub fn vgc_burst_goal_probe() u64 {
+	return C.vgc_atomic_load_u64(&vgc_heap.next_gc)
+}
+
 // ... and at least this much of it a thread: cx-private#2040's json-codec 1 MB holds ~7.3 MB a
 // thread (146-149 MB marked at k=20, 401-420 MB at k=56) and read 0.61 -> 1.12-1.22 s at k=20
 // under 40 % (dev2, 20 threads on 28 CPUs); binary-trees' lowest [par] cycle holds 9.6 MB a thread.
@@ -3263,6 +3299,8 @@ pub fn vgc_init() {
 			vgc_big_live_bytes = u64(blm) * 1024 * 1024
 		}
 	}
+	// https://github.com/cx-home/cx-core-code/issues/273 P5: VGC_BURST_PACE=0 turns burst pacing off
+	vgc_burst_pace = vgc_env_pct(c'VGC_BURST_PACE', vgc_burst_pace)
 	// https://github.com/cx-home/cx-examples/issues/249: VGC_SMALL_LIVE_KB = the small-live bound (0: off)
 	sl_env := C.getenv(c'VGC_SMALL_LIVE_KB')
 	if sl_env != unsafe { nil } {
