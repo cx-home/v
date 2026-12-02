@@ -1692,3 +1692,27 @@ pub fn vgc_small_live_parked_selftest() u32 {
 	}
 	return 0
 }
+
+// vgc_resident_reserve_stats — white-box readings for
+// bench/parallel-alloc/vgc_resident_reserve_test.v (https://github.com/cx-home/cx-core-code/issues/273
+// P1b): the pages the arenas have carved, the arenas mapped, the pooled spans a
+// trim or compensation has decommitted so far, and the hot pool's bytes. Same
+// posture as vgc_rtmem_compensation_stats: -skip-unused prunes it.
+pub fn vgc_resident_reserve_stats() (u64, u64, u64, u64) {
+	C.vgc_mutex_lock(&vgc_heap.free_spans_lock)
+	decommits := vgc_pool_decommit_spans
+	pool := vgc_heap.pool_bytes
+	C.vgc_mutex_unlock(&vgc_heap.free_spans_lock)
+	mut pages := u64(0)
+	n := vgc_heap.narenas
+	for i in 0 .. n {
+		pages += u64(vgc_heap.arenas[i].used / vgc_page_size)
+	}
+	return pages, u64(n), decommits, pool
+}
+
+// vgc_resident_collect runs one full collection the way the pacer does (not
+// gc_collect(), which returns the whole pool to the OS on purpose).
+pub fn vgc_resident_collect() {
+	vgc_force_collect()
+}
