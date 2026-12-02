@@ -1822,5 +1822,28 @@ pub fn vgc_burst_pace_selftest() u32 {
 	if vgc_burst_next(true, false, false, 300 * mb, 10 * mb, 100 * mb) {
 		return 7
 	}
+	// r2 (design-core273e, cx-core-code#273 issuecomment-7358838011): the big-live cap holds in a
+	// burst except for the large pointer-free bytes. 200 MB marked, 2 threads, no headroom term.
+	if vgc_big_live_pct > 0 && vgc_walk_ncpu >= 2 {
+		pct := vgc_big_live_pct
+		// a burst of small scanned objects (no large pointer-free bytes): today's cap, 40 % of marked
+		if vgc_pace_extra(200 * mb, 0, 100, true, false, 0, 0, 2, false) != 200 * mb * pct / 100 {
+			return 8
+		}
+		// q01's shape, 176 of 200 MB large pointer-free: cap 40 % of 24 MB + 100 % of 176 MB
+		c9 := 24 * mb * pct / 100 + 176 * mb
+		w9 := if c9 < 200 * mb { c9 } else { 200 * mb }
+		if vgc_pace_extra(200 * mb, 176 * mb, 100, true, false, 0, 0, 2, false) != w9 {
+			return 9
+		}
+		// the same cycle when it is not a burst: today's term, 24 MB + 25 % of 176, under 40 % of 200
+		ns := if vgc_large_noscan_pct < 100 { vgc_large_noscan_pct } else { u64(100) }
+		e10 := 24 * mb + 176 * mb * ns / 100
+		c10 := 200 * mb * pct / 100
+		w10 := if e10 < c10 { e10 } else { c10 }
+		if vgc_pace_extra(200 * mb, 176 * mb, 100, false, false, 0, 0, 2, false) != w10 {
+			return 10
+		}
+	}
 	return 0
 }
