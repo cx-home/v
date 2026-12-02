@@ -19,6 +19,11 @@
 // line) and the first minor after a full reads markers=4-8; green: every
 // closing full is a concurrent cycle and every minor whose mark reads under
 // VGC_MARK_PAR_MIN_US (1 ms), as its predecessor's did, ran one marker.
+// https://github.com/cx-home/cx-core-code/issues/324: a stop that holds one
+// program thread weighs its work as a stop that holds two (vgc_stop_weighs),
+// so a minor whose predecessor's work reads at half the line or more may take
+// the under-the-line floor: one marker under half the line, never more than
+// the floor (4) under the line.
 module main
 
 import os
@@ -145,18 +150,32 @@ fn test_a_minor_cycle_plans_its_markers_from_the_last_minor() {
 	// for a 346 us mark left 2.8 ms of work, and the next minor rightly took 2
 	// markers (cc -O0 suite at load ~20, gc 9 -> gc 10); its wall alone read
 	// under the line.
+	// https://github.com/cx-home/cx-core-code/issues/324: young/wave.v holds one
+	// program thread, and a one-thread stop now weighs its work as a stop of two
+	// (vgc_stop_weighs): a predecessor's work at half the line or more takes the
+	// under-the-line floor on a box with free CPUs. dev2 (load1 ~26): gc 9, the
+	// first minor, 80 us x 8 markers = 640 us of work -> gc 10 a 761 us mark on
+	// three markers. So: under half the line (450 us: half less 10 %, the trace
+	// prints whole us times markers) one marker; under the line at most the
+	// floor (4), never the pool.
 	mut wide := []int{}
+	mut pooled := []int{}
 	mut prev_work := -1
 	for id in minors {
 		m := c.mark_us[id] or { -1 }
 		n := c.markers[id] or { -1 }
-		if m >= 0 && m < 1000 && prev_work >= 0 && prev_work < 1000 && n > 1 {
-			wide << id
+		if m >= 0 && m < 1000 && prev_work >= 0 {
+			if prev_work < 450 && n > 1 {
+				wide << id
+			} else if prev_work < 1000 && n > 4 {
+				pooled << id
+			}
 		}
 		prev_work = if m >= 0 { m * (if n > 1 { n } else { 1 }) } else { -1 }
 	}
-	println('vgc_young_minor_markers: minors=${minors.len} wide_minors=${wide} ${c.done}')
-	assert wide.len == 0, 'the minor cycles ${wide} ran several markers on a mark under 1 ms: planned from the full\'s mark, not the last minor\'s\n${out}'
+	println('vgc_young_minor_markers: minors=${minors.len} wide_minors=${wide} pooled_minors=${pooled} ${c.done}')
+	assert wide.len == 0, 'the minor cycles ${wide} ran several markers on a mark under 1 ms after a minor under half the line: planned from the full\'s mark, not the last minor\'s\n${out}'
+	assert pooled.len == 0, 'the minor cycles ${pooled} ran more than the under-the-line floor (4 markers) on a mark under 1 ms after a minor under the line: planned from the full\'s mark, not the last minor\'s\n${out}'
 }
 
 // the back-off (cx-private#1910: a concurrent cycle whose two stops read at
