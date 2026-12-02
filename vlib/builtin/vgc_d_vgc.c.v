@@ -2119,6 +2119,10 @@ __global vgc_mark_held_over_line = true
 // floor of markers (four, at most the free CPUs) when its mark is over the line too
 // (vgc_mark_plan_count). VGC_MARK_ONE_OVER_LINE=0: one marker per line over it, as before.
 __global vgc_mark_one_over_line = true
+// https://github.com/cx-home/cx-core-code/issues/324: the pacer's band reads a stop paced as
+// one allocating thread with its mark counted as one marker would have run it, not as the
+// wall time its markers left (vgc_pace_one_cost). VGC_PACE_ONE_WORK=0: the pause, as before.
+__global vgc_pace_one_work = true
 // spans in the table before a walk is split; one walker per quarter of it
 __global vgc_walk_rate1 = u64(0)
 // ns per span of the three walks with one walker (a running mean)
@@ -3425,6 +3429,10 @@ pub fn vgc_init() {
 	moo_env := C.getenv(c'VGC_MARK_ONE_OVER_LINE')
 	if moo_env != unsafe { nil } {
 		vgc_mark_one_over_line = C.atoll(moo_env) != 0
+	}
+	pow_env := C.getenv(c'VGC_PACE_ONE_WORK')
+	if pow_env != unsafe { nil } {
+		vgc_pace_one_work = C.atoll(pow_env) != 0
 	}
 	lg_env := C.getenv(c'VGC_WALK_LOAD_GATE')
 	if lg_env != unsafe { nil } {

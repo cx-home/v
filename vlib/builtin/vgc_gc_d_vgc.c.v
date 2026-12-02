@@ -5761,9 +5761,30 @@ pub fn vgc_pace_blocked_selftest() u32 {
 // `markers` markers, `work` the markers' summed time (markers x wall), `est1` the mark's
 // one-marker estimate (the one-marker rate times the marked set; 0 = no rate yet), `one`
 // whether the stop paces as one allocating thread.
-// The head's reading: the pause, whatever the marker count.
+// https://github.com/cx-home/cx-core-code/issues/324: for a stop paced as one, a mark that
+// ran on several markers counts as one marker would have run it — the estimate when a rate
+// is known and under the summed time, else the summed time — in place of its wall time.
+// The band read the collecting thread's time alone, so the same collection read cheaper
+// the more markers it fielded, and the headroom followed: cx's built w26 (11 MB marked)
+// climbed to its 22.9 MB cap on one marker (a 2.25 ms cycle, over 10 % of the interval at
+// 8 and at 16 MB) and stayed at the 8 MB floor on four (0.85 ms, 8 %): 396 collections in
+// 2M rows against 156, the markers' gain taken back (pbm1-n324c2). The markers' CPU is
+// the program's cost as the stop is; a marker shortens the stop, it does not make the
+// collection cheap. A one-marker cycle, a stop paced as several (the servers and batch
+// rows: their band, floor caps and climb are untouched) and VGC_PACE_ONE_WORK=0 read the
+// pause, as before.
 fn vgc_pace_one_cost(pause u64, mark_wall u64, markers int, work u64, est1 u64, one bool, on bool) u64 {
-	return pause
+	if !on || !one || markers <= 1 || mark_wall == 0 {
+		return pause
+	}
+	mut eq := work
+	if est1 > 0 && est1 < eq {
+		eq = est1
+	}
+	if eq <= mark_wall {
+		return pause
+	}
+	return pause + (eq - mark_wall)
 }
 
 // vgc_pace_one_cost_selftest checks vgc_pace_one_cost (bench/parallel-alloc/
@@ -6143,7 +6164,29 @@ fn vgc_update_trigger() {
 		if vgc_gc_proc_cpu_end != 0 && vgc_gc_proc_cpu_t0 > vgc_gc_proc_cpu_end {
 			mut_cpu = vgc_gc_proc_cpu_t0 - vgc_gc_proc_cpu_end
 		}
-		over := pause * vgc_overhead_grow_div > interval
+		// https://github.com/cx-home/cx-core-code/issues/324: paced as one, the band reads the
+		// mark as one marker would have run it (vgc_pace_one_cost); the gates above keep the pause
+		mut cost := pause
+		if one && vgc_mark_nworkers_cur > 1 {
+			mut mwall := vgc_mark_last_ns
+			mut mwork := vgc_mark_last_work_ns
+			mut est1 := u64(0)
+			if vgc_minor_this_cycle {
+				mwall = vgc_minor_mark_last_ns
+				mwork = vgc_minor_mark_last_work_ns
+			} else {
+				mut rate1 := vgc_mark_rate1
+				$if vgc_concurrent ? {
+					if vgc_cm_this_cycle {
+						rate1 = vgc_mark_rate1_cm
+					}
+				}
+				est1 = rate1 * (marked / 1024 + 1)
+			}
+			cost = vgc_pace_one_cost(pause, mwall, vgc_mark_nworkers_cur, mwork, est1, one,
+				vgc_pace_one_work)
+		}
+		over := cost * vgc_overhead_grow_div > interval
 		// https://github.com/cx-home/cx-private/issues/2037 M3: a reading while the allocating
 		// threads were blocked reads cheap: the floor's cap holds and hr halves (vgc_pace_blocked
 		// doc). The threads: the scaling's count or, when more, those over 64 KB at this stop.
@@ -6157,7 +6200,7 @@ fn vgc_update_trigger() {
 			vgc_pace_blocked_count++
 		}
 		expensive := over && !blocked
-		cheap := blocked || (!over && pause * vgc_overhead_shrink_div < interval)
+		cheap := blocked || (!over && cost * vgc_overhead_shrink_div < interval)
 		if expensive {
 			hr *= 2 // GC overhead > ~2%: buy throughput with space
 			vgc_headroom_floor_capped = false
