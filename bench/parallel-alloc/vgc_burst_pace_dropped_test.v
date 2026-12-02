@@ -36,9 +36,22 @@ fn test_a_dropped_stream_of_large_pointer_free_blocks_is_never_a_burst() {
 	}
 	sums := ths.wait()
 	c1 := gc_cycles()
+	dump('vgc_burst_pace_dropped', c1 - c0 + 1)
 	b1 := vgc_burst_cycle_count()
 	println('vgc_burst_pace_dropped: cycles=${c1 - c0} burst_goals=${b1 - b0} sums=${sums.len} base=${base.len}')
 	assert c1 - c0 > 0, 'a ${stream_mb} MB stream ran no collection'
 	assert b1 - b0 == 0, 'a dropped stream of large pointer-free blocks set ${b1 - b0} burst goals (want 0)'
 	assert base.len == live_mb * mb / blk
+}
+
+// dump prints the pacer's records of the last n cycles, oldest first (vgc_pace_rec)
+fn dump(tag string, n u64) {
+	m := if n > 16 { u64(16) } else { n }
+	for b := int(m) - 1; b >= 0; b-- {
+		r := vgc_pace_rec(b)
+		if !r.ok {
+			continue
+		}
+		println('${tag}: cycle ${r.cycle} marked_mb=${r.marked / (1024 * 1024)} lns_mb=${r.lns / (1024 * 1024)} prev_mb=${r.prev / (1024 * 1024)} since_mb=${r.since / (1024 * 1024)} pause_us=${r.pause / 1000} interval_us=${r.interval / 1000} threads=${r.threads} one=${r.one} forced=${r.forced} burst=${r.burst} extra_mb=${r.extra / (1024 * 1024)}')
+	}
 }
