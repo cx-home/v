@@ -790,14 +790,13 @@ fn test_vgc_closure_owned_is_the_vgc_default() {
 	assert def.gc_mode == .vgc
 	assert 'vgc_closure_owned' in def.compile_defines
 	assert 'vgc_closure_owned' in def.compile_defines_all
-	vgc, _ := pref.parse_args_and_show_errors([], ['', '-os', 'macos', '-gc', 'vgc', target],
-		false)
+	vgc, _ := pref.parse_args_and_show_errors([], ['', '-os', 'macos', '-gc', 'vgc', target], false)
 	assert 'vgc_closure_owned' in vgc.compile_defines
 	e, _ := pref.parse_args_and_show_errors([], ['', '-os', 'linux', '-gc', 'e', target], false)
 	assert 'vgc_closure_owned' in e.compile_defines
 	assert e.compile_defines.filter(it == 'vgc_closure_owned').len == 1
-	pinned, _ := pref.parse_args_and_show_errors([], ['', '-os', 'linux', '-d',
-		'vgc_closure_pinned', target], false)
+	pinned, _ := pref.parse_args_and_show_errors([], ['', '-os', 'linux', '-d', 'vgc_closure_pinned',
+		target], false)
 	assert pinned.gc_mode == .vgc
 	assert 'vgc_closure_owned' !in pinned.compile_defines
 	boehm, _ := pref.parse_args_and_show_errors([], ['', '-os', 'linux', '-gc', 'boehm', target],
