@@ -863,6 +863,16 @@ fn closure_data(closure voidptr) voidptr {
 	}
 }
 
+// release ends a capturing closure the caller knows is done: its captured values
+// go back to the collector and its slot is reused by the next closure. The
+// compiler does this itself for a closure a function only calls; a closure that
+// was kept for a while (parked for worker threads, stored in a struct, handed to
+// C) lives until it is released. `f` must not be called after it, by any thread.
+// A plain function, a closure already released and nil are left alone.
+pub fn release(f voidptr) {
+	closure_try_destroy(f)
+}
+
 // Legacy compiler hook for one-shot local cleanup. Scoped lifetime reclaim uses generation checks.
 @[direct_array_access]
 fn closure_try_destroy(closure voidptr) {

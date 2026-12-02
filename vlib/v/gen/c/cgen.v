@@ -218,6 +218,8 @@ mut:
 	assign_ct_type                       map[int]ast.Type // left hand side resolved comptime type
 	expected_rhs_type_by_pos             map[int]ast.Type // expected value type for local RHS expressions
 	closure_frame_arg_tmps               map[int]string
+	borrowed_closure_params              map[string]bool // '<fkey>#<arg index>' of every fn parameter its function only ever calls (cx-home/v#103); built once in gen(), read-only after
+	closure_arg_stmt_call_pos            int = -1 // pos of the call that is the whole of the statement being written, -1 otherwise
 	indent                               int
 	empty_line                           bool
 	assign_op                            token.Kind // *=, =, etc (for array_set)
@@ -495,6 +497,7 @@ pub fn gen(files []&ast.File, mut table ast.Table, pref_ &pref.Preferences) GenO
 	if global_g.is_autofree && pref_.compile_defines.contains('perceus') {
 		global_g.perceus_escapes = build_escape_summaries(files, mut table)
 	}
+	global_g.borrowed_closure_params = collect_borrowed_closure_params(files, table)
 	if !pref_.no_parallel {
 		util.timing_start('cgen parallel processing')
 		mut pp := pool.new_pool_processor(callback: cgen_process_one_file_cb)
@@ -1137,6 +1140,7 @@ fn cgen_process_one_file_cb(mut p pool.PoolProcessor, idx int, wid int) voidptr 
 		late_chan_types:                    global_g.late_chan_types
 		is_autofree:                        global_g.pref.autofree
 		perceus_escapes:                    global_g.perceus_escapes
+		borrowed_closure_params:            global_g.borrowed_closure_params
 		obf_table:                          global_g.obf_table
 		referenced_fns:                     global_g.referenced_fns
 		is_cc_msvc:                         global_g.is_cc_msvc
@@ -4919,12 +4923,21 @@ fn (mut g Gen) stmt(node ast.Stmt) {
 			if node.expr.is_auto_deref_var() {
 				g.write('*')
 			}
+			old_closure_arg_stmt_call_pos := g.closure_arg_stmt_call_pos
+			g.closure_arg_stmt_call_pos = -1
 			if node.typ != ast.void_type && g.expected_cast_type != 0
 				&& node.expr !in [ast.IfExpr, ast.MatchExpr] {
 				g.expr_with_cast(node.expr, node.typ, g.expected_cast_type)
 			} else {
+				if can_emit_standalone_expr_stmt && !needs_tmp_return_autofree
+					&& node.expr is ast.CallExpr {
+					// the call is the whole statement: a closure argument its callee
+					// only calls can be destroyed right after it (cx-home/v#103)
+					g.closure_arg_stmt_call_pos = node.expr.pos.pos
+				}
 				g.expr(node.expr)
 			}
+			g.closure_arg_stmt_call_pos = old_closure_arg_stmt_call_pos
 			g.is_void_expr_stmt = old_is_void_expr_stmt
 			if needs_tmp_return_autofree {
 				g.writeln(';')

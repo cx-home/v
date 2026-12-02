@@ -2767,6 +2767,7 @@ fn (mut g Gen) closure_lifetime_arg_tmp_signature(node ast.CallExpr, arg ast.Cal
 fn (mut g Gen) prepare_closure_lifetime_arg_tmps(node ast.CallExpr) map[int]string {
 	mut tmps := map[int]string{}
 	if !g.call_needs_closure_lifetime_arg_tmp(node) {
+		g.prepare_borrowed_closure_arg_tmps(node, mut tmps)
 		return tmps
 	}
 	arg := node.args[0]
