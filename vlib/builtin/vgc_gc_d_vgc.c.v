@@ -3827,6 +3827,8 @@ fn vgc_mark_plan_work(work u64, n_last int, rate1 u64, marked u64, line u64) u64
 // quarter of its 87 held handlers fielded 21 markers on 1,879 of 3,763 stops
 // (http-json-echo k=28 C=256, VGC_GCTRACE=2 trace of a2c8c5f15): requests/s
 // ~76k against the head's ~110k (misc-epic-70). The batch rows pace as several.
+// https://github.com/cx-home/cx-core-code/issues/324: a weighed stop paced as one
+// keeps the four-marker floor on both sides of the line (vgc_mark_one_over_line).
 fn vgc_mark_plan_count(cfg int, work u64, line u64, live int, free int, wide bool, target int, marked u64, several bool) int {
 	if cfg <= 1 {
 		return 1
@@ -3848,9 +3850,21 @@ fn vgc_mark_plan_count(cfg int, work u64, line u64, live int, free int, wide boo
 		// https://github.com/cx-home/cx-private/issues/2040: more held mutators than free
 		// CPUs — every free core is a held mutator's, idle through the stop
 		held_full = vgc_mark_held_full && live > free
-	} else if work < line {
+	} else if work < line || (vgc_mark_one_over_line && !several && free >= 2 && line > 0) {
 		// under the several-thread floor (`marked`, a server's sub-MB mark) the stop
 		// plans as cx-home/v#56 did: a held stop under the line, four markers at most
+		// https://github.com/cx-home/cx-core-code/issues/324: a weighed stop paced as
+		// one thread (`several` false, free >= 2) keeps that floor OVER the line too.
+		// It held only under it, so 600 us of work fielded four markers and 1.9 ms
+		// one, and a four-marker mark whose recorded work (markers x wall) landed
+		// between one line and two put the stop on one marker for good — the trap
+		// cx-home/v#62 closed for a stop paced as several. cx's built w26: gc 5 344 us
+		// on four markers = 1,376 us, then one marker on a 1.6-1.9 ms mark for 155 of
+		// 156 collections of 2M rows; the plain run's four-marker mark took 518 us
+		// (2,072 us) and it kept two to four: gen 1M 2,177-2,199 ms against
+		// 2,131-2,133 (pbm1-n324m1); four markers on every collection 2,093-2,096 at
+		// 2.25 s of CPU against 2.17 (pbm1-n324gz). From four lines up the plan is one
+		// marker per line as before. VGC_MARK_ONE_OVER_LINE=0: as before.
 		if free < 2 {
 			return 1
 		}

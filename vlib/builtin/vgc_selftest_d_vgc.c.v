@@ -828,6 +828,16 @@ pub fn vgc_mark_held_selftest() u32 {
 	}
 	// a stop paced as several is untouched by this rule: under the several-thread
 	// floor and with VGC_MARK_HELD_OVER_LINE=0 it is one per ms over the line (case 16)
+	// VGC_MARK_ONE_OVER_LINE=0: one marker per line over it, as before
+	saved_one := vgc_mark_one_over_line
+	vgc_mark_one_over_line = false
+	one_off := vgc_mark_plan_count(8, 1900 * us, ms, 1, 4, true, 0, m11, false)
+	one_off3 := vgc_mark_plan_count(8, 3 * ms, ms, 1, 4, true, 0, m11, false)
+	one_off_under := vgc_mark_plan_count(8, 600 * us, ms, 1, 4, true, 0, m11, false)
+	vgc_mark_one_over_line = saved_one
+	if one_off != 1 || one_off3 != 3 || one_off_under != 4 {
+		return 25
+	}
 	return 0
 }
 

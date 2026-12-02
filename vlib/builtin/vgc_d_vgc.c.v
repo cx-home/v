@@ -2114,6 +2114,11 @@ __global vgc_stop_weigh = true
 // its mark is over the line (vgc_mark_par_min_ns) at any marked size, not only from
 // vgc_headroom_floor_lo up (vgc_mark_plan_count). VGC_MARK_HELD_OVER_LINE=0: as before.
 __global vgc_mark_held_over_line = true
+// https://github.com/cx-home/cx-core-code/issues/324: a stop that weighs its work
+// (vgc_stop_weighed_cpus >= 2) and is paced as one thread keeps the under-the-line
+// floor of markers (four, at most the free CPUs) when its mark is over the line too
+// (vgc_mark_plan_count). VGC_MARK_ONE_OVER_LINE=0: one marker per line over it, as before.
+__global vgc_mark_one_over_line = true
 // spans in the table before a walk is split; one walker per quarter of it
 __global vgc_walk_rate1 = u64(0)
 // ns per span of the three walks with one walker (a running mean)
@@ -3416,6 +3421,10 @@ pub fn vgc_init() {
 	mho_env := C.getenv(c'VGC_MARK_HELD_OVER_LINE')
 	if mho_env != unsafe { nil } {
 		vgc_mark_held_over_line = C.atoll(mho_env) != 0
+	}
+	moo_env := C.getenv(c'VGC_MARK_ONE_OVER_LINE')
+	if moo_env != unsafe { nil } {
+		vgc_mark_one_over_line = C.atoll(moo_env) != 0
 	}
 	lg_env := C.getenv(c'VGC_WALK_LOAD_GATE')
 	if lg_env != unsafe { nil } {
