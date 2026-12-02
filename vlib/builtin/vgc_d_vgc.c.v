@@ -1388,6 +1388,22 @@ __global vgc_headroom_climb = true
 // half the jump came two doublings late). Where the process clock is not read (0) the jump
 // stands as before. VGC_CLIMB_BUSY=0: threads past the core count alone, as the head.
 __global vgc_climb_busy = true
+// https://github.com/cx-home/cx-private/issues/2037 (DESIGN-2037 M3): an expensive reading while
+// the allocating threads were BLOCKED most of the mutator interval neither doubles the headroom
+// nor lifts the per-thread floor's cap (vgc_headroom_floor_capped, cx-private#1910). Blocked: the
+// process's CPU time over the interval (vgc_gc_proc_cpu_t0 - vgc_gc_proc_cpu_end, as
+// vgc_climb_busy) under a quarter of a core per allocating thread (vgc_scale_threads' count, two
+// or more). cx's W2 row holds 64 writers that each wait on their commit ~90 % of the wall: every
+// stop finds them asleep (1-3 cores' worth of CPU on 28), the cycle's CPU against the short
+// interval reads expensive, the headroom doubled and the cap lifted to the per-thread floor x 64
+// under the flat cap's x10 — 2-4x a 90-186 MB marked set (footprint 1,315 MB; 688 MB with
+// VGC_HEADROOM_PER_THREAD=0, same ops). A larger interval saves nothing there: the mutators were
+// not running, so a stop costs them no work. A server that runs its allocating threads
+// (cx-private#1910's http-json-echo k=8: ~8 cores' worth over ~10 threads) and the #2040 batch
+// (28 busy workers) still read it. Where the process clock is not read (0) the reading stands.
+// VGC_PACE_BLOCKED=0: the head (vgc_pace_blocked_mutators_test.v).
+__global vgc_pace_blocked = true
+__global vgc_pace_blocked_count = u64(0)
 __global vgc_gc_proc_cpu_t0 = u64(0)
 __global vgc_gc_proc_cpu_end = u64(0)
 // https://github.com/cx-home/cx-private/issues/2040: a stop that holds more mutators than the free
@@ -3156,6 +3172,10 @@ pub fn vgc_init() {
 	climb_busy_env := C.getenv(c'VGC_CLIMB_BUSY')
 	if climb_busy_env != unsafe { nil } && C.atoll(climb_busy_env) == 0 {
 		vgc_climb_busy = false
+	}
+	pace_blocked_env := C.getenv(c'VGC_PACE_BLOCKED')
+	if pace_blocked_env != unsafe { nil } && C.atoll(pace_blocked_env) == 0 {
+		vgc_pace_blocked = false
 	}
 	lift_many_env := C.getenv(c'VGC_ONE_LIFT_MANY')
 	if lift_many_env != unsafe { nil } && C.atoll(lift_many_env) != 0 {

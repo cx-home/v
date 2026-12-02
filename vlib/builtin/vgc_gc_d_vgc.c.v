@@ -5680,6 +5680,51 @@ fn vgc_climb_busy_enough(cpu_ns u64, interval_ns u64, ncpu int, on bool) bool {
 	return cpu_ns * 4 >= interval_ns * u64(ncpu)
 }
 
+// vgc_mutators_blocked says whether nts allocating threads were blocked over a mutator interval
+// (vgc_pace_blocked doc, vgc_d_vgc.c.v; https://github.com/cx-home/cx-private/issues/2037 M3):
+// cpu_ns, the process's CPU time over interval_ns of wall, under a quarter of a core per thread.
+// False when the rule is off, under two threads, or when the process clock or the interval was
+// not read.
+fn vgc_mutators_blocked(cpu_ns u64, interval_ns u64, nts int, on bool) bool {
+	if !on || nts < 2 || cpu_ns == 0 || interval_ns == 0 {
+		return false
+	}
+	return cpu_ns * 4 < interval_ns * u64(nts)
+}
+
+// vgc_pace_blocked_selftest checks vgc_mutators_blocked (bench/parallel-alloc/
+// vgc_pace_blocked_mutators_test.v): 0 = ok, else the number of the first failed case.
+pub fn vgc_pace_blocked_selftest() u32 {
+	ms := u64(1000 * 1000)
+	// W2: 64 writers, 2 cores' worth over the interval
+	if !vgc_mutators_blocked(2 * 10 * ms, 10 * ms, 64, true) {
+		return 1
+	}
+	// just under a quarter of a core each (15 of 64 cores' worth): blocked; a quarter: not
+	if !vgc_mutators_blocked(15 * 10 * ms, 10 * ms, 64, true)
+		|| vgc_mutators_blocked(16 * 10 * ms, 10 * ms, 64, true) {
+		return 2
+	}
+	// cx-private#1910's http-json-echo k=8: ~8 cores' worth over 10 allocating threads
+	if vgc_mutators_blocked(8 * 10 * ms, 10 * ms, 10, true) {
+		return 3
+	}
+	// cx-private#2040's batch: 28 busy workers
+	if vgc_mutators_blocked(28 * 10 * ms, 10 * ms, 28, true) {
+		return 4
+	}
+	// one allocating thread: the one-thread pacer's own rules, untouched
+	if vgc_mutators_blocked(1 * ms, 10 * ms, 1, true) {
+		return 5
+	}
+	// VGC_PACE_BLOCKED=0, the process clock not read, no interval: as the head
+	if vgc_mutators_blocked(2 * 10 * ms, 10 * ms, 64, false)
+		|| vgc_mutators_blocked(0, 10 * ms, 64, true) || vgc_mutators_blocked(5 * ms, 0, 64, true) {
+		return 6
+	}
+	return 0
+}
+
 // vgc_climb_hr is the headroom after the ceiling hr_max is known: hr_max on a jump, else hr.
 fn vgc_climb_hr(hr u64, hr_max u64, jump bool) u64 {
 	if jump && hr < hr_max {
@@ -5996,8 +6041,21 @@ fn vgc_update_trigger() {
 		vgc_gate_last_pause = pause
 		vgc_gate_last_interval = interval
 		mut hr := vgc_headroom
-		expensive := pause * vgc_overhead_grow_div > interval
-		cheap := !expensive && pause * vgc_overhead_shrink_div < interval
+		// https://github.com/cx-home/v/issues/101: the process's CPU over the mutator interval
+		mut mut_cpu := u64(0)
+		if vgc_gc_proc_cpu_end != 0 && vgc_gc_proc_cpu_t0 > vgc_gc_proc_cpu_end {
+			mut_cpu = vgc_gc_proc_cpu_t0 - vgc_gc_proc_cpu_end
+		}
+		over := pause * vgc_overhead_grow_div > interval
+		// https://github.com/cx-home/cx-private/issues/2037 M3: an expensive reading while the
+		// allocating threads were blocked is set aside: hr and the floor's cap stand (vgc_pace_blocked doc)
+		blocked := over && vgc_headroom_per_thread && vgc_heap.gc_cycle > 0
+			&& vgc_mutators_blocked(mut_cpu, interval, nts, vgc_pace_blocked)
+		if blocked {
+			vgc_pace_blocked_count++
+		}
+		expensive := over && !blocked
+		cheap := !over && pause * vgc_overhead_shrink_div < interval
 		if expensive {
 			hr *= 2 // GC overhead > ~2%: buy throughput with space
 			vgc_headroom_floor_capped = false
@@ -6009,10 +6067,6 @@ fn vgc_update_trigger() {
 		// reading takes hr to the ceiling below (vgc_headroom_climb doc, vgc_d_vgc.c.v)
 		// https://github.com/cx-home/v/issues/101: and only when the program kept a quarter of
 		// the cores busy over the interval the reading covers (vgc_climb_busy doc)
-		mut mut_cpu := u64(0)
-		if vgc_gc_proc_cpu_end != 0 && vgc_gc_proc_cpu_t0 > vgc_gc_proc_cpu_end {
-			mut_cpu = vgc_gc_proc_cpu_t0 - vgc_gc_proc_cpu_end
-		}
 		climb := expensive && vgc_headroom_per_thread && vgc_heap.gc_cycle > 0
 			&& vgc_climb_jumps(nts, vgc_walk_ncpu, vgc_headroom_climb)
 			&& vgc_climb_busy_enough(mut_cpu, interval, vgc_walk_ncpu, vgc_climb_busy)
