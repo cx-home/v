@@ -829,6 +829,11 @@ fn closure_create_with_data(func voidptr, data voidptr, owns_data bool) voidptr 
 	closure_ensure_initialized()
 	closure_mtx_lock_platform()
 
+	$if vgc_closure_owned ? {
+		if isnil(g_closure.free_closure_ptr) && g_closure.closure_cap == 0 {
+			closure_region_reclaim()
+		}
+	}
 	mut curr_closure := g_closure.free_closure_ptr
 	if !isnil(curr_closure) {
 		unsafe {
