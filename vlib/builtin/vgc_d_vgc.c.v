@@ -7660,6 +7660,16 @@ fn vgc_span_init(mut span VGC_Span, class_idx u8, noscan bool) {
 	size := C.vgc_get_class_size(int(class_idx))
 	npages := C.vgc_get_class_npages(int(class_idx))
 	nobjs := C.vgc_get_class_nobjs(int(class_idx))
+	$if vgc_closonly ? || vgc_verify ? {
+		// cx-home/v#105 S8: the closure verifiers read every allocated, marked slot,
+		// noscan ones too. A slot is claimed (alloc bit, and the mark bit while a
+		// cycle runs) before its allocator's memset, and a thread stopped between
+		// the two leaves the previous size class's words in it: the S8 soak's two
+		// NOSCAN 'c105' lines (free_index = slot + 1). A span handed out again starts
+		// zeroed under these debug flags; the collector never reads a noscan slot, so
+		// the default build is unchanged.
+		unsafe { C.memset(voidptr(span.base), 0, usize(npages) * usize(vgc_page_size)) }
+	}
 
 	span.class_idx = class_idx
 	span.noscan = noscan
