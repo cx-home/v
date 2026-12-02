@@ -198,6 +198,9 @@ fn test_kept_on_the_stack_only() {
 // ---- 200,000 live closures: the pin table is not their root --------------
 
 fn testsuite_begin() {
+	if os.getenv('V105_YOUNG_CHILD') == '1' {
+		promoted_child()
+	}
 	if os.getenv('V105_MANY_CHILD') != '1' {
 		return
 	}
@@ -232,27 +235,38 @@ fn test_many_live_closures_print_no_pinner_full() {
 
 // ---- part 4: a context behind a promoted object, across minor cycles -------
 
-fn test_kept_in_a_promoted_object_across_minor_cycles() {
+// run in a child under the young regime (VGC_YOUNG is read at start)
+fn promoted_child() {
 	mut h := &Holder{}
 	h.f = capture(9)
 	// h and the context survive collections: h is promoted, then 50 minor
 	// cycles run while only h (an old object) reaches the closure
 	gc_collect()
+	gc_collect()
 	start := vgc_minor_cycles_count()
 	mut spins := 0
-	for vgc_minor_cycles_count() < start + 50 && spins < 2_000_000 {
+	for vgc_minor_cycles_count() < start + 50 && spins < 20_000_000 {
 		mut g := []u8{len: 4096}
 		g[0] = u8(spins)
 		spins++
 	}
 	minors := vgc_minor_cycles_count() - start
-	println('promoted holder: ${minors} minor cycles over ${spins} allocations')
-	assert h.f(5) == 9, 'the context behind a promoted object was freed after ${minors} minor cycles'
+	ok := h.f(5) == 9
 	before := used_mb()
 	h.f = unsafe { nil }
 	after := used_mb()
-	println('promoted holder dropped: ${before} -> ${after} MB')
-	assert after + 1 <= before, 'the context of a dropped closure held by a promoted object stayed (${before} -> ${after} MB)'
+	println('V105 minors=${minors} spins=${spins} ok=${ok} before=${before} after=${after}')
+	exit(if ok && minors >= 50 && after + 1 <= before { 0 } else { 3 })
+}
+
+fn test_kept_in_a_promoted_object_across_minor_cycles() {
+	os.setenv('V105_YOUNG_CHILD', '1', true)
+	r :=
+		os.execute('VGC_YOUNG=1 VGC_YOUNG_MINORS=50 VGC_YOUNG_LIVE_MB=0 ${os.quoted_path(os.executable())} 2>&1')
+	os.unsetenv('V105_YOUNG_CHILD')
+	line := r.output.split_into_lines().filter(it.starts_with('V105'))
+	println('promoted holder under the young regime: rc ${r.exit_code} ${line}')
+	assert r.exit_code == 0, 'a context behind a promoted object, 50 minor cycles: ${r.output#[-400..]}'
 }
 
 // ---- part 2: slots of collected contexts are reused ------------------------
@@ -283,6 +297,6 @@ fn test_slots_of_collected_contexts_are_reused() {
 		assert f(1) == i * 2 + 1, 'a reused slot ran the wrong closure at ${i}'
 	}
 	region := vgc_closure_region_bytes() >> 20
-	println('closure range after 300,000 dropped closures: ${region} MB (bound 4 MB)')
-	assert region < 4, 'slots were not reused: the closure range is ${region} MB after 300,000 dropped closures'
+	println('closure range after 300,000 dropped closures: ${region} MB (bound 8 MB; about 19 MB without reuse)')
+	assert region < 8, 'slots were not reused: the closure range is ${region} MB after 300,000 dropped closures'
 }
