@@ -1787,3 +1787,40 @@ pub fn vgc_small_live_parked_selftest() u32 {
 	}
 	return 0
 }
+
+// vgc_verify_closure_hop_selftest (cx-home/v#105 R4): the mark-closure verifier
+// follows a closure word as the mark does — a marked holder whose word is a
+// closure slot in the closure range reaches the slot's context. holder holds
+// the closure (a field of a heap object); ctx is that closure's context. The
+// verifier runs twice with the holder marked: once with ctx marked, once with
+// ctx's mark bit cleared; the second must count exactly one violation more
+// (marked holder -> closure -> unmarked context). Both mark bits are put back.
+// Answers (0 = ran else the failed lookup, the count with ctx marked, without).
+pub fn vgc_verify_closure_hop_selftest(holder voidptr, ctx voidptr) (u32, int, int) {
+	hs := vgc_find_span(holder)
+	cs := vgc_find_span(ctx)
+	if hs == unsafe { nil } || cs == unsafe { nil } || !hs.in_use || !cs.in_use
+		|| hs.elem_size == 0 || cs.elem_size == 0 || hs.mark_bits == unsafe { nil }
+		|| cs.mark_bits == unsafe { nil } || cs.alloc_bits == unsafe { nil } {
+		return 1, 0, 0
+	}
+	hi := u32((usize(holder) - hs.base) / usize(hs.elem_size))
+	ci := u32((usize(ctx) - cs.base) / usize(cs.elem_size))
+	if C.vgc_bitmap_get(cs.alloc_bits, ci) == 0 {
+		return 2, 0, 0
+	}
+	h_was := C.vgc_bitmap_get(hs.mark_bits, hi)
+	c_was := C.vgc_bitmap_get(cs.mark_bits, ci)
+	C.vgc_bitmap_set(hs.mark_bits, hi)
+	C.vgc_bitmap_set(cs.mark_bits, ci)
+	n_marked := vgc_verify_mark_closure_n(false)
+	C.vgc_bitmap_clear(cs.mark_bits, ci)
+	n_unmarked := vgc_verify_mark_closure_n(false)
+	if c_was != 0 {
+		C.vgc_bitmap_set(cs.mark_bits, ci)
+	}
+	if h_was == 0 {
+		C.vgc_bitmap_clear(hs.mark_bits, hi)
+	}
+	return 0, n_marked, n_unmarked
+}
