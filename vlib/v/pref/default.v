@@ -337,7 +337,8 @@ pub fn (mut p Preferences) fill_with_defaults() {
 	p.ccompiler_type = cc_from_string(p.ccompiler)
 	p.normalize_gc_defaults_for_resolved_ccompiler()
 	p.prefer_source_boehm_without_thread_local_alloc()
-	p.is_test = p.path.ends_with('_test.v') || p.path.ends_with('_test.vv')
+	p.default_vgc_closure_owned()
+	p.is_test =p.path.ends_with('_test.v') || p.path.ends_with('_test.vv')
 		|| p.path.all_before_last('.v').all_before_last('.').ends_with('_test')
 	p.is_vsh = p.path.ends_with('.vsh') || p.raw_vsh_tmp_prefix != ''
 	p.is_script = p.is_vsh || p.path.ends_with('.v') || p.path.ends_with('.vv')
@@ -764,4 +765,19 @@ pub fn (p &Preferences) vcross_compiler_name() string {
 pub fn (mut p Preferences) vroot_file(path string) string {
 	full_path := os.join_path(p.vroot, path)
 	return os.read_file(full_path) or { '/* missing @VEXEROOT content of path: ${full_path} */' }
+}
+
+// default_vgc_closure_owned: cx-home/v#105 — under vgc on a unix target the
+// collector owns a capturing closure's context (kept through the closure's slot
+// in the reserved closure range, freed when no slot word reaches it); the
+// contexts are no longer pinned roots until closure.release. Resolved after the
+// gc mode and the target are final. `-d vgc_closure_pinned` keeps the pinned
+// contexts; Windows and -freestanding have no closure range, so they keep them too.
+fn (mut p Preferences) default_vgc_closure_owned() {
+	if p.gc_mode != .vgc || p.os == .windows || p.is_bare
+		|| 'vgc_closure_pinned' in p.compile_defines_all
+		|| 'vgc_closure_owned' in p.compile_defines_all {
+		return
+	}
+	p.parse_define('vgc_closure_owned')
 }
