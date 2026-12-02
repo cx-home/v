@@ -23,6 +23,7 @@ mut:
 	owns_data  bool
 	generation u64
 	pinned     bool // cx-home/v#105 part 5: handed to C, its context pinned
+	tagged     bool // cx-home/v#105 R3: the context's first word is the slot's tag
 }
 
 struct ClosureLifetimeRecord {
@@ -365,7 +366,7 @@ fn closure_live_key(exec_ptr voidptr) voidptr {
 	return voidptr(usize(exec_ptr) ^ closure_live_mask)
 }
 
-fn closure_live_set(exec_ptr voidptr, data voidptr, owns_data bool) {
+fn closure_live_set(exec_ptr voidptr, data voidptr, owns_data bool, tagged bool) {
 	g_closure.next_generation++
 	// under -d vgc_closure_owned the collector keeps the context through the slot;
 	// the map holds none (any other collector keeps it reachable through here)
@@ -377,6 +378,7 @@ fn closure_live_set(exec_ptr voidptr, data voidptr, owns_data bool) {
 		ctx:        kept
 		owns_data:  owns_data
 		generation: g_closure.next_generation
+		tagged:     tagged
 	}
 }
 
@@ -826,6 +828,28 @@ fn closure_create(func voidptr, data voidptr) voidptr {
 // closure_create_with_data creates closure objects with explicit context ownership(INTERNAL COMPILER USE ONLY).
 @[direct_array_access]
 fn closure_create_with_data(func voidptr, data voidptr, owns_data bool) voidptr {
+	return closure_create_impl(func, data, owns_data, false)
+}
+
+// closure_slot_tag is the word an owned context's first field holds while its
+// slot is the context's (cx-home/v#105 R3): the slot address inverted, so it is
+// never a pointer into the heap or the closure range.
+@[inline]
+fn closure_slot_tag(exec_ptr voidptr) usize {
+	return ~usize(exec_ptr)
+}
+
+// closure_create_tagged creates a capturing closure whose context cgen built
+// with a first word for the slot tag (-d vgc_closure_owned; INTERNAL COMPILER
+// USE ONLY). The tag is written under the closure mutex, before any reclaim
+// walk can see the slot in use.
+@[markused]
+fn closure_create_tagged(func voidptr, data voidptr) voidptr {
+	return closure_create_impl(func, data, true, true)
+}
+
+@[direct_array_access]
+fn closure_create_impl(func voidptr, data voidptr, owns_data bool, tagged bool) voidptr {
 	closure_ensure_initialized()
 	closure_mtx_lock_platform()
 
@@ -872,7 +896,16 @@ fn closure_create_with_data(func voidptr, data voidptr, owns_data bool) voidptr 
 			p[1] = func // Target function to execute
 		}
 	}
-	closure_live_set(curr_closure, data, owns_data)
+	mut is_tagged := false
+	$if vgc_closure_owned ? {
+		if tagged && !isnil(data) {
+			unsafe {
+				*(&usize(data)) = closure_slot_tag(curr_closure)
+			}
+			is_tagged = true
+		}
+	}
+	closure_live_set(curr_closure, data, owns_data, is_tagged)
 	closure_lifetime_track_no_lock(curr_closure)
 	closure_mtx_unlock_platform()
 
