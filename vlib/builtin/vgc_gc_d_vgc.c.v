@@ -6112,6 +6112,8 @@ fn vgc_update_trigger() {
 		}
 	}
 	mut burst_cheap := true // cx-core-code#273 P5: a pinned headroom reads no band: no burst
+	vgc_pace_cur_pause = 0
+	vgc_pace_cur_interval = 0
 	if !vgc_headroom_pinned {
 		// Cycle cost vs mutator progress. pause = this cycle (t0 stamped at the
 		// winning gc_phase CAS, so it includes the stop protocol + mark + sweep);
@@ -6205,6 +6207,8 @@ fn vgc_update_trigger() {
 		// cx-core-code#273 P5: the band's cheap line (a blocked reading reads cheap, M3; the
 		// band weighs the stop's cost, cx-core-code#324): no burst
 		burst_cheap = blocked || cost * vgc_overhead_shrink_div < interval
+		vgc_pace_cur_pause = pause
+		vgc_pace_cur_interval = interval
 		if expensive {
 			hr *= 2 // GC overhead > ~2%: buy throughput with space
 			vgc_headroom_floor_capped = false
@@ -6362,6 +6366,8 @@ fn vgc_update_trigger() {
 	} else {
 		u64(0)
 	}
+	vgc_pace_cur_since = since_alloc
+	vgc_pace_cur_prev = vgc_grow_gate_prev_marked
 	vgc_burst = vgc_heap.gc_cycle > 0 && vgc_burst_next(vgc_burst_pace != 0, burst_cheap,
 		vgc_own_forced, vgc_grow_gate_prev_marked, since_alloc, marked)
 	mut lns := vgc_marked_large_noscan

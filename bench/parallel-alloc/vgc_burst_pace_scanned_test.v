@@ -1,6 +1,7 @@
 // vgc_burst_pace_scanned_test.v — (c) of https://github.com/cx-home/cx-core-code/issues/273 P5's
 // red/green (design-core273d, issuecomment-7358147333; design-core273e's r2 review): the same burst
-// made of 64-byte nodes holding a pointer -> the growth term after every cycle equals today's, the
+// made of 64-byte nodes holding a pointer (80 MB live, 4 threads add 320 MB: several cycles over the
+// big-live bound of 64 MB and 8 MB a thread) -> the growth term after every cycle equals today's, the
 // big-live cap included (cx-examples#249: binary-trees 21 [par] builds a pointer graph over a big
 // live set on many threads). The burst lift is for large pointer-free bytes only, so a burst of
 // small scanned objects computes the head's term by construction.
@@ -9,9 +10,9 @@
 module main
 
 const mb = 1024 * 1024
-const live_mb = 160
-const burst_mb = 160
-const nthreads = 16
+const live_mb = 80
+const burst_mb = 320
+const nthreads = 4
 
 struct Node {
 	next &Node = unsafe { nil }
@@ -98,7 +99,7 @@ fn test_a_burst_of_small_scanned_nodes_paces_as_today() {
 			&& r.marked >= u64(r.threads) * k.big_live_thread_bytes {
 			capped++
 		}
-		println('vgc_burst_pace_scanned: cycle ${r.cycle} marked_mb=${r.marked / mb} lns=${r.lns} threads=${r.threads} one=${r.one} burst=${r.burst} extra=${r.extra} today=${want}')
+		println('vgc_burst_pace_scanned: cycle ${r.cycle} marked_mb=${r.marked / mb} lns=${r.lns} prev_mb=${r.prev / mb} since_mb=${r.since / mb} pause_us=${r.pause / 1000} interval_us=${r.interval / 1000} threads=${r.threads} one=${r.one} burst=${r.burst} extra=${r.extra} today=${want}')
 		if r.extra != want {
 			bad << 'cycle ${r.cycle}: ${r.extra} != ${want} (burst=${r.burst})'
 		}
