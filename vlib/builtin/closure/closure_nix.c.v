@@ -145,3 +145,32 @@ fn closure_region_carve() &u8 {
 	}
 	return p
 }
+
+// closure_pin_c pins the context of a capturing closure handed to a C function
+// (cx-home/v#105 part 5): C memory and the stacks of threads C starts are not
+// scanned, so such a context lives until closure.release, as every context did
+// before the collector owned them. cgen wraps each fn-typed argument of a C call
+// in it under -d vgc_closure_owned; a plain function or nil comes back as is.
+@[markused]
+fn closure_pin_c(f voidptr) voidptr {
+	$if vgc_closure_owned ? {
+		exec := closure_exec_ptr(f)
+		if isnil(f) || usize(exec) - usize(g_closure_region_lo) >= g_closure_region_used {
+			return f
+		}
+		closure_mtx_lock_platform()
+		key := closure_live_key(exec)
+		if mut info := g_closure.live[key] {
+			if !info.pinned {
+				data := closure_slot_data(exec)
+				if !isnil(data) {
+					vgc_closure_pin(data)
+				}
+				info.pinned = true
+				g_closure.live[key] = info
+			}
+		}
+		closure_mtx_unlock_platform()
+	}
+	return f
+}
