@@ -1293,6 +1293,8 @@ __global vgc_big_live_bytes = u64(64) * 1024 * 1024
 // move (its cycles free what it allocated). VGC_BURST_PACE=0 turns it off (the head's pacing).
 __global vgc_burst_pace = u64(1)
 __global vgc_burst = false
+// VGC_BURST_TRACE=1: one stderr line a cycle with the burst predicate's readings (vgc_update_trigger)
+__global vgc_burst_trace = u64(0)
 
 // vgc_burst_next answers whether the next goal is paced as a burst of live data: the rule is on, the
 // cycle just ended was not cheap (`cheap`: the band's < ~2 % reading), it was not forced, something
@@ -3317,6 +3319,7 @@ pub fn vgc_init() {
 	}
 	// https://github.com/cx-home/cx-core-code/issues/273 P5: VGC_BURST_PACE=0 turns burst pacing off
 	vgc_burst_pace = vgc_env_pct(c'VGC_BURST_PACE', vgc_burst_pace)
+	vgc_burst_trace = vgc_env_pct(c'VGC_BURST_TRACE', vgc_burst_trace)
 	// https://github.com/cx-home/cx-examples/issues/249: VGC_SMALL_LIVE_KB = the small-live bound (0: off)
 	sl_env := C.getenv(c'VGC_SMALL_LIVE_KB')
 	if sl_env != unsafe { nil } {
