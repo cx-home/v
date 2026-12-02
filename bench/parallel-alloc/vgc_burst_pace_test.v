@@ -1,0 +1,66 @@
+// vgc_burst_pace_test.v — a burst of LIVE allocation is paced as live data, not as garbage
+// (https://github.com/cx-home/cx-core-code/issues/273 piece P5, rule 1b of design-core273b's
+// 13:05 ET 12-02 comment).
+//
+// A statement that adds 50-100 % to a large live set in ~10 ms crossed the goal two to four
+// times: the goal after each cycle was 1.25-1.4x what it marked (large pointer-free bytes grow
+// it by vgc_large_noscan_pct = 25 %, several threads over a big live set cap it at
+// vgc_big_live_pct = 40 %), and the grow gate added probes before each new arena; each crossing
+// stopped every worker for 0.4-0.9 ms and freed almost nothing (pbm1-dc273g, dc273j). The rule:
+// while the cycles cost the mutators more than the band's cheap line (pause over ~2 % of the
+// interval) AND a cycle frees less than a quarter of what was allocated since the one before,
+// the next goal's term is the collector's own gc_percent over every marked byte and the grow
+// gate stands down; the first cycle that is cheap, or that frees more, returns to today's terms.
+//
+//   ../../v -gc vgc test bench/parallel-alloc/vgc_burst_pace_test.v
+//   VGC_BURST_PACE=0 restores the head's pacing (the switch-off arm).
+module main
+
+const mb = 1024 * 1024
+const live_mb = 200
+const burst_mb = 200
+const blk = 2 * mb
+const nthreads = 16
+
+fn test_the_burst_rule_reads_cost_and_survival() {
+	rc := vgc_burst_pace_selftest()
+	assert rc == 0, 'vgc_burst_pace_selftest check ${rc}'
+}
+
+fn add_live(n int) [][]u8 {
+	mut out := [][]u8{cap: n}
+	for i in 0 .. n {
+		out << []u8{len: blk, init: u8(i)}
+	}
+	return out
+}
+
+fn test_sixteen_threads_adding_200_mb_live_over_200_mb_live_collect_at_most_once() {
+	// 200 MB live in large pointer-free blocks
+	mut base := [][]u8{cap: live_mb * mb / blk}
+	for i in 0 .. live_mb * mb / blk {
+		base << []u8{len: blk, init: u8(i)}
+	}
+	gc_collect()
+	calm_goal := vgc_burst_goal_probe()
+	c0 := gc_cycles()
+	// one burst: 16 threads add 200 MB that stays live
+	per := burst_mb * mb / blk / nthreads
+	mut ths := []thread [][]u8{}
+	for _ in 0 .. nthreads {
+		ths << spawn add_live(per)
+	}
+	outs := ths.wait()
+	c1 := gc_cycles()
+	mut kept := u64(0)
+	for o in outs {
+		kept += u64(o.len)
+	}
+	println('vgc_burst_pace: cycles during the burst=${c1 - c0} kept_blocks=${kept} base=${base.len} calm_goal_mb=${calm_goal / mb} burst=${vgc_burst_pacing()}')
+	assert kept == u64(per * nthreads)
+	assert c1 - c0 <= 1, 'a burst of ${burst_mb} MB of live large pointer-free data over ${live_mb} MB live ran ${c1 - c0} collections (at most 1)'
+	// one calm cycle after the burst: today's terms again
+	gc_collect()
+	assert !vgc_burst_pacing(), 'a calm (forced, cheap) cycle left the burst pacing on'
+	assert base.len == live_mb * mb / blk
+}

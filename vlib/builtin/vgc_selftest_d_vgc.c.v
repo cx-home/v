@@ -1724,3 +1724,40 @@ pub fn vgc_small_live_parked_selftest() u32 {
 	}
 	return 0
 }
+
+// vgc_burst_pace_selftest checks vgc_burst_next, the burst-pacing rule of
+// https://github.com/cx-home/cx-core-code/issues/273 piece P5 (bench/parallel-alloc/vgc_burst_pace_test.v):
+// 0 = ok, else the number of the first failed case.
+pub fn vgc_burst_pace_selftest() u32 {
+	mb := u64(1024 * 1024)
+	// q01's window: 217 MB marked, 60 MB allocated, 270 MB marked after — freed 7 of 60: a burst
+	if !vgc_burst_next(true, false, false, 217 * mb, 60 * mb, 270 * mb) {
+		return 1
+	}
+	// a cheap cycle (under the band's ~2 % line) is not a burst, whatever it freed
+	if vgc_burst_next(true, true, false, 217 * mb, 60 * mb, 270 * mb) {
+		return 2
+	}
+	// a cycle that freed a quarter or more of what was allocated is not a burst
+	if vgc_burst_next(true, false, false, 200 * mb, 100 * mb, 275 * mb) {
+		return 3
+	}
+	// a steady program: allocates 100 MB, frees 100 MB
+	if vgc_burst_next(true, false, false, 200 * mb, 100 * mb, 200 * mb) {
+		return 4
+	}
+	// a forced cycle (gc_collect, an OOM retry) is no reading: today's terms
+	if vgc_burst_next(true, false, true, 217 * mb, 60 * mb, 270 * mb) {
+		return 5
+	}
+	// the switch off (VGC_BURST_PACE=0), and nothing allocated: today's terms
+	if vgc_burst_next(false, false, false, 217 * mb, 60 * mb, 270 * mb)
+		|| vgc_burst_next(true, false, false, 217 * mb, 0, 217 * mb) {
+		return 6
+	}
+	// a live set that shrank below the last mark while allocating little: freed all of it
+	if vgc_burst_next(true, false, false, 300 * mb, 10 * mb, 100 * mb) {
+		return 7
+	}
+	return 0
+}
