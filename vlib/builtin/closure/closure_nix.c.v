@@ -174,3 +174,53 @@ fn closure_pin_c(f voidptr) voidptr {
 	}
 	return f
 }
+
+__global g_closure_reclaim_at = usize(0)
+
+// closure_region_reclaim (cx-home/v#105 part 2; closure mutex held): before a
+// new page pair is carved, every slot whose context the collector has freed
+// goes back on the free list and leaves the live map. A slot is in use while
+// its function word is set (release clears it); its context word is the first
+// metadata word. A walk that finds less than a quarter of the slots free puts
+// the next walk off until the range has grown by half, so the walks stay
+// linear in the closures created.
+fn closure_region_reclaim() int {
+	$if vgc_closure_owned ? {
+		if g_closure_region_used == 0 || g_closure_region_used < g_closure_reclaim_at {
+			return 0
+		}
+		page := usize(g_closure.v_page_size)
+		per := page / usize(closure_size)
+		mut seen := 0
+		mut freed := 0
+		mut pair := usize(0)
+		for pair < g_closure_region_used {
+			exec_page := usize(g_closure_region_lo) + pair + page
+			for k in usize(0) .. per {
+				exec := voidptr(exec_page + k * usize(closure_size))
+				unsafe {
+					mut p := closure_slot_meta(exec)
+					if isnil(p[1]) {
+						continue
+					}
+					seen++
+					ctx := p[0]
+					if isnil(ctx) || !vgc_closure_ctx_freed(ctx) {
+						continue
+					}
+					closure_live_delete(exec)
+					p[1] = nil
+					p[0] = g_closure.free_closure_ptr
+					g_closure.free_closure_ptr = exec
+				}
+				freed++
+			}
+			pair += page * 2
+		}
+		if freed * 4 < seen {
+			g_closure_reclaim_at = g_closure_region_used + g_closure_region_used / 2
+		}
+		return freed
+	}
+	return 0
+}
