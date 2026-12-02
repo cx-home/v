@@ -975,6 +975,35 @@ pub fn vgc_closure_unpin(ctx voidptr) {
 	vgc_unpin(ctx)
 }
 
+// vgc_closure_region_bytes answers the carved length of the closure range.
+pub fn vgc_closure_region_bytes() u64 {
+	return u64(vgc_closure_len)
+}
+
+// vgc_closure_ctx_freed answers whether the collector has freed the object
+// that began at ctx (cx-home/v#105 part 2): no span holds it, or its
+// allocation bit is clear. A slot whose context is freed was unreachable in
+// that cycle — reaching the slot shades its context — so the closure runtime
+// may reuse the slot. Unsure (the address is now inside another object, a
+// lazy sweep has not reached it) answers false: the slot waits.
+pub fn vgc_closure_ctx_freed(ctx voidptr) bool {
+	a := usize(ctx)
+	if a < vgc_arena_lo || a >= vgc_arena_hi {
+		return false
+	}
+	span := vgc_find_span(ctx)
+	if span == unsafe { nil } || !span.in_use || span.elem_size == 0
+		|| span.alloc_bits == unsafe { nil } {
+		return false
+	}
+	off := a - span.base
+	if off % usize(span.elem_size) != 0 {
+		return false
+	}
+	idx := u32(off / usize(span.elem_size))
+	return idx < span.nelems && C.vgc_bitmap_get(span.alloc_bits, idx) == 0
+}
+
 // vgc_closure_ctx_of answers the context of the closure slot at addr (0 when
 // addr is not a slot's entry or the slot holds none). The caller has checked
 // addr - vgc_closure_lo < vgc_closure_len. A metadata word that points back

@@ -229,3 +229,60 @@ fn test_many_live_closures_print_no_pinner_full() {
 	assert r.exit_code == 0, r.output#[-400..]
 	assert full == 0, '${many} live closures printed PINNER FULL ${full} times'
 }
+
+// ---- part 4: a context behind a promoted object, across minor cycles -------
+
+fn test_kept_in_a_promoted_object_across_minor_cycles() {
+	mut h := &Holder{}
+	h.f = capture(9)
+	// h and the context survive collections: h is promoted, then 50 minor
+	// cycles run while only h (an old object) reaches the closure
+	gc_collect()
+	start := vgc_minor_cycles_count()
+	mut spins := 0
+	for vgc_minor_cycles_count() < start + 50 && spins < 2_000_000 {
+		mut g := []u8{len: 4096}
+		g[0] = u8(spins)
+		spins++
+	}
+	minors := vgc_minor_cycles_count() - start
+	println('promoted holder: ${minors} minor cycles over ${spins} allocations')
+	assert h.f(5) == 9, 'the context behind a promoted object was freed after ${minors} minor cycles'
+	before := used_mb()
+	h.f = unsafe { nil }
+	after := used_mb()
+	println('promoted holder dropped: ${before} -> ${after} MB')
+	assert after + 1 <= before, 'the context of a dropped closure held by a promoted object stayed (${before} -> ${after} MB)'
+}
+
+// ---- part 2: slots of collected contexts are reused ------------------------
+
+fn test_slots_of_collected_contexts_are_reused() {
+	// 300,000 closures stored and dropped (never released) in rounds with
+	// collections between: without reuse each takes a new slot
+	for round in 0 .. 30 {
+		for i in 0 .. 10_000 {
+			mut h := &Holder{}
+			x := i + round
+			h.f = fn [x] (j int) int {
+				return x + j
+			}
+			assert h.f(1) == x + 1
+		}
+		gc_collect()
+	}
+	mut fs := []IntFn{}
+	for i in 0 .. 1000 {
+		x := i
+		fs << fn [x] (j int) int {
+			return x * 2 + j
+		}
+	}
+	gc_collect()
+	for i, f in fs {
+		assert f(1) == i * 2 + 1, 'a reused slot ran the wrong closure at ${i}'
+	}
+	region := vgc_closure_region_bytes() >> 20
+	println('closure range after 300,000 dropped closures: ${region} MB (bound 4 MB)')
+	assert region < 4, 'slots were not reused: the closure range is ${region} MB after 300,000 dropped closures'
+}
