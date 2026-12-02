@@ -1365,6 +1365,15 @@ __global vgc_pace_r_threads = [16]u64{}
 __global vgc_pace_r_flags = [16]u64{}
 __global vgc_pace_r_one_extra = [16]u64{}
 __global vgc_pace_r_extra = [16]u64{}
+__global vgc_pace_r_pause = [16]u64{}
+__global vgc_pace_r_interval = [16]u64{}
+__global vgc_pace_r_since = [16]u64{}
+__global vgc_pace_r_prev = [16]u64{}
+// the burst predicate's readings of the cycle being paced (vgc_update_trigger sets them first)
+__global vgc_pace_cur_pause = u64(0)
+__global vgc_pace_cur_interval = u64(0)
+__global vgc_pace_cur_since = u64(0)
+__global vgc_pace_cur_prev = u64(0)
 // cycles whose goal was a burst goal, since start (vgc_burst_pace_test.v)
 __global vgc_burst_cycles = u64(0)
 
@@ -1378,6 +1387,10 @@ fn vgc_pace_note(cycle u64, marked u64, lns u64, headroom u64, threads int, flag
 	vgc_pace_r_flags[i] = flags
 	vgc_pace_r_one_extra[i] = one_extra
 	vgc_pace_r_extra[i] = extra
+	vgc_pace_r_pause[i] = vgc_pace_cur_pause
+	vgc_pace_r_interval[i] = vgc_pace_cur_interval
+	vgc_pace_r_since[i] = vgc_pace_cur_since
+	vgc_pace_r_prev[i] = vgc_pace_cur_prev
 	vgc_pace_n++
 	if flags & 4 != 0 {
 		vgc_burst_cycles++
@@ -1399,6 +1412,10 @@ pub:
 	burst     bool
 	forced    bool
 	extra     u64 // the growth term after the big-live cap, before the program's floor
+	pause     u64 // the band's reading: the cycle's cost (ns) ...
+	interval  u64 // ... against the mutators' interval before it (ns)
+	since     u64 // bytes allocated since the cycle before
+	prev      u64 // the cycle before's marked bytes
 }
 
 // vgc_pace_rec returns the record of the cycle `back` cycles before the newest (0 = newest, < 16).
@@ -1421,6 +1438,10 @@ pub fn vgc_pace_rec(back int) VgcPaceRec {
 		burst:     f & 4 != 0
 		forced:    f & 8 != 0
 		extra:     vgc_pace_r_extra[i]
+		pause:     vgc_pace_r_pause[i]
+		interval:  vgc_pace_r_interval[i]
+		since:     vgc_pace_r_since[i]
+		prev:      vgc_pace_r_prev[i]
 	}
 }
 
