@@ -5567,12 +5567,14 @@ const vgc_pool_trim_max_examined = 2048
 fn vgc_pool_trim() {
 	if vgc_resident_reserve_on {
 		// the committed pages never exceed the reserve once it is noted here, so
-		// the trim has nothing above it to return: the pool stays resident
+		// the trim has no sized span above it to return: the sized pool stays
+		// resident. Oversized spans (one object over an arena) keep the head's
+		// trim below: a dropped one is not a size the next statement reuses
+		// (vgc_oversized_last_cycle_test, vgc_oversized_regrow_test).
 		committed := vgc_committed_span_bytes()
 		if committed > vgc_resident_peak {
 			vgc_resident_peak = committed
 		}
-		return
 	}
 	if vgc_heap.pool_bytes == 0 {
 		return
@@ -5599,6 +5601,9 @@ fn vgc_pool_trim() {
 			decommits++
 		}
 		o = unsafe { nxt }
+	}
+	if vgc_resident_reserve_on {
+		return
 	}
 	// Sized lists, high npages -> low (larger spans return more per syscall).
 	// Walk each HOT chain from its TAIL: LIFO push/pop means age grows toward
@@ -5851,23 +5856,23 @@ fn vgc_committed_above_goal() bool {
 // is exclusive while it runs.
 fn vgc_pool_compensate(nbytes_in u64) {
 	C.vgc_mutex_lock(&vgc_heap.free_spans_lock)
-	mut nbytes := nbytes_in
+	nbytes := nbytes_in
+	// the sized runs' budget: the whole carve on the head; under the resident
+	// reserve only what the carve (or cold pop, already in the committed pages)
+	// took past the reserve, raised by what the pool cannot cover (below). The
+	// oversized spans keep the head's budget: one returns only whole, and a
+	// dropped one is not a size the next statement reuses.
+	mut sized := nbytes
 	mut committed0 := u64(0)
 	if vgc_resident_reserve_on {
-		// the carve (or cold pop) is in the committed pages already: compensate
-		// only what it took past the reserve, and raise the reserve by what the
-		// pool cannot cover (noted again after the decommits, below)
 		committed0 = vgc_committed_span_bytes()
-		if committed0 <= vgc_resident_peak {
-			C.vgc_mutex_unlock(&vgc_heap.free_spans_lock)
-			return
-		}
-		if committed0 - vgc_resident_peak < nbytes {
-			nbytes = committed0 - vgc_resident_peak
+		sized = if committed0 > vgc_resident_peak { committed0 - vgc_resident_peak } else { u64(0) }
+		if sized > nbytes {
+			sized = nbytes
 		}
 	}
 	if vgc_heap.pool_bytes < vgc_compensate_min_run * u64(vgc_page_size) {
-		if vgc_resident_reserve_on {
+		if vgc_resident_reserve_on && committed0 > vgc_resident_peak {
 			vgc_resident_peak = committed0
 		}
 		C.vgc_mutex_unlock(&vgc_heap.free_spans_lock)
@@ -5892,17 +5897,16 @@ fn vgc_pool_compensate(nbytes_in u64) {
 	mut o := vgc_heap.free_oversized
 	for o != unsafe { nil } && done < nbytes {
 		nxt := o.next // capture: a decommit re-pushes o at the list head
-		if !o.decommitted && (!vgc_resident_reserve_on
-			|| done + u64(o.npages) * u64(vgc_page_size) <= nbytes) {
+		if !o.decommitted {
 			done += u64(o.npages) * u64(vgc_page_size)
 			vgc_pool_trim_decommit(mut o)
 		}
 		o = unsafe { nxt }
 	}
-	for done < nbytes && vgc_compensate_cursor_arena < vgc_heap.narenas
+	for done < sized && vgc_compensate_cursor_arena < vgc_heap.narenas
 		&& runs.n < vgc_comp_runs_max {
 		took, next, finished := vgc_pool_compensate_arena(vgc_compensate_cursor_arena,
-			vgc_compensate_cursor_page, nbytes - done, mut runs)
+			vgc_compensate_cursor_page, sized - done, mut runs)
 		done += took
 		if finished {
 			vgc_compensate_cursor_arena++
