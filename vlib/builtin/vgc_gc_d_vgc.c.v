@@ -6473,6 +6473,8 @@ fn vgc_update_trigger() {
 			goal = marked + share
 		}
 	}
+	// the answer bytes told during the cycle that ended lift its goal no further (gc_answer_bytes)
+	C.vgc_atomic_store_u64(&vgc_answer_told, 0)
 	C.vgc_atomic_store_u64(&vgc_heap.next_gc, goal)
 	// cx-home/v#56: the per-thread accounting flush follows the budget when
 	// more than one thread allocated 64 KB or more this cycle (vgc_acct_threads,
