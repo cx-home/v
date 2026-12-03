@@ -790,14 +790,14 @@ fn test_vgc_closure_owned_is_the_vgc_default() {
 	assert def.gc_mode == .vgc
 	assert 'vgc_closure_owned' in def.compile_defines
 	assert 'vgc_closure_owned' in def.compile_defines_all
-	vgc, _ := pref.parse_args_and_show_errors([], ['', '-os', 'macos', '-gc', 'vgc', target],
-		false)
+	vgc, _ := pref.parse_args_and_show_errors([], ['', '-os', 'macos', '-arch', 'arm64', '-gc',
+		'vgc', target], false)
 	assert 'vgc_closure_owned' in vgc.compile_defines
 	e, _ := pref.parse_args_and_show_errors([], ['', '-os', 'linux', '-gc', 'e', target], false)
 	assert 'vgc_closure_owned' in e.compile_defines
 	assert e.compile_defines.filter(it == 'vgc_closure_owned').len == 1
-	pinned, _ := pref.parse_args_and_show_errors([], ['', '-os', 'linux', '-d',
-		'vgc_closure_pinned', target], false)
+	pinned, _ := pref.parse_args_and_show_errors([], ['', '-os', 'linux', '-d', 'vgc_closure_pinned',
+		target], false)
 	assert pinned.gc_mode == .vgc
 	assert 'vgc_closure_owned' !in pinned.compile_defines
 	boehm, _ := pref.parse_args_and_show_errors([], ['', '-os', 'linux', '-gc', 'boehm', target],
@@ -812,4 +812,34 @@ fn test_vgc_closure_owned_is_the_vgc_default() {
 	bare, _ := pref.parse_args_and_show_errors([], ['', '-os', 'linux', '-freestanding', '-gc',
 		'vgc', target], false)
 	assert 'vgc_closure_owned' !in bare.compile_defines
+}
+
+// cx-home/v#105 slice B: the collector owns closure contexts only where its stop
+// is read sound today — macOS arm64, Linux arm64 and Linux x86-64. Every other
+// unix and every other architecture keeps the pinned contexts (no stop read
+// there sees a context held only in a register); macOS x86-64 joins once its
+// stop captures the program counter (slice A).
+fn test_vgc_closure_owned_only_where_the_stop_is_read() {
+	target := os.join_path(vroot, 'examples', 'hello_world.v')
+	owned_rows := [['macos', 'arm64'], ['linux', 'arm64'], ['linux', 'amd64']]
+	for row in owned_rows {
+		p, _ := pref.parse_args_and_show_errors([], ['', '-os', row[0], '-arch', row[1], '-gc',
+			'vgc', target], false)
+		assert 'vgc_closure_owned' in p.compile_defines, '${row} must own closure contexts'
+	}
+	pinned_rows := [['freebsd', ''], ['openbsd', ''], ['netbsd', ''],
+		['dragonfly', ''], ['solaris', ''], ['android', ''], ['termux', ''],
+		['linux', 'ppc64le'], ['linux', 'rv64'], ['linux', 'arm32'],
+		['linux', 'i386'], ['macos', 'amd64']]
+	assert pinned_rows.len == 12
+	for row in pinned_rows {
+		mut args := ['', '-os', row[0]]
+		if row[1] != '' {
+			args << ['-arch', row[1]]
+		}
+		args << ['-gc', 'vgc', target]
+		p, _ := pref.parse_args_and_show_errors([], args, false)
+		assert p.gc_mode == .vgc, '${row}'
+		assert 'vgc_closure_owned' !in p.compile_defines, '${row} must keep pinned contexts'
+	}
 }
