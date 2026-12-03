@@ -896,6 +896,9 @@ fn closure_create_impl(func voidptr, data voidptr, owns_data bool, tagged bool) 
 			p[1] = func // Target function to execute
 		}
 	}
+	$if vgc_closure_test_hooks ? {
+		closure_test_park_point()
+	}
 	mut is_tagged := false
 	$if vgc_closure_owned ? {
 		if tagged && !isnil(data) {
@@ -947,4 +950,46 @@ fn closure_try_destroy(closure voidptr) {
 	closure_mtx_lock_platform()
 	closure_release_no_lock(exec_ptr, 0)
 	closure_mtx_unlock_platform()
+}
+
+// cx-home/v#105 slice D test hooks (-d vgc_closure_test_hooks only): the next
+// closure_create after test_park_arm() parks inside closure_create, with the
+// closure mutex held and its slot claimed and half written (metadata stored,
+// not yet in the live map, no tag), until test_park_release(). A test runs
+// collections around the parked thread.
+fn C.__atomic_load_n(ptr &int, order int) int
+fn C.__atomic_store_n(ptr &int, val int, order int)
+
+__global g_closure_test_park = int(0)
+// 1 armed, 2 parked, 0 free
+
+fn closure_test_park_point() {
+	if C.__atomic_load_n(&g_closure_test_park, 5) == 1 {
+		C.__atomic_store_n(&g_closure_test_park, 2, 5)
+		for C.__atomic_load_n(&g_closure_test_park, 5) == 2 {
+			C.usleep(200)
+		}
+	}
+}
+
+// test_park_arm makes the next closure_create park (-d vgc_closure_test_hooks).
+pub fn test_park_arm() {
+	$if vgc_closure_test_hooks ? {
+		C.__atomic_store_n(&g_closure_test_park, 1, 5)
+	}
+}
+
+// test_park_parked reports whether a closure_create is parked now.
+pub fn test_park_parked() bool {
+	$if vgc_closure_test_hooks ? {
+		return C.__atomic_load_n(&g_closure_test_park, 5) == 2
+	}
+	return false
+}
+
+// test_park_release lets the parked closure_create finish.
+pub fn test_park_release() {
+	$if vgc_closure_test_hooks ? {
+		C.__atomic_store_n(&g_closure_test_park, 0, 5)
+	}
 }
