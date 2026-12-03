@@ -152,6 +152,7 @@ pub fn vgc_pool_aged_selftest(n int) (u32, u64) {
 	vgc_heap.free_spans_tail[np] = unsafe { nil }
 	vgc_heap.free_spans_aged_mark[int(np) * 2] = unsafe { nil }
 	vgc_heap.free_spans_aged_mark[int(np) * 2 + 1] = unsafe { nil }
+	vgc_pool_kind_clear(np)
 	vgc_heap.gc_cycle = 100
 	cyc := u32(100)
 	vgc_pool_aged_steps = 0
@@ -201,6 +202,35 @@ pub fn vgc_pool_aged_selftest(n int) (u32, u64) {
 	}
 	if rc == 0 && seen != n {
 		rc = 6
+	}
+	// cx-home/v#108: the plain kind's own list holds every span once, links
+	// consistent, its tail the last, and the old-enough spans after the young
+	if rc == 0 {
+		ki := vgc_pool_kind_row(vgc_kind_plain, false) * 8193 + int(np)
+		mut kseen := 0
+		mut kprev := unsafe { &VGC_Span(nil) }
+		mut kin_old := false
+		mut k := unsafe { &VGC_Span(vgc_pool_kind_head[ki]) }
+		for k != unsafe { nil } && kseen <= n {
+			if voidptr(k.kprev) != voidptr(kprev) {
+				rc = 7
+				break
+			}
+			if cyc - k.pool_gen < vgc_pool_trim_age {
+				if kin_old {
+					rc = 8
+					break
+				}
+			} else {
+				kin_old = true
+			}
+			kseen++
+			kprev = k
+			k = k.knext
+		}
+		if rc == 0 && (kseen != n || vgc_pool_kind_tail[ki] != voidptr(kprev)) {
+			rc = 9
+		}
 	}
 	vgc_heap.free_spans[np] = saved_head
 	vgc_heap.free_spans_tail[np] = saved_tail
