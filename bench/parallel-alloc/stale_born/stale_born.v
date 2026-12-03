@@ -10,12 +10,14 @@
 //        and its phase-off store); the list is dropped; two collections.
 // ARM=A2 the same with the regime off: the first stop runs no re-scan, so the
 //        flag lives into the middle and the termination re-scan reads it.
-// ARM=B  the regime on, the real window in cx's order: a worker builds the
-//        list and keeps appending nodes to it while the main thread collects
-//        (20 collections); on 'built' the main thread runs one more collection,
-//        which ends while the worker still allocates, then sets the stop word;
-//        the worker drops the list and returns, is joined, two collections;
-//        5 rounds.
+// ARM=B  the regime on, the real window: a cycle's start (the phase CAS to
+//        mark, before the thread is suspended) meets a worker allocating from
+//        the span that holds the last nodes of a list it has dropped (cx's merge
+//        worker drops its graph and allocates on its way out). The worker
+//        builds the list, drops it, clears its dead stack, signals, and
+//        allocates Node-sized garbage at a steady rate until the stop word; the main thread, on the signal,
+//        collects once (the first collection), sets the stop word, joins, and
+//        collects twice (the base); 5 rounds.
 //
 // Prints one 'ROUND <arm> <k> base=<MB> first=<MB> second=<MB> stop1_spans=
 // stop1_objs=' line a round (stop1_*: the first collection's first-stop
@@ -25,8 +27,9 @@ module main
 import os
 import sync.stdatomic
 
+fn C.vgc_clear_caller_dead_stack()
+
 const nodes = 360000
-const min_collections = 20
 
 @[heap]
 struct Node {
@@ -39,12 +42,11 @@ mut:
 @[heap]
 struct Job {
 mut:
-	built       u64
-	stop        u64
-	collections u64
-	n           int
-	added       int
-	spin        u64
+	dropped u64
+	stop    u64
+	n       int
+	added   int
+	spin    u64
 }
 
 @[noinline]
@@ -78,39 +80,49 @@ fn arm_a() int {
 	return n
 }
 
-// append puts one node in front of the list, then spins ~a microsecond, so the
-// list grows by tens of MB, not GB, over the round's collections
+// build_drop builds the list and drops it: no word of the caller names it
 @[noinline]
-fn append(head &Node, mut j Job) &Node {
-	n := &Node{
-		next: head
-	}
-	mut x := j.spin
+fn build_drop(n int) int {
+	return count(build_list(n))
+}
+
+// garbage allocates one Node naming nothing, then spins ~a microsecond
+@[noinline]
+fn garbage(mut j Job) {
+	g := &Node{}
+	mut x := j.spin + u64(usize(g) & 1)
 	for i in 0 .. 2000 {
 		x = x * 6364136223846793005 + u64(i)
 	}
 	j.spin = x
-	return n
 }
 
-// work builds the list and keeps appending to it — through the main thread's
-// min_collections collections, then (built) until the main thread's stop word,
-// which comes after one more collection ended inside this allocation — then
-// drops the list and returns
-fn work(mut j Job) {
-	mut head := build_list(nodes)
-	j.n = count(head)
+// garbage_loop signals the drop, then allocates garbage (first from the span
+// that holds the list's last nodes) until the stop word
+@[noinline]
+fn garbage_loop(mut j Job) {
+	stdatomic.store_u64(&j.dropped, 1)
 	mut added := 0
-	for stdatomic.load_u64(&j.collections) < min_collections {
-		head = append(head, mut j)
-		added++
-	}
-	stdatomic.store_u64(&j.built, 1)
 	for stdatomic.load_u64(&j.stop) == 0 {
-		head = append(head, mut j)
+		garbage(mut j)
 		added++
 	}
 	j.added = added
+}
+
+// after_drop zeroes the dead stack under it first (build_list's frames there
+// named the list: a word in them kept it through the worker's own stack scan,
+// a retention apart from the one this test reads), then runs the loop on it
+@[noinline]
+fn after_drop(mut j Job) {
+	C.vgc_clear_caller_dead_stack()
+	garbage_loop(mut j)
+}
+
+// work builds and drops the list, then allocates garbage on a cleared stack
+fn work(mut j Job) {
+	j.n = build_drop(nodes)
+	after_drop(mut j)
 }
 
 fn live_mb() u64 {
@@ -123,25 +135,20 @@ fn baseline() u64 {
 	return live_mb()
 }
 
+// round_b answers the list's length, the first collection's live MB and its
+// first-stop re-scan, and the live MB after the worker left (two collections)
 @[noinline]
-fn round_b() (int, u64, int) {
+fn round_b() (int, u64, u64, u64, int, u64) {
 	mut j := &Job{}
 	t := spawn work(mut j)
-	mut c := u64(0)
-	for stdatomic.load_u64(&j.built) == 0 {
-		if c < min_collections {
-			gc_collect()
-			c++
-			stdatomic.store_u64(&j.collections, c)
-		}
+	for stdatomic.load_u64(&j.dropped) == 0 {
 	}
-	// cx's order: a collection ends while the worker still allocates, then the
-	// worker finishes and drops its graph
 	gc_collect()
-	c++
+	first := live_mb()
+	s1, o1 := vgc_cm_stop1_rescan()
 	stdatomic.store_u64(&j.stop, 1)
 	t.wait()
-	return j.n, c, j.added
+	return j.n, first, s1, o1, j.added, baseline()
 }
 
 fn main() {
@@ -151,20 +158,19 @@ fn main() {
 		vgc_set_permanent()
 	}
 	for k in 0 .. rounds {
-		base := baseline()
-		mut n := 0
-		mut c := u64(0)
-		mut added := 0
 		if arm == 'B' {
-			n, c, added = round_b()
-		} else {
-			n = arm_a()
+			before := baseline()
+			n, first, s1, o1, added, after := round_b()
+			println('ROUND B ${k} n=${n} added=${added} before=${before} base=${after} first=${first} second=${after} stop1_spans=${s1} stop1_objs=${o1}')
+			continue
 		}
+		base := baseline()
+		n := arm_a()
 		gc_collect()
 		first := live_mb()
 		s1, o1 := vgc_cm_stop1_rescan()
 		gc_collect()
 		second := live_mb()
-		println('ROUND ${arm} ${k} n=${n} added=${added} collections=${c} base=${base} first=${first} second=${second} stop1_spans=${s1} stop1_objs=${o1}')
+		println('ROUND ${arm} ${k} n=${n} base=${base} first=${first} second=${second} stop1_spans=${s1} stop1_objs=${o1}')
 	}
 }
