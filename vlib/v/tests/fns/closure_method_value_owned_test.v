@@ -328,6 +328,17 @@ fn test_release_frees_the_wrapper_never_the_receiver() {
 	assert h(2) == 914
 }
 
+// blocks of the contexts' size classes (16-64 B), held until replaced
+fn refill() [][]u64 {
+	mut h := [][]u64{cap: 4096}
+	for j in 0 .. 4096 {
+		mut b := []u64{len: 2 + 2 * (j & 3), init: 0xeeee_eeee_eeee_eeee}
+		b[0] = 0xeeee_eeee_eeee_eeee
+		h << b
+	}
+	return h
+}
+
 // a dead method value's slot comes back: 100,000 made with 64 live, a
 // collection every 512 made; the slots in use (live map entries) stay far
 // below the number made. Under the pinned contexts (untagged) nothing is
@@ -343,6 +354,7 @@ fn test_dead_method_value_slots_come_back() {
 		want[k] = 12
 	}
 	mut bad := 0
+	mut hold := [][]u64{}
 	for i in 0 .. made {
 		k := i % live
 		s := u8(2 + i % 200)
@@ -357,6 +369,10 @@ fn test_dead_method_value_slots_come_back() {
 		}
 		if i & 511 == 511 {
 			gc_collect()
+			// hand the contexts' freed blocks out again and keep them until
+			// the next collection, past the reclaim walks in between: an
+			// untagged context then reads allocated and its slot is kept
+			hold = refill()
 			k2 := (k * 37) % live
 			if ring[k2](1) != want[k2] {
 				bad++

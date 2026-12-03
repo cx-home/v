@@ -7,7 +7,8 @@
 // is printed beside it (owned <= pinned is a printed line, not the bar), and so
 // is the closure runtime's live map entry count at the end of the churn.
 // A range that is exactly a rung of the reclaim walk's 1.5x ladder (10,080 KB
-// = 315 page pairs, 15,136 KB = 473) is slice P's red (the walk policy), not a
+// = 315 page pairs, 15,136 KB = 473, 22,720 KB = 710) is slice P's red (the
+// walk policy), not a
 // missed method-value site; a range in the 100,000s KB is a missed site.
 import os
 
@@ -141,7 +142,7 @@ fn test_method_value_churn_owned_bar() {
 	pinned := run_child(pinned_exe, 8_000_000)
 	over := owned.rss_kb - base.rss_kb
 	println('method values 1,000 live / 8,000,000 made: owned range ${owned.range_kb} KB (bar 8,192), RSS ${owned.rss_kb} KB - baseline ${base.rss_kb} KB = ${over} KB (bar 65,536), bad ${owned.bad}, live map ${owned.live} entries (baseline ${base.live}); pinned RSS ${pinned.rss_kb} KB, bad ${pinned.bad}; owned <= pinned: ${owned.rss_kb <= pinned.rss_kb}')
-	if owned.range_kb in [i64(10_080), 15_136] {
+	if owned.range_kb in [i64(10_080), 15_136, 22_720] {
 		println('owned range ${owned.range_kb} KB is a rung of the reclaim walk ladder: slice P (cx-home/v#106 v106-policy)')
 	}
 	assert base.bad == 0
