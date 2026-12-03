@@ -6761,25 +6761,6 @@ fn vgc_env_pct(name &char, cur u64) u64 {
 	return if ok && v <= 100 { v } else { cur }
 }
 
-// vgc_burst_gate_down answers whether P5's term 3 stands the grow gate down
-// (cx-core-code#273): in a burst of live data. Option (a) for design-core273f's
-// ruling narrows it to the bursts whose large pointer-free bytes are at least
-// half of the marked set, as terms 1-2 are narrowed (a build of small scanned
-// objects, bench/parallel-alloc/vgc_grow_gate_flat_test.v, keeps its gate).
-fn vgc_burst_gate_down(burst bool, lns u64, marked u64) bool {
-	return burst && lns * 2 >= marked
-}
-
-// vgc_burst_several answers P5 r4's (iii) (cx-core-code#273): a burst goal needs several
-// allocating threads. Large blocks bypass the caches' counts (a 16-thread burst of 2 MB
-// blocks reads 0 by the stamp, the 64 KB count and the window), so the registered threads
-// count too: more than two (a cx run holds two: the program's thread waits on the
-// evaluation thread, cx-core-code#268), or any count over one — this cycle's stamp (nt),
-// its threads over 64 KB (acct), the window's last several reading (prev).
-fn vgc_burst_several(nt int, acct int, prev int, live int) bool {
-	return live > 2 || nt > 1 || acct > 1 || prev > 1
-}
-
 // vgc_gate_since_alloc reads the bytes allocated since the last collection ended:
 // the flushed total and every cache's unflushed delta (as vgc_cm_born_ok does).
 // Called with vgc_heap.lock held.
@@ -6812,10 +6793,6 @@ fn vgc_grow_gate_defers(nbytes usize) bool {
 	}
 	if C.vgc_atomic_load_u32(&vgc_grow_gate_hold) != 0 {
 		return false // a reclaim-and-retry loop is running: it carves if it must
-	}
-	if vgc_burst_gate_down(vgc_burst, vgc_marked_large_noscan,
-		C.vgc_atomic_load_u64(&vgc_heap.heap_marked)) {
-		return false // cx-core-code#273 P5: a burst of live data — the collection would free nothing
 	}
 	cycle := vgc_heap.gc_cycle
 	if vgc_grow_gate_fired && cycle == vgc_grow_gate_cycle {
