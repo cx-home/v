@@ -1419,6 +1419,101 @@ pub fn vgc_pool_kind_selftest(n int) (u32, u64, u64) {
 	return rc, small_steps, plain_steps
 }
 
+// vgc_pool_kind_thin_selftest (cx-home/v#108): a request for a span of one kind finds a pooled span of that
+// kind without stepping over the pooled spans of the other kinds. A pool thin in the asked kind — the store#99
+// 1M put-docs window held 18.8-20.4k small spans among the plain ones — cost the main thread a walk per request
+// (vgc_get_free_span_cached: vgc_arena_of / vgc_span_kind per span passed). One small span (its descriptor's base
+// in a small arena) is filed first, then n plain ones (bases outside the arenas read plain), on the sized list
+// of np pages and on the oversized list; asking each for a small span must look at one span. Answers (0 = pass
+// else the failed check, the steps of the sized ask, the steps of the oversized ask). Driven by
+// bench/parallel-alloc/vgc_pool_kind_thin_test.v.
+pub fn vgc_pool_kind_thin_selftest(n int) (u32, u64, u64) {
+	nar := int(C.vgc_atomic_load_u32(&u32(voidptr(&vgc_heap.narenas))))
+	mut small_base := usize(0)
+	for i in 0 .. nar {
+		if vgc_heap.arenas[i].kind == vgc_kind_small {
+			small_base = vgc_heap.arenas[i].base
+			break
+		}
+	}
+	if small_base == 0 {
+		return 1, 0, 0
+	}
+	np := u32(8190)
+	op := u32(vgc_max_pooled_pages) + 64
+	descs := unsafe { &VGC_Span(C.calloc(usize(2 * n + 2), sizeof(VGC_Span))) }
+	if descs == unsafe { nil } {
+		return 1, 0, 0
+	}
+	C.vgc_mutex_lock(&vgc_heap.free_spans_lock)
+	saved_head := vgc_heap.free_spans[np]
+	saved_tail := vgc_heap.free_spans_tail[np]
+	saved_cold := vgc_heap.free_spans_cold[np]
+	saved_over := vgc_heap.free_oversized
+	mut saved_over_kind := vgc_pool_over_kind
+	saved_bytes := vgc_heap.pool_bytes
+	saved_hot_w := vgc_pool_hot_bits[np >> 6]
+	saved_cold_w := vgc_pool_cold_bits[np >> 6]
+	saved_k := vgc_pool_kind_save(np)
+	saved_ok := vgc_pool_over_save()
+	vgc_heap.free_spans[np] = unsafe { nil }
+	vgc_heap.free_spans_tail[np] = unsafe { nil }
+	vgc_heap.free_spans_cold[np] = unsafe { nil }
+	vgc_heap.free_oversized = unsafe { nil }
+	vgc_pool_over_kind = [3]u32{}
+	vgc_pool_kind_clear(np)
+	vgc_pool_over_clear()
+	for i in 0 .. 2 * n + 2 {
+		mut d := unsafe { &descs[i] }
+		d.npages = if i < n + 1 { np } else { op }
+		if i == 0 || i == n + 1 {
+			d.base = small_base
+		}
+		vgc_pool_push(mut d)
+	}
+	mut rc := u32(0)
+	vgc_pool_kind_steps = 0
+	sized := vgc_pool_at(np, vgc_kind_small)
+	sized_steps := vgc_pool_kind_steps
+	vgc_pool_kind_steps = 0
+	over := vgc_pool_over_fit(np, 0, vgc_kind_small)
+	over_steps := vgc_pool_kind_steps
+	if voidptr(sized) != voidptr(unsafe { &descs[0] }) {
+		rc = 2
+	} else if voidptr(over) != voidptr(unsafe { &descs[n + 1] }) {
+		rc = 3
+	}
+	for i in 0 .. 2 * n + 2 {
+		mut d := unsafe { &descs[i] }
+		vgc_pool_unlink(mut d)
+	}
+	vgc_heap.free_spans[np] = saved_head
+	vgc_heap.free_spans_tail[np] = saved_tail
+	vgc_heap.free_spans_cold[np] = saved_cold
+	vgc_heap.free_oversized = saved_over
+	vgc_pool_over_kind = saved_over_kind
+	vgc_heap.pool_bytes = saved_bytes
+	vgc_pool_hot_bits[np >> 6] = saved_hot_w
+	vgc_pool_cold_bits[np >> 6] = saved_cold_w
+	vgc_pool_kind_restore(np, saved_k)
+	vgc_pool_over_restore(saved_ok)
+	C.vgc_mutex_unlock(&vgc_heap.free_spans_lock)
+	unsafe { C.free(descs) }
+	return rc, sized_steps, over_steps
+}
+
+// the oversized list's per-kind state beyond vgc_pool_over_kind (none before cx-home/v#108's fix), saved,
+// cleared and restored by a selftest that files its own descriptors on the list
+fn vgc_pool_over_save() u8 {
+	return 0
+}
+
+fn vgc_pool_over_clear() {
+}
+
+fn vgc_pool_over_restore(k u8) {
+}
+
 // the pool's per-kind tallies of list np (vgc_pool_kind_tally), saved, cleared and restored by a selftest
 // that files its own descriptors on the list
 fn vgc_pool_kind_save(np u32) [6]u32 {
