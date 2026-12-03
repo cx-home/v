@@ -1,0 +1,108 @@
+// vgc_stale_born_span_test.v — https://github.com/cx-home/v/issues/107: a full
+// cycle's first stop does not scan a non-permanent span as roots for a born or
+// dirty flag set before it.
+//
+// A cycle resumes the world (vgc_stw_resume) and only then stores gc_phase =
+// off; an allocation in between runs the alloc-black hook, which under the
+// concurrent collector sets span.born, and no re-scan of that cycle is left to
+// clear it. The next cycle's first-stop re-scan (vgc_rescan_dirty_spans(false),
+// the permanent regime on) scanned every allocated object of such a span,
+// dead or alive, as a root and cleared the flag; with the regime off the flag
+// lived into the middle and the termination re-scan did the same. A dead graph
+// any of those objects reached was kept for one cycle: cx's 10M columnar load
+// marked 97-106 MB against 44 for the collection after it, once after each
+// finished merge (+50-77 MB; the merge worker allocates nodes in that window).
+// A full cycle traces every live object from the roots of the same stop, so
+// the flags are now cleared there and the span is not scanned.
+//
+// stale_born/stale_born.v under VGC_CM=1 (every full cycle concurrent):
+// arm A (regime on, the head's span flagged through vgc_test_span_born) and
+// A2 (regime off): the first collection after the ~80 MB list is dropped keeps
+// it on the base (red: first >= base + 50 MB, second back on the base) and the
+// first stop scans no non-permanent span (red: stop1_spans >= 1); arm B (the
+// real window in cx's order: a collection ends while the worker still appends
+// to its list, the worker drops it and is joined, then the next collection):
+// 0 of 5 rounds over the base + 4 MB.
+//
+// Run: ./v -gc e -cc cc test bench/parallel-alloc/vgc_stale_born_span_test.v
+module main
+
+import os
+
+const slack_mb = u64(4)
+
+struct Round {
+	base   u64
+	first  u64
+	second u64
+	spans  u64
+	objs   u64
+	line   string
+}
+
+fn build() string {
+	src := os.join_path(@DIR, 'stale_born', 'stale_born.v')
+	exe := os.join_path(os.vtmp_dir(), 'vgc_stale_born_${os.getpid()}')
+	r :=
+		os.execute('${os.quoted_path(@VEXE)} -gc e -cc cc -o ${os.quoted_path(exe)} ${os.quoted_path(src)}')
+	assert r.exit_code == 0, r.output
+	return exe
+}
+
+fn field(line string, key string) u64 {
+	return line.all_after(' ${key}=').all_before(' ').u64()
+}
+
+fn run(exe string, arm string) []Round {
+	r := os.execute('ARM=${arm} VGC_CM=1 ${os.quoted_path(exe)}')
+	assert r.exit_code == 0, '${arm}: ${r.output}'
+	mut out := []Round{}
+	for line in r.output.split_into_lines() {
+		if !line.starts_with('ROUND ') {
+			continue
+		}
+		eprintln(line)
+		assert field(line, 'n') == 360000, line
+		out << Round{
+			base:   field(line, 'base')
+			first:  field(line, 'first')
+			second: field(line, 'second')
+			spans:  field(line, 'stop1_spans')
+			objs:   field(line, 'stop1_objs')
+			line:   line
+		}
+	}
+	return out
+}
+
+fn test_a_born_span_from_before_the_first_stop_keeps_no_dead_graph() {
+	exe := build()
+	defer {
+		os.rm(exe) or {}
+	}
+	for arm in ['A', 'A2'] {
+		rs := run(exe, arm)
+		assert rs.len == 1, arm
+		r := rs[0]
+		assert r.first <= r.base + slack_mb, '${arm}: the first collection after the list was dropped kept it (+${r.first - r.base} MB over the base, bar ${slack_mb}): ${r.line}'
+		assert r.second <= r.base + slack_mb, '${arm}: ${r.line}'
+		assert r.spans == 0 && r.objs == 0, '${arm}: the first stop scanned non-permanent spans as roots: ${r.line}'
+	}
+}
+
+fn test_the_real_window_keeps_no_dead_graph() {
+	exe := build()
+	defer {
+		os.rm(exe) or {}
+	}
+	rs := run(exe, 'B')
+	assert rs.len == 5
+	mut over := 0
+	for r in rs {
+		if r.first > r.base + slack_mb {
+			over++
+		}
+	}
+	eprintln('arm B: ${over} of ${rs.len} rounds over the base + ${slack_mb} MB')
+	assert over == 0, 'arm B: ${over} of ${rs.len} rounds kept the dropped list for a collection'
+}

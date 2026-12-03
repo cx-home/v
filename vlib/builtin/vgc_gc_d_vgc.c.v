@@ -1046,6 +1046,34 @@ __global vgc_cm_rescan_spans = u64(0)
 __global vgc_cm_rescan_objs = u64(0)
 __global vgc_cm_verify_missed = u64(0)
 
+// https://github.com/cx-home/v/issues/107 S1t: the NON-permanent spans and
+// objects a re-scan scanned (vgc_rescan_walk's non-permanent branch), and the
+// first stop's share of them kept past the termination re-scan, which
+// overwrites vgc_cm_rescan_spans / _objs (VGC_GCTRACE=2 cm line: stop1_spans=
+// stop1_objs=; vgc_cm_stop1_rescan)
+__global vgc_cm_rescan_np_spans = u64(0)
+__global vgc_cm_rescan_np_objs = u64(0)
+__global vgc_cm_stop1_spans = u64(0)
+__global vgc_cm_stop1_objs = u64(0)
+
+// vgc_cm_stop1_rescan answers the last concurrent cycle's first-stop re-scan:
+// the non-permanent spans and objects it scanned (https://github.com/cx-home/v/issues/107 S1t).
+pub fn vgc_cm_stop1_rescan() (u64, u64) {
+	return vgc_cm_stop1_spans, vgc_cm_stop1_objs
+}
+
+// vgc_test_span_born sets the born flag of the span holding p, as the
+// alloc-black hook does for an allocation between a cycle's resume and its
+// phase-off store (test only: https://github.com/cx-home/v/issues/107).
+pub fn vgc_test_span_born(p voidptr) {
+	span := vgc_find_span(p)
+	if span != unsafe { nil } {
+		unsafe {
+			C.vgc_atomic_store_u32(&(&VGC_Span(span)).born, 1)
+		}
+	}
+}
+
 // Re-scan every span the barrier dirtied or an allocation touched during the
 // concurrent middle: each allocated object's words are shaded (a superset of
 // the Dijkstra insertion barrier's exact referent), so a white object stored
@@ -1062,6 +1090,8 @@ fn vgc_rescan_dirty_spans(term bool) {
 		vgc_rescan_sum[w * 16] = 0
 		vgc_rescan_sum[w * 16 + 1] = 0
 		vgc_rescan_sum[w * 16 + 2] = 0
+		vgc_rescan_sum[w * 16 + 3] = 0
+		vgc_rescan_sum[w * 16 + 4] = 0
 	}
 	vgc_rescan_term = term
 	C.vgc_atomic_store_u32(&vgc_walk_cursor, 0)
@@ -1079,11 +1109,17 @@ fn vgc_rescan_dirty_spans(term bool) {
 	mut spans := u64(0)
 	mut objs := u64(0)
 	mut young := u64(0)
+	mut np_spans := u64(0)
+	mut np_objs := u64(0)
 	for w in 0 .. vgc_max_markers {
 		spans += vgc_rescan_sum[w * 16]
 		objs += vgc_rescan_sum[w * 16 + 1]
 		young += vgc_rescan_sum[w * 16 + 2]
+		np_spans += vgc_rescan_sum[w * 16 + 3]
+		np_objs += vgc_rescan_sum[w * 16 + 4]
 	}
+	vgc_cm_rescan_np_spans = np_spans
+	vgc_cm_rescan_np_objs = np_objs
 	vgc_cm_rescan_spans = spans
 	vgc_cm_rescan_objs = objs
 	vgc_perm_young_objs = young
@@ -1101,6 +1137,8 @@ fn vgc_rescan_walk(w int, n int) {
 	mut spans := u64(0)
 	mut objs := u64(0)
 	mut young := u64(0)
+	mut np_spans := u64(0)
+	mut np_objs := u64(0)
 	for {
 		w1 := C.vgc_atomic_add_u32(&vgc_walk_cursor, vgc_rescan_chunk)
 		w0 := w1 - vgc_rescan_chunk
@@ -1157,6 +1195,7 @@ fn vgc_rescan_walk(w int, n int) {
 					continue
 				}
 				spans++
+				np_spans++
 				nbytes := (span.nelems + 7) / 8
 				for b in 0 .. nbytes {
 					alloc_byte := unsafe { span.alloc_bits[b] }
@@ -1170,6 +1209,7 @@ fn vgc_rescan_walk(w int, n int) {
 						}
 						if (alloc_byte & (u8(1) << u32(bit))) != 0 {
 							objs++
+							np_objs++
 							obj_addr := span.base + usize(idx) * usize(span.elem_size)
 							vgc_scan_range(obj_addr, obj_addr + usize(span.elem_size), w)
 						}
@@ -1181,6 +1221,8 @@ fn vgc_rescan_walk(w int, n int) {
 	vgc_rescan_sum[w * 16] = spans
 	vgc_rescan_sum[w * 16 + 1] = objs
 	vgc_rescan_sum[w * 16 + 2] = young
+	vgc_rescan_sum[w * 16 + 3] = np_spans
+	vgc_rescan_sum[w * 16 + 4] = np_objs
 	if w > 0 {
 		vgc_work_flush_local(w)
 	}
@@ -1861,6 +1903,8 @@ fn vgc_gc_start_concurrent() {
 	vgc_mark_nworkers_cur = vgc_mark_plan()
 	vgc_walk_nworkers_cur = vgc_walk_plan()
 	vgc_rescan_nworkers_cur = vgc_rescan_plan() // cx-home/v#52
+	vgc_cm_stop1_spans = 0 // cx-home/v#107 S1t: no first-stop re-scan unless one runs
+	vgc_cm_stop1_objs = 0
 	self_idx := C.vgc_get_cache_idx()
 	C.vgc_trace(5, self_idx, u64(vgc_heap.gc_cycle), u64(vgc_heap.ncaches)) // GC_BEG
 
@@ -1902,6 +1946,8 @@ fn vgc_gc_start_concurrent() {
 		t_rescan1 := C.vgc_now_ns()
 		vgc_rescan_dirty_spans(false)
 		vgc_perm_rescan_ns = C.vgc_now_ns() - t_rescan1
+		vgc_cm_stop1_spans = vgc_cm_rescan_np_spans // cx-home/v#107 S1t
+		vgc_cm_stop1_objs = vgc_cm_rescan_np_objs
 	}
 	// https://github.com/cx-home/v/issues/84: no card survives into the middle.
 	// A card set between cycles (the permanent regime's gate covers the
@@ -2182,7 +2228,8 @@ fn vgc_gctrace_emit() {
 				C.vgc_gctrace_cm(u64(vgc_heap.gc_cycle), vgc_cm_stop1_ns / 1000,
 					vgc_cm_middle_ns / 1000, vgc_cm_stop2_ns / 1000, vgc_cm_rescan_ns / 1000,
 					vgc_cm_rescan_spans, vgc_cm_rescan_objs, vgc_cm_verify_missed,
-					vgc_cm_born_last / 1024, u64(if vgc_cm_cut_last { 1 } else { 0 }))
+					vgc_cm_born_last / 1024, u64(if vgc_cm_cut_last { 1 } else { 0 }),
+					vgc_cm_stop1_spans, vgc_cm_stop1_objs)
 			}
 		}
 	}
