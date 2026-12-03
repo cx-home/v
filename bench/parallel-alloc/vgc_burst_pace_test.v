@@ -1,4 +1,7 @@
-// vgc_burst_pace_test.v — a burst of LIVE allocation is paced as live data, not as garbage
+// vgc_burst_pace_test.v — r6 (design-core273h 23:25 ET 12-02): an UNTOLD burst of live allocation keeps
+// today's goals (the goal lift for vouched bytes is P6's gc_answer_bytes; cx-private#2052's row read
+// regex-redux native peak 1.110 with the lift). History: the rule this file first pinned —
+// a burst of LIVE allocation is paced as live data, not as garbage
 // (https://github.com/cx-home/cx-core-code/issues/273 piece P5, rule 1b of design-core273b's
 // 13:05 ET 12-02 comment).
 //
@@ -61,7 +64,18 @@ fn test_sixteen_threads_adding_200_mb_live_over_200_mb_live_collect_at_most_once
 	}
 	println('vgc_burst_pace: cycles during the burst=${c1 - c0} kept_blocks=${kept} base=${base.len} calm_goal_mb=${calm_goal / mb} burst=${vgc_burst_pacing()}')
 	assert kept == u64(per * nthreads)
-	assert c1 - c0 <= 1, 'a burst of ${burst_mb} MB of live large pointer-free data over ${live_mb} MB live ran ${c1 - c0} collections (at most 1)'
+	// r6 (design-core273h 23:25 ET 12-02): a program that told the collector nothing keeps today's
+	// goals through its burst — every cycle of the burst sets today's growth term to the byte
+	assert c1 - c0 >= 1, 'the burst ran no collection: today\'s goal (no lift) crosses it at least once'
+	k0 := vgc_pace_knobs()
+	m0 := if c1 - c0 > 16 { u64(16) } else { c1 - c0 }
+	for bi in 0 .. int(m0) {
+		r0 := vgc_pace_rec(bi)
+		if !r0.ok {
+			continue
+		}
+		assert r0.extra == today_extra(r0, k0), 'burst cycle ${r0.cycle} (burst=${r0.burst}) set the growth term ${r0.extra}, today\'s is ${today_extra(r0, k0)}: an untold burst keeps today\'s goal'
+	}
 	// (b) one calm cycle after the burst: today's terms again, the growth term to the byte
 	gc_collect()
 	assert !vgc_burst_pacing(), 'a calm (forced, cheap) cycle left the burst pacing on'
