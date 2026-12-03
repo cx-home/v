@@ -2050,6 +2050,41 @@ pub fn vgc_gate_since_selftest() u32 {
 	if rc == 0 && !vgc_grow_gate_defers(4096) {
 		rc = 4
 	}
+	// P5 r4: the frag gate the same (design-core273f issuecomment-7365362060 S2: q07's stops
+	// are the frag gate's) — a fragmented pool that covers the request (the test hook)
+	s_fon := vgc_frag_gate_on
+	s_ffired := vgc_frag_gate_fired
+	s_fcycle := vgc_frag_gate_cycle
+	s_flate := vgc_frag_gate_late_pct
+	s_pending := C.vgc_atomic_load_u32(&vgc_defrag_pending)
+	vgc_test_frag_covers = true
+	vgc_frag_gate_on = 1
+	vgc_frag_gate_late_pct = 0
+	// (control) 90 MB allocated since the cycle: the frag gate defers, as today
+	vgc_burst_pace = 1
+	vgc_frag_gate_fired = false
+	vgc_heap.total_alloc_at_gc = if now > 90 * mb { now - 90 * mb } else { u64(0) }
+	if rc == 0 && !vgc_frag_gate_defers(4096) {
+		rc = 5
+	}
+	// (b) nothing allocated since the cycle: no deferral — the request carves
+	vgc_frag_gate_fired = false
+	vgc_heap.total_alloc_at_gc = now
+	if rc == 0 && vgc_frag_gate_defers(4096) {
+		rc = 6
+	}
+	// the switch off: today's terms
+	vgc_burst_pace = 0
+	vgc_frag_gate_fired = false
+	if rc == 0 && !vgc_frag_gate_defers(4096) {
+		rc = 7
+	}
+	vgc_test_frag_covers = false
+	vgc_frag_gate_on = s_fon
+	vgc_frag_gate_fired = s_ffired
+	vgc_frag_gate_cycle = s_fcycle
+	vgc_frag_gate_late_pct = s_flate
+	C.vgc_atomic_store_u32(&vgc_defrag_pending, s_pending)
 	C.vgc_atomic_store_u64(&vgc_heap.heap_marked, s_marked)
 	C.vgc_atomic_store_u64(&vgc_heap.heap_live, s_live)
 	C.vgc_atomic_store_u64(&vgc_heap.next_gc, s_goal)
