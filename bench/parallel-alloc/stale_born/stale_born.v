@@ -1,0 +1,159 @@
+// stale_born.v — https://github.com/cx-home/v/issues/107: a span flagged born
+// (or dirty) between two cycles makes the next full cycle scan the span's
+// objects, dead ones too, as roots, so a dropped graph one of them reaches is
+// kept for that cycle. Run by ../vgc_stale_born_span_test.v under VGC_CM=1.
+//
+// ARM=A  the permanent regime on (vgc_set_permanent; cx calls it at start-up):
+//        a 360,000-node list (~80 MB), each node naming the one built before
+//        it; the head's span is flagged born through the test hook (the flag
+//        the alloc-black hook sets for an allocation between a cycle's resume
+//        and its phase-off store); the list is dropped; two collections.
+// ARM=A2 the same with the regime off: the first stop runs no re-scan, so the
+//        flag lives into the middle and the termination re-scan reads it.
+// ARM=B  the regime on, the real window: a cycle's start (the phase CAS to
+//        mark, before the thread is suspended) meets a worker allocating from
+//        the span that holds the last nodes of a list it has dropped (cx's merge
+//        worker drops its graph and allocates on its way out). The worker
+//        builds the list, drops it, signals, and allocates Node-sized garbage
+//        at a steady rate until the stop word; the main thread, on the signal,
+//        collects once (the first collection), sets the stop word, joins, and
+//        collects twice (the base); 5 rounds.
+//
+// Prints one 'ROUND <arm> <k> base=<MB> first=<MB> second=<MB> stop1_spans=
+// stop1_objs=' line a round (stop1_*: the first collection's first-stop
+// re-scan of non-permanent spans, vgc_cm_stop1_rescan).
+module main
+
+import os
+import sync.stdatomic
+
+const nodes = 360000
+
+@[heap]
+struct Node {
+mut:
+	next &Node = unsafe { nil }
+	key  string
+	pad  [16]u64
+}
+
+@[heap]
+struct Job {
+mut:
+	dropped u64
+	stop    u64
+	n       int
+	added   int
+	spin    u64
+}
+
+@[noinline]
+fn build_list(n int) &Node {
+	mut head := &Node(unsafe { nil })
+	for i in 0 .. n {
+		head = &Node{
+			next: head
+			key:  'k${i:010}xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+		}
+	}
+	return head
+}
+
+@[noinline]
+fn count(head &Node) int {
+	mut c := 0
+	for p := head; p != unsafe { nil }; p = p.next {
+		c++
+	}
+	return c
+}
+
+// arm_a builds the list, flags its head's span born and drops it: no stack
+// word of the caller names the list after it returns
+@[noinline]
+fn arm_a() int {
+	head := build_list(nodes)
+	n := count(head)
+	vgc_test_span_born(head)
+	return n
+}
+
+// build_drop builds the list and drops it: no word of the caller names it
+@[noinline]
+fn build_drop(n int) int {
+	return count(build_list(n))
+}
+
+// garbage allocates one Node naming nothing, then spins ~a microsecond
+@[noinline]
+fn garbage(mut j Job) {
+	g := &Node{}
+	mut x := j.spin + u64(usize(g) & 1)
+	for i in 0 .. 2000 {
+		x = x * 6364136223846793005 + u64(i)
+	}
+	j.spin = x
+}
+
+// work builds and drops the list, signals, then allocates garbage (first from
+// the span that holds the list's last nodes) until the stop word
+fn work(mut j Job) {
+	j.n = build_drop(nodes)
+	stdatomic.store_u64(&j.dropped, 1)
+	mut added := 0
+	for stdatomic.load_u64(&j.stop) == 0 {
+		garbage(mut j)
+		added++
+	}
+	j.added = added
+}
+
+fn live_mb() u64 {
+	return u64(gc_heap_usage().total_bytes) / (1024 * 1024)
+}
+
+fn baseline() u64 {
+	gc_collect()
+	gc_collect()
+	return live_mb()
+}
+
+// round_b answers the list's length, the first collection's live MB and its
+// first-stop re-scan, and the live MB after the worker left (two collections)
+@[noinline]
+fn round_b() (int, u64, u64, u64, int, u64) {
+	mut j := &Job{}
+	t := spawn work(mut j)
+	for stdatomic.load_u64(&j.dropped) == 0 {
+	}
+	gc_collect()
+	first := live_mb()
+	s1, o1 := vgc_cm_stop1_rescan()
+	stdatomic.store_u64(&j.stop, 1)
+	t.wait()
+	return j.n, first, s1, o1, j.added, baseline()
+}
+
+fn main() {
+	arm := os.getenv('ARM')
+	rounds := if arm == 'B' { 5 } else { 1 }
+	if arm != 'A2' {
+		vgc_set_permanent()
+	}
+	for k in 0 .. rounds {
+		if arm == 'B' {
+			before := baseline()
+			n, first, s1, o1, added, after := round_b()
+			println('ROUND B ${k} n=${n} added=${added} before=${before} base=${after} first=${first} second=${after} stop1_spans=${s1} stop1_objs=${o1}')
+			continue
+		}
+		base := baseline()
+		n := arm_a()
+		gc_collect()
+		first := live_mb()
+		s1, o1 := vgc_cm_stop1_rescan()
+		gc_collect()
+		second := live_mb()
+		println('ROUND ${arm} ${k} n=${n} base=${base} first=${first} second=${second} stop1_spans=${s1} stop1_objs=${o1}')
+	}
+}
