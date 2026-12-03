@@ -19,6 +19,18 @@
 //        collects once (the first collection), sets the stop word, joins, and
 //        collects twice (the base); 5 rounds.
 //
+// ARM=C  the regime on, a DIRTY span (S3): the worker builds the list with one
+//        keeper Node (same size class, so the same spans) after every 16th
+//        node, keeps the keepers, drops the list, clears its dead stack,
+//        signals, and then stores a pointer into every keeper, pass after
+//        pass, until the stop word (barrier stores in each middle: the spans
+//        that hold the dropped list's nodes are dirtied), allocates 20,000
+//        Nodes of garbage and returns. The main thread, on the signal, collects
+//        24 times (first= the most live MB of them, term_spans= / term_objs=
+//        that collection's termination re-scan of non-permanent spans,
+//        vgc_cm_term_rescan), sets the stop word, joins, and collects twice
+//        with the keepers still held (the base); 5 rounds.
+//
 // Prints one 'ROUND <arm> <k> base=<MB> first=<MB> second=<MB> stop1_spans=
 // stop1_objs=' line a round (stop1_*: the first collection's first-stop
 // re-scan of non-permanent spans, vgc_cm_stop1_rescan).
@@ -142,6 +154,82 @@ fn work(mut j Job) {
 	after_drop(mut j)
 }
 
+@[heap]
+struct JobC {
+mut:
+	keep    []&Node
+	dropped u64
+	stop    u64
+	n       int
+	passes  u64
+	added   int
+	spin    u64
+}
+
+// build_mixed builds the list with one keeper after every 16th node (the
+// same size class: the keepers sit in the list's spans), keeps the keepers
+// and drops the list: no word of the caller names it
+@[noinline]
+fn build_mixed(mut j JobC) int {
+	mut head := &Node(unsafe { nil })
+	for i in 0 .. nodes {
+		head = &Node{
+			next: head
+			key:  'k${i:010}xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+		}
+		if i % 16 == 15 {
+			j.keep << &Node{}
+		}
+	}
+	return count(head)
+}
+
+// store_pass stores a pointer into every keeper: in a cycle's middle each
+// store dirties the keeper's span (vgc_wb_store)
+@[noinline]
+fn store_pass(mut j JobC) {
+	n := j.keep.len
+	for i in 0 .. n {
+		j.keep[i].next = j.keep[(i + 1) % n]
+	}
+	j.passes++
+}
+
+// store_loop signals the drop, then stores into the keepers (and spins ~20
+// us) until the stop word; then allocates 20,000 Nodes of garbage
+@[noinline]
+fn store_loop(mut j JobC) {
+	stdatomic.store_u64(&j.dropped, 1)
+	for stdatomic.load_u64(&j.stop) == 0 {
+		store_pass(mut j)
+		mut x := j.spin
+		for i in 0 .. 20000 {
+			x = x * 6364136223846793005 + u64(i)
+		}
+		j.spin = x
+	}
+	mut added := 0
+	for _ in 0 .. 20000 {
+		g := &Node{}
+		j.spin += u64(usize(g) & 1)
+		added++
+	}
+	j.added = added
+}
+
+// after_drop_c zeroes the dead stack under it first, then runs the loop on it
+@[noinline]
+fn after_drop_c(mut j JobC) {
+	C.vgc_clear_caller_dead_stack()
+	j.spin += scrub(int(j.spin & 1023))
+	store_loop(mut j)
+}
+
+fn work_c(mut j JobC) {
+	j.n = build_mixed(mut j)
+	after_drop_c(mut j)
+}
+
 fn live_mb() u64 {
 	return u64(gc_heap_usage().total_bytes) / (1024 * 1024)
 }
@@ -168,13 +256,46 @@ fn round_b() (int, u64, u64, u64, int, u64) {
 	return j.n, first, s1, o1, j.added, baseline()
 }
 
+// round_c answers the list's length, the keepers, the store passes, the
+// most live MB of 24 collections while the worker stores into the keepers and
+// that collection's termination re-scan (non-permanent spans, objects), and
+// the live MB after the worker left (two collections, the keepers still held)
+@[noinline]
+fn round_c() (int, int, u64, u64, u64, u64, u64) {
+	mut j := &JobC{}
+	t := spawn work_c(mut j)
+	for stdatomic.load_u64(&j.dropped) == 0 {
+	}
+	mut most := u64(0)
+	mut ts := u64(0)
+	mut to := u64(0)
+	for _ in 0 .. 24 {
+		gc_collect()
+		mb := live_mb()
+		s, o := vgc_cm_term_rescan()
+		if mb > most {
+			most, ts, to = mb, s, o
+		}
+	}
+	stdatomic.store_u64(&j.stop, 1)
+	t.wait()
+	base := baseline()
+	return j.n, j.keep.len, j.passes, most, ts, to, base
+}
+
 fn main() {
 	arm := os.getenv('ARM')
-	rounds := if arm == 'B' { 5 } else { 1 }
+	rounds := if arm in ['B', 'C'] { 5 } else { 1 }
 	if arm != 'A2' {
 		vgc_set_permanent()
 	}
 	for k in 0 .. rounds {
+		if arm == 'C' {
+			before := baseline()
+			n, kept, passes, most, ts, to, after := round_c()
+			println('ROUND C ${k} n=${n} keep=${kept} passes=${passes} before=${before} base=${after} first=${most} second=${after} term_spans=${ts} term_objs=${to}')
+			continue
+		}
 		if arm == 'B' {
 			before := baseline()
 			n, first, s1, o1, added, after := round_b()

@@ -1067,6 +1067,13 @@ pub fn vgc_cm_stop1_rescan() (u64, u64) {
 	return vgc_cm_stop1_spans, vgc_cm_stop1_objs
 }
 
+// vgc_cm_term_rescan answers the last concurrent cycle's termination re-scan
+// of non-permanent spans: the spans and objects it scanned (test only:
+// https://github.com/cx-home/v/issues/107 S3).
+pub fn vgc_cm_term_rescan() (u64, u64) {
+	return vgc_cm_rescan_np_spans, vgc_cm_rescan_np_objs
+}
+
 // vgc_test_span_born sets the born flag of the span holding p, as the
 // alloc-black hook does for an allocation between a cycle's resume and its
 // phase-off store (test only: https://github.com/cx-home/v/issues/107).
