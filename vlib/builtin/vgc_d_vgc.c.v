@@ -1028,6 +1028,13 @@ pub fn vgc_closure_ask() {
 	}
 }
 
+// vgc_closure_marked answers the bytes the last collection marked —
+// vgc_heap.heap_marked, read atomically (cx-home/v#106 P2m: the closure
+// runtime's ask budget is paid for by the heap a collection marks).
+pub fn vgc_closure_marked() u64 {
+	return C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
+}
+
 // vgc_closure_stats answers (collections, collections asked for by the closure
 // runtime, reclaim walks, slots visited by walks) — test hooks only.
 pub fn vgc_closure_stats() (u64, u64, u64, u64) {
