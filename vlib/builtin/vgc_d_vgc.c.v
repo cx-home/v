@@ -1322,12 +1322,13 @@ pub fn vgc_burst_goal_probe() u64 {
 // vgc_pace_extra is the goal's growth term over `marked` (vgc_update_trigger): the marked bytes in
 // large pointer-free spans (`lns`, at most `marked`) at vgc_large_noscan_pct % (cx-private#2052), the
 // rest at gc_percent; ONE allocating thread's term when `one_term` (cx-home/v#56); at least the
-// headroom; then the big-live cap (cx-examples#249). After a burst of live data (`burst`,
-// cx-core-code#273 P5) the large pointer-free bytes grow it at gc_percent and the cap holds
-// them at gc_percent too (vgc_big_live_lift) — a burst of small scanned objects computes today's term.
+// headroom; then the big-live cap (cx-examples#249). `burst` (cx-core-code#273 P5) does not lift it:
+// a program that told the collector nothing keeps today's goals through a burst of live data
+// (P5 r6, design-core273h 23:25 ET 12-02 — the lift for vouched bytes is P6's gc_answer_bytes;
+// with the lift regex-redux native's peak read 1.110 of today's, cx-private#2052's bar 1.02).
 fn vgc_pace_extra(marked u64, lns u64, gc_percent u64, burst bool, one_term bool, one_extra u64, headroom u64, threads int, one bool) u64 {
 	mut extra := (marked - lns) * gc_percent / 100
-	if burst || vgc_large_noscan_pct >= gc_percent {
+	if vgc_large_noscan_pct >= gc_percent {
 		extra += lns * gc_percent / 100
 	} else {
 		extra += lns * vgc_large_noscan_pct / 100
@@ -1338,8 +1339,7 @@ fn vgc_pace_extra(marked u64, lns u64, gc_percent u64, burst bool, one_term bool
 	if extra < headroom {
 		extra = headroom
 	}
-	return vgc_big_live_lift(extra, marked, if burst { lns } else { u64(0) }, gc_percent, threads,
-		one)
+	return vgc_big_live_lift(extra, marked, u64(0), gc_percent, threads, one)
 }
 
 // vgc_big_live_lift is vgc_big_live_extra with `lift` of the marked bytes (the large pointer-free
