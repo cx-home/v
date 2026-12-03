@@ -234,6 +234,7 @@ const closure_ask_min_slots = u64(32768)
 // 32,768.
 fn closure_handed_note() {
 	$if vgc_closure_owned ? {
+		vgc_closure_made_note() // JOB-ONLY: cx-home/v#106 R7 / R8 trace (v106/stack-trace)
 		result := vgc_closure_results()
 		if result != g_closure_handed_result {
 			g_closure_handed_result = result

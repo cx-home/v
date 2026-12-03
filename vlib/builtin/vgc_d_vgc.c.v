@@ -1035,6 +1035,21 @@ pub fn vgc_closure_marked() u64 {
 	return C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
 }
 
+// JOB-ONLY (cx-home/v#106 row set R7 / R8, branch v106/stack-trace; never for
+// V main): with VGC_GCTRACE set, one line at process exit from the closure
+// counters — '[vgc-closure] asks=<n> walks=<n> made=<n>' (made = slots handed
+// out by closure_create, carved or reused).
+__global vgc_closure_made = u64(0)
+
+pub fn vgc_closure_made_note() {
+	vgc_closure_made++
+}
+
+fn vgc_closure_exit_trace() {
+	C.dprintf(2, c'[vgc-closure] asks=%llu walks=%llu made=%llu\n', vgc_closure_asks,
+		vgc_closure_walks, vgc_closure_made)
+}
+
 // vgc_closure_stats answers (collections, collections asked for by the closure
 // runtime, reclaim walks, slots visited by walks) — test hooks only.
 pub fn vgc_closure_stats() (u64, u64, u64, u64) {
@@ -3269,6 +3284,9 @@ pub fn vgc_init() {
 	if trace_env != unsafe { nil } && C.atoll(trace_env) > 0 {
 		// 1: the pacing line per cycle; 2: the phase line too (cx-home/v#15)
 		vgc_gctrace = u32(C.atoll(trace_env))
+	}
+	if vgc_gctrace > 0 {
+		C.atexit(vgc_closure_exit_trace) // JOB-ONLY: cx-home/v#106 R7 / R8 ask count
 	}
 	// decimal digits only, 0..100; anything else keeps the default (atoll read
 	// `abc`, `0x1e` and an empty value as 0 — the gate silently off)

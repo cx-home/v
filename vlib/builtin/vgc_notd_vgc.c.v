@@ -185,6 +185,9 @@ pub fn vgc_closure_marked() u64 {
 	return 0
 }
 
+pub fn vgc_closure_made_note() {
+}
+
 pub fn vgc_closure_stats() (u64, u64, u64, u64) {
 	return 0, 0, 0, 0
 }
