@@ -505,6 +505,15 @@ mut:
 	cov_safe bool
 	cov_req  bool
 	cov_susp bool
+	// https://github.com/cx-home/cx-platform-store/issues/99: set once the
+	// thread's function has returned (vgc_thread_finish, from the spawn
+	// wrapper's vgc_spawn_root_remove). The thread is still registered — it is
+	// stopped with the world as before — but it has no roots left beyond the
+	// one vgc_thread_finish keeps: its stack and registers are not scanned. The exit
+	// path's frames lie over the dead frames of the thread's work, and their
+	// unwritten words kept what the work dropped (a merge worker's 360 k-node
+	// graph, ~60 MB) for the first collection after it. Cleared at registration.
+	finished bool
 	// cx-home/v#36: gc_cycle + 1 at this thread's last safe-region cache flush
 	// (vgc_safe_cache_flush): a thread that parks often flushes once per cycle.
 	flush_gen u32
@@ -3641,6 +3650,7 @@ fn vgc_register_thread_opt(wait bool) bool {
 		vgc_cache(idx).cov_safe = false
 		vgc_cache(idx).cov_req = false
 		vgc_cache(idx).cov_susp = false
+		vgc_cache(idx).finished = false
 		// cx #316: a reused slot must not inherit the previous owner's safe-region
 		// state — a stale safe==1 would exempt the NEW thread from suspension with
 		// a dead range; a stale snapshot would pin the old owner's objects.
@@ -3853,6 +3863,12 @@ fn vgc_thread_exit_cb(idx int) {
 		vgc_cache(idx).stack_hi = 0
 		vgc_cache(idx).spill_hi = 0
 		C.vgc_atomic_store_u32(&vgc_cache(idx).safe, 0) // cx #316 hygiene (also reset at register)
+		// store#99: the word vgc_thread_finish kept (the spawn wrapper's freed
+		// argument struct) must not root that memory's next object while the
+		// slot waits for its next thread (the slot record is scanned every cycle)
+		for w in 0 .. vgc_safe_spill_words {
+			vgc_cache(idx).safe_regs[w] = 0
+		}
 	}
 	// Atomic decrement — see the bump in vgc_register_thread (lock-free PACE reader).
 	if C.vgc_atomic_load_u32(&vgc_heap.live_threads) > 0 {
@@ -3974,12 +3990,43 @@ fn vgc_spawn_root_add(p voidptr) {
 	C.vgc_mutex_unlock(&vgc_spawn_root_lock)
 }
 
+// vgc_thread_finish marks the calling thread finished (VGC_Cache.finished): its
+// function has returned, so from here to its exit it holds no root and the
+// collector skips its stack and registers
+// (bench/parallel-alloc/vgc_finished_thread_roots_test.v). One object stays
+// rooted, `hold` — the spawn wrapper's argument struct, which it frees after
+// this: the word is kept in the slot's safe-region snapshot (cleared otherwise),
+// and the slot record is scanned as a range every cycle (vgc_mark_roots), so a
+// collection between the root's removal and the free does not sweep the struct
+// the free then releases. Called by vgc_spawn_root_remove.
+fn vgc_thread_finish(hold voidptr) {
+	idx := C.vgc_get_cache_idx()
+	if idx < 0 || idx >= vgc_heap.ncaches {
+		return
+	}
+	unsafe {
+		for w in 1 .. vgc_safe_spill_words {
+			vgc_cache(idx).safe_regs[w] = 0
+		}
+		vgc_cache(idx).safe_regs[0] = usize(hold)
+		vgc_cache(idx).finished = true
+	}
+}
+
 // vgc_spawn_root_remove drops a registered thread-argument root. Called by the
 // spawn wrapper once the arg has been consumed (just before freeing it). The
 // child has by then dereferenced the arg and, if it allocated, registered its
 // own stack as a root, so the arg's referents stay reachable without this entry.
+// Only the spawn wrapper's tail calls it, on the spawned thread, once the
+// thread's function has returned and its result is stored in the pinned return
+// box: the thread is finished from here (vgc_thread_finish, before the lock —
+// the collector holds the lock across its cycle, so a dying worker waits here
+// suspended, and its stale registers and the exit path's words over the dead
+// frames of its work kept a merge worker's dropped graph for that collection,
+// https://github.com/cx-home/cx-platform-store/issues/99).
 @[markused]
 fn vgc_spawn_root_remove(p voidptr) {
+	vgc_thread_finish(p)
 	if p == unsafe { nil } {
 		return
 	}
