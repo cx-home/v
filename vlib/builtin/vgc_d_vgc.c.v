@@ -6800,9 +6800,9 @@ fn vgc_frag_gate_defers(nbytes usize) bool {
 	marked := C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
 	live := C.vgc_atomic_load_u64(&vgc_heap.heap_live)
 	goal := C.vgc_atomic_load_u64(&vgc_heap.next_gc)
-	if vgc_gate_nothing_since(vgc_burst_pace != 0, vgc_gate_since_alloc(), marked) {
-		return false // cx-core-code#273 P5 r4 (b): nothing to reclaim since the last cycle — carve
-	}
+	// cx-core-code#273 P5 (b) (vgc_gate_nothing_since) is the grow gate's alone: this gate's
+	// collection merges the pooled spans (vgc_pool_defrag), which little allocated since does
+	// not make worthless (cx-home/v#12; design-core273h issuecomment-7367398388)
 	if vgc_gate_early_while_growing(marked, live, goal) {
 		return false
 	}
