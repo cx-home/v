@@ -391,6 +391,16 @@ pub fn (mut s Session) auth_public_key(user string, private_pem string, passphra
 		usize(public_line.len), &char(private_pem.str), usize(private_pem.len),
 		&char(passphrase.str))
 	if rc != 0 {
+		// https://github.com/cx-home/v/issues/109: the mbedTLS backend reads
+		// PEM keys (RSA, ECDSA); an OpenSSH-format key ('BEGIN OPENSSH PRIVATE
+		// KEY', ssh-keygen's default, every ed25519 key) is answered with the
+		// format named, not mbedTLS's 'Invalid key tag'.
+		if private_pem.contains('-----BEGIN OPENSSH PRIVATE KEY-----') {
+			return Ssh2Error{
+				code:   rc
+				detail: 'an OpenSSH-format private key (ed25519, or any key ssh-keygen wrote without -m PEM) is not supported by this build; use a PEM key (ssh-keygen -p -m PEM -f <key>; ed25519 has no PEM form): ${s.last_message()}'
+			}
+		}
 		return s.error_of(rc)
 	}
 }
