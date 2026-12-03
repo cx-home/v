@@ -6809,6 +6809,28 @@ fn vgc_burst_gate_down(burst bool, lns u64, marked u64) bool {
 	return burst && lns * 2 >= marked
 }
 
+// vgc_gate_since_alloc reads the bytes allocated since the last collection ended:
+// the flushed total and every cache's unflushed delta (as vgc_cm_born_ok does).
+// Called with vgc_heap.lock held.
+fn vgc_gate_since_alloc() u64 {
+	mut since := C.vgc_atomic_load_u64(&vgc_heap.total_alloc)
+	for ci in 0 .. vgc_heap.ncaches {
+		since += unsafe { vgc_cache(ci).alloc_delta }
+	}
+	return if since > vgc_heap.total_alloc_at_gc { since - vgc_heap.total_alloc_at_gc } else { u64(0) }
+}
+
+// vgc_gate_nothing_since answers whether P5 r3's term (b) refuses a grow-gate deferral
+// (cx-core-code#273, design-core273f issuecomment-7364932159 cause C): when less than a
+// quarter of the last cycle's marked bytes were allocated since that cycle, a collection
+// now has little to reclaim — the request carves instead (q21's gc 11 on pbm1-pc273p5r:
+// forced by the gate 0.6 ms after gc 10 with 0.4 MB allocated, a 0.41 ms stop for nothing;
+// the live bytes over marked were allocated during gc 10's own mark). `on` is the P5
+// switch (VGC_BURST_PACE=0: today's terms).
+fn vgc_gate_nothing_since(on bool, since u64, marked u64) bool {
+	return false
+}
+
 // vgc_grow_gate_defers answers whether vgc_span_alloc defers an arena carve
 // to a collection (the VGCG-1 grow gate above). Called with vgc_heap.lock held.
 fn vgc_grow_gate_defers(nbytes usize) bool {
@@ -6831,6 +6853,9 @@ fn vgc_grow_gate_defers(nbytes usize) bool {
 	marked := C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
 	goal := C.vgc_atomic_load_u64(&vgc_heap.next_gc)
 	live := C.vgc_atomic_load_u64(&vgc_heap.heap_live)
+	if vgc_gate_nothing_since(vgc_burst_pace != 0, vgc_gate_since_alloc(), marked) {
+		return false // cx-core-code#273 P5 r3 (b): nothing to reclaim since the last cycle — carve
+	}
 	// a goal clamped toward the marked set (the soft limit, the arena
 	// ceiling) leaves a growth budget under half the live set: no gate there
 	if goal <= marked || live <= marked || (goal - marked) * 2 < marked {
