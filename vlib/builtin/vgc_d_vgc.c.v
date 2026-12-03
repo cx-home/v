@@ -5430,26 +5430,17 @@ fn vgc_get_free_span_locked(npages u32, cap u32, kind u8) (&VGC_Span, bool) {
 			return cand, cold
 		}
 	}
-	// Oversized list: first fit, split the tail back into circulation (walked only
-	// while it holds a span of the kind, cx-platform-store#55).
-	mut o := if kind <= vgc_kind_small && vgc_pool_over_kind[kind] == 0 {
-		&VGC_Span(unsafe { nil })
-	} else {
-		vgc_heap.free_oversized
-	}
-	for o != unsafe { nil } {
-		if o.npages >= npages && (cap == 0 || o.npages <= cap || !o.large_born)
-			&& vgc_span_kind(o) == kind {
-			cold := o.decommitted
-			if vgc_gctrace >= 3 {
-				C.vgc_gctrace_split(u64(vgc_heap.gc_cycle), u64(npages), u64(o.npages), u64(cap), 1)
-			}
-			vgc_pool_unlink(mut o)
-			vgc_span_split(mut o, npages)
-			vgc_span_pop_finish(mut o)
-			return o, cold
+	// Oversized list: first fit, split the tail back into circulation.
+	mut o := vgc_pool_over_fit(npages, cap, kind)
+	if o != unsafe { nil } {
+		cold := o.decommitted
+		if vgc_gctrace >= 3 {
+			C.vgc_gctrace_split(u64(vgc_heap.gc_cycle), u64(npages), u64(o.npages), u64(cap), 1)
 		}
-		o = o.next
+		vgc_pool_unlink(mut o)
+		vgc_span_split(mut o, npages)
+		vgc_span_pop_finish(mut o)
+		return o, cold
 	}
 	// No tail and nothing else fits: the kept span is split before a new
 	// arena is carved (cx-home/v#58) — unless the request is small beside it
@@ -5493,6 +5484,27 @@ fn vgc_get_free_span_locked(npages u32, cap u32, kind u8) (&VGC_Span, bool) {
 		return kept, cold
 	}
 	return unsafe { nil }, false
+}
+
+// vgc_pool_over_fit answers the first span of the oversized list of the kind
+// that serves a request of npages under cap, or nil (walked only while the list
+// holds a span of the kind, cx-platform-store#55; each span looked at counts in
+// vgc_pool_kind_steps). Under free_spans_lock.
+fn vgc_pool_over_fit(npages u32, cap u32, kind u8) &VGC_Span {
+	mut o := if kind <= vgc_kind_small && vgc_pool_over_kind[kind] == 0 {
+		&VGC_Span(unsafe { nil })
+	} else {
+		vgc_heap.free_oversized
+	}
+	for o != unsafe { nil } {
+		vgc_pool_kind_steps++
+		if o.npages >= npages && (cap == 0 || o.npages <= cap || !o.large_born)
+			&& vgc_span_kind(o) == kind {
+			return o
+		}
+		o = o.next
+	}
+	return unsafe { nil }
 }
 
 // vgc_pool_small_leaves_whole says whether a request leaves a kept run (a
