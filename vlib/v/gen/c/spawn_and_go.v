@@ -538,6 +538,17 @@ fn (mut g Gen) spawn_and_go_expr(node ast.SpawnExpr, mode SpawnGoMode) {
 				g.gowrappers.writeln('\tvgc_wb_gate_again((void*)ret_ptr);')
 			}
 		}
+		if is_spawn && !g.pref.prealloc && g.pref.gc_mode == .vgc {
+			// vgc (https://github.com/cx-home/cx-platform-store/issues/99): the
+			// thread's function has returned and its result is stored in the
+			// pinned return box; the argument struct stays a spawn root until it
+			// is released below. From here to its exit the thread holds no root,
+			// and the collector skips its stack and registers: the exit path's
+			// frames lie over the dead frames of its work, and the first
+			// collection after a merge worker set its done flag kept the graph
+			// the worker had dropped (~60 MB).
+			g.gowrappers.writeln('\tbuiltin__vgc_thread_finish();')
+		}
 		if is_spawn && g.pref.prealloc {
 			if wrapper_return_type == ast.void_type {
 				g.gowrappers.writeln('\tbuiltin__prealloc_scope_end(thread_prealloc_scope);')

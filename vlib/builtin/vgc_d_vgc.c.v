@@ -505,6 +505,14 @@ mut:
 	cov_safe bool
 	cov_req  bool
 	cov_susp bool
+	// https://github.com/cx-home/cx-platform-store/issues/99: set by the spawn
+	// wrapper once the thread's function has returned (vgc_thread_finish). The
+	// thread is still registered — it is stopped with the world as before — but
+	// it has no roots left: its stack and registers are not scanned. The exit
+	// path's frames lie over the dead frames of the thread's work, and their
+	// unwritten words kept what the work dropped (a merge worker's 360 k-node
+	// graph, ~60 MB) for the first collection after it. Cleared at registration.
+	finished bool
 	// cx-home/v#36: gc_cycle + 1 at this thread's last safe-region cache flush
 	// (vgc_safe_cache_flush): a thread that parks often flushes once per cycle.
 	flush_gen u32
@@ -3624,6 +3632,7 @@ fn vgc_register_thread_opt(wait bool) bool {
 		vgc_cache(idx).cov_safe = false
 		vgc_cache(idx).cov_req = false
 		vgc_cache(idx).cov_susp = false
+		vgc_cache(idx).finished = false
 		// cx #316: a reused slot must not inherit the previous owner's safe-region
 		// state — a stale safe==1 would exempt the NEW thread from suspension with
 		// a dead range; a stale snapshot would pin the old owner's objects.
@@ -3961,6 +3970,26 @@ fn vgc_spawn_root_add(p voidptr) {
 // spawn wrapper once the arg has been consumed (just before freeing it). The
 // child has by then dereferenced the arg and, if it allocated, registered its
 // own stack as a root, so the arg's referents stay reachable without this entry.
+// vgc_thread_finish is called by the spawn wrapper after the thread's function
+// has returned, its result is stored (and pinned) and its argument is released:
+// from here to the thread's exit the thread holds no root, so the collector
+// skips its stack and registers (VGC_Cache.finished;
+// bench/parallel-alloc/vgc_finished_thread_roots_test.v). The safe-region
+// snapshot is cleared too: the slot record is scanned as a range every cycle.
+@[markused]
+fn vgc_thread_finish() {
+	idx := C.vgc_get_cache_idx()
+	if idx < 0 || idx >= vgc_heap.ncaches {
+		return
+	}
+	unsafe {
+		for w in 0 .. vgc_safe_spill_words {
+			vgc_cache(idx).safe_regs[w] = 0
+		}
+		vgc_cache(idx).finished = true
+	}
+}
+
 @[markused]
 fn vgc_spawn_root_remove(p voidptr) {
 	if p == unsafe { nil } {
