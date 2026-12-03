@@ -1845,5 +1845,13 @@ pub fn vgc_burst_pace_selftest() u32 {
 			return 10
 		}
 	}
+	// option (a): the grow gate stands down in a burst whose large pointer-free bytes are at
+	// least half of marked (q01's 176 of 200 MB), not in a burst of small scanned objects
+	// (vgc_grow_gate_flat_test's build, 0 of 200 MB), and never outside a burst
+	if !vgc_burst_gate_down(true, 176 * mb, 200 * mb) || !vgc_burst_gate_down(true, 100 * mb, 200 * mb)
+		|| vgc_burst_gate_down(true, 0, 200 * mb) || vgc_burst_gate_down(true, 99 * mb, 200 * mb)
+		|| vgc_burst_gate_down(false, 176 * mb, 200 * mb) {
+		return 11
+	}
 	return 0
 }
