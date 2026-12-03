@@ -1199,6 +1199,19 @@ fn vgc_rescan_walk(w int, n int) {
 				if !dirty {
 					continue
 				}
+				// https://github.com/cx-home/v/issues/107 S3: at a full cycle's
+				// termination a dirty or born span scans only its MARKED objects.
+				// Stop 2 runs vgc_cm_roots (stacks, data), then this re-scan, then
+				// vgc_cm_drain. The re-scan is needed only for BLACK objects
+				// (marked and already scanned) whose words changed after their
+				// scan: a barrier store into one, or an initialising store into a
+				// marked newborn. Black implies marked. An unmarked object is
+				// white: dead, or reached from the roots or a marked object in the
+				// drain, which scans all its words then. So skipping the unmarked
+				// objects loses nothing; scanning them as roots kept a dropped
+				// graph a dead one named for the cycle (cx's load: 49 dirty spans,
+				// 5,964 objects at one termination, 94 MB marked).
+				marked_only := term && !vgc_minor_this_cycle && span.mark_bits != unsafe { nil }
 				unsafe {
 					C.vgc_atomic_store_u32(&(&VGC_Span(span)).dirty, 0)
 					C.vgc_atomic_store_u32(&(&VGC_Span(span)).born, 0)
@@ -1220,7 +1233,10 @@ fn vgc_rescan_walk(w int, n int) {
 				np_spans++
 				nbytes := (span.nelems + 7) / 8
 				for b in 0 .. nbytes {
-					alloc_byte := unsafe { span.alloc_bits[b] }
+					mut alloc_byte := unsafe { span.alloc_bits[b] }
+					if marked_only {
+						alloc_byte &= unsafe { span.mark_bits[b] }
+					}
 					if alloc_byte == 0 {
 						continue
 					}
