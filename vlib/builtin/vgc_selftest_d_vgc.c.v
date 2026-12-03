@@ -1830,17 +1830,17 @@ pub fn vgc_burst_pace_selftest() u32 {
 		if vgc_pace_extra(200 * mb, 0, 100, true, false, 0, 0, 2, false) != 200 * mb * pct / 100 {
 			return 8
 		}
-		// q01's shape, 176 of 200 MB large pointer-free: cap 40 % of 24 MB + 100 % of 176 MB
-		c9 := 24 * mb * pct / 100 + 176 * mb
-		w9 := if c9 < 200 * mb { c9 } else { 200 * mb }
-		if vgc_pace_extra(200 * mb, 176 * mb, 100, true, false, 0, 0, 2, false) != w9 {
-			return 9
-		}
 		// the same cycle when it is not a burst: today's term, 24 MB + 25 % of 176, under 40 % of 200
 		ns := if vgc_large_noscan_pct < 100 { vgc_large_noscan_pct } else { u64(100) }
 		e10 := 24 * mb + 176 * mb * ns / 100
 		c10 := 200 * mb * pct / 100
 		w10 := if e10 < c10 { e10 } else { c10 }
+		// r6 (design-core273h 23:25 ET 12-02): an untold burst keeps today's goal — q01's shape,
+		// 176 of 200 MB large pointer-free, read as a burst, computes the same term as outside one
+		// (the lift for vouched bytes is P6's gc_answer_bytes, cx-private#2052's row)
+		if vgc_pace_extra(200 * mb, 176 * mb, 100, true, false, 0, 0, 2, false) != w10 {
+			return 9
+		}
 		if vgc_pace_extra(200 * mb, 176 * mb, 100, false, false, 0, 0, 2, false) != w10 {
 			return 10
 		}
