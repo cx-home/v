@@ -2443,6 +2443,25 @@ fn vgc_set_flat_budget(bytes u64) u64 {
 	return prev
 }
 
+// vgc_flat_goal answers the goal under a flat budget of `budget` bytes for a collection that
+// marked `marked` after one that marked `prev`, and whether it is an EARLY goal (under marked +
+// budget / 8): the smaller of the two marked sets + budget, so a set alive for one collection
+// raises the goal by nothing and the next collection comes at once to confirm it. An early goal
+// right after an early one (`prev_early`) is marked + budget / 8 instead: real growth then
+// collects at most twice per budget, never back to back.
+fn vgc_flat_goal(marked u64, prev u64, budget u64, prev_early bool) (u64, bool) {
+	base := if prev < marked { prev } else { marked }
+	goal := base + budget
+	room := budget / 8
+	if goal < marked + room {
+		if prev_early {
+			return marked + room, false
+		}
+		return goal, true
+	}
+	return goal, false
+}
+
 // vgc_pinned_headroom_mb answers the pinned headroom in MB, 0 while the pacer adapts.
 fn vgc_pinned_headroom_mb() int {
 	if vgc_headroom_pinned {
