@@ -6623,7 +6623,7 @@ fn vgc_env_pct(name &char, cur u64) u64 {
 // half of the marked set, as terms 1-2 are narrowed (a build of small scanned
 // objects, bench/parallel-alloc/vgc_grow_gate_flat_test.v, keeps its gate).
 fn vgc_burst_gate_down(burst bool, lns u64, marked u64) bool {
-	return burst
+	return burst && lns * 2 >= marked
 }
 
 // vgc_grow_gate_defers answers whether vgc_span_alloc defers an arena carve
