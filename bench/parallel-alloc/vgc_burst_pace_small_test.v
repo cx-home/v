@@ -1,4 +1,5 @@
-// vgc_burst_pace_small_test.v — (a2) of https://github.com/cx-home/cx-core-code/issues/273 P5's
+// vgc_burst_pace_small_test.v — r6 (design-core273h 23:25 ET 12-02): the burst below keeps today's
+// goal on every cycle (an untold burst). History: (a2) of https://github.com/cx-home/cx-core-code/issues/273 P5's
 // red/green (design-core273d, issuecomment-7358147333; design-core273e's r2 review): 100 MB live in
 // large pointer-free blocks, then 4 threads add 100 MB that stays live in one burst -> at most one
 // collection during the burst. A smaller burst on fewer threads than vgc_burst_pace_test.v.
@@ -44,8 +45,36 @@ fn test_four_threads_adding_100_mb_live_over_100_mb_live_collect_at_most_once() 
 	}
 	println('vgc_burst_pace_small: cycles during the burst=${c1 - c0} burst_goals=${vgc_burst_cycle_count() - b0} kept_blocks=${kept} base=${base.len}')
 	assert kept == u64(per * nthreads)
-	assert c1 - c0 <= 1, 'a burst of ${burst_mb} MB of live large pointer-free data over ${live_mb} MB live on ${nthreads} threads ran ${c1 - c0} collections (at most 1)'
+	// r6 (design-core273h 23:25 ET 12-02): an untold burst keeps today's goal, every cycle to the byte
+	assert c1 - c0 >= 1, 'the burst ran no collection: today\'s goal (no lift) crosses it at least once'
+	k0 := vgc_pace_knobs()
+	m0 := if c1 - c0 > 16 { u64(16) } else { c1 - c0 }
+	for bi in 0 .. int(m0) {
+		r0 := vgc_pace_rec(bi)
+		if !r0.ok {
+			continue
+		}
+		assert r0.extra == today_extra(r0, k0), 'burst cycle ${r0.cycle} (burst=${r0.burst}) set the growth term ${r0.extra}, today\'s is ${today_extra(r0, k0)}: an untold burst keeps today\'s goal'
+	}
 	assert base.len == live_mb * mb / blk
+}
+
+// today_extra: the head's growth term from one cycle's inputs (as vgc_burst_pace_test.v)
+fn today_extra(r VgcPaceRec, k VgcPaceKnobs) u64 {
+	ns := if k.large_noscan_pct < k.gc_percent { k.large_noscan_pct } else { k.gc_percent }
+	mut e := (r.marked - r.lns) * k.gc_percent / 100 + r.lns * ns / 100
+	if r.one_term {
+		e = r.one_extra
+	}
+	if e < r.headroom {
+		e = r.headroom
+	}
+	if k.big_live_pct == 0 || r.one || r.threads <= 1 || r.threads > k.ncpu
+		|| r.marked < k.big_live_bytes || r.marked < u64(r.threads) * k.big_live_thread_bytes {
+		return e
+	}
+	cap := r.marked * k.big_live_pct / 100
+	return if e > cap { cap } else { e }
 }
 
 // pace_dump prints the pacer's records of the last n cycles, oldest first (vgc_pace_rec)
