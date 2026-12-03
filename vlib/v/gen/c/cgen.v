@@ -8411,18 +8411,43 @@ fn (mut g Gen) selector_expr(node ast.SelectorExpr) {
 			receiver := m.params[0]
 			expr_styp := g.styp(g.unwrap_generic(node.expr_type).idx_type())
 			name := '_V_closure_${expr_styp}_${m.name}_${node.pos.pos}'
+			// cx-home/v#106 W: under owned contexts a method value's context is
+			// a wrapper whose first word is the slot tag (as a capturing
+			// closure's is), so R3's reclaim gives its slot back once the
+			// wrapper is freed: { tag, receiver copy } for a value receiver,
+			// { tag, receiver pointer } for a pointer receiver.
+			wrapped := g.closure_ctx_tagged()
+			ctx_struct := 'struct ${name}_Ctx'
 			lock g.anon_fns {
 				if name !in g.anon_fns {
 					g.anon_fns << name
-					g.gen_closure_fn(expr_styp, m, name)
+					if wrapped {
+						recv_field := if receiver.typ.is_ptr() {
+							'void* recv'
+						} else {
+							'${expr_styp} recv'
+						}
+						g.definitions.writeln('${ctx_struct} {\n\tusize _v105_slot;\n\t${recv_field};\n};')
+					}
+					g.gen_closure_fn(expr_styp, m, name, wrapped)
 					if g.pref.no_closures {
 						g.error('a closure was generated for m.name: ${m.name}', node.pos)
 					}
 				}
 			}
-			g.write('builtin__closure__closure_create_with_data(${name}, ')
-			if !receiver.typ.is_ptr() {
-				g.write('builtin__memdup(')
+			if wrapped {
+				// the wrapper holds a pointer (or a receiver that may hold
+				// some): memdup's block is scanned. closure.release frees the
+				// wrapper, never a pointer receiver.
+				g.write('builtin__closure__closure_create_tagged(${name}, builtin__memdup(&(${ctx_struct}){._v105_slot = 0, .recv = ')
+				if !receiver.typ.is_ptr() {
+					g.write('*(')
+				}
+			} else {
+				g.write('builtin__closure__closure_create_with_data(${name}, ')
+				if !receiver.typ.is_ptr() {
+					g.write('builtin__memdup(')
+				}
 			}
 			mut has_addr := false
 			if !node.expr_type.is_ptr() {
@@ -8444,6 +8469,13 @@ fn (mut g Gen) selector_expr(node ast.SelectorExpr) {
 			}
 			if has_addr {
 				g.write(')')
+			}
+			if wrapped {
+				if !receiver.typ.is_ptr() {
+					g.write(')')
+				}
+				g.write('}, sizeof(${ctx_struct})))')
+				return
 			}
 			if !receiver.typ.is_ptr() {
 				g.write(', sizeof(${expr_styp}))')
@@ -8834,7 +8866,7 @@ fn (mut g Gen) resolved_typeof_name_type(node ast.TypeOf, default_type ast.Type)
 	return g.unwrap_generic(resolved_type)
 }
 
-fn (mut g Gen) gen_closure_fn(expr_styp string, m ast.Fn, name string) {
+fn (mut g Gen) gen_closure_fn(expr_styp string, m ast.Fn, name string, wrapped bool) {
 	receiver := m.params[0]
 	data_styp := g.styp(receiver.typ.idx_type())
 
@@ -8853,7 +8885,16 @@ fn (mut g Gen) gen_closure_fn(expr_styp string, m ast.Fn, name string) {
 		g.extern_out.writeln(';')
 	}
 	sb.writeln(' {')
-	sb.writeln('\t${data_styp}* a0 = g_closure.closure_get_data();')
+	if wrapped {
+		// cx-home/v#106 W: the context is the method value's wrapper
+		if receiver.typ.is_ptr() {
+			sb.writeln('\t${data_styp}* a0 = (${data_styp}*)((struct ${name}_Ctx*)g_closure.closure_get_data())->recv;')
+		} else {
+			sb.writeln('\t${data_styp}* a0 = (${data_styp}*)&((struct ${name}_Ctx*)g_closure.closure_get_data())->recv;')
+		}
+	} else {
+		sb.writeln('\t${data_styp}* a0 = g_closure.closure_get_data();')
+	}
 	if m.return_type != ast.void_type {
 		sb.write_string('\treturn ')
 	} else {
