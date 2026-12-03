@@ -2317,6 +2317,26 @@ fn vgc_goal_floor_extra(extra u64, marked u64, floor u64) u64 {
 	return extra
 }
 
+// vgc_flat_budget_bytes is a flat budget between collections while a program asks for one
+// (gc_set_flat_budget_mb, https://github.com/cx-home/cx-platform-store/issues/99); 0: none, the
+// pacing as it is. vgc_flat_prev_marked is the marked set of the collection before (the smaller
+// of the two is the budget's base), vgc_flat_early that the last goal sat under its marked set.
+__global vgc_flat_budget_bytes = u64(0)
+__global vgc_flat_prev_marked = u64(0)
+__global vgc_flat_early = false
+
+// vgc_set_flat_budget sets the budget (0 clears it) and answers the previous one; the last
+// collection's marked set is the first base.
+fn vgc_set_flat_budget(bytes u64) u64 {
+	prev := vgc_flat_budget_bytes
+	if bytes > 0 && prev == 0 {
+		vgc_flat_prev_marked = C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
+		vgc_flat_early = false
+	}
+	vgc_flat_budget_bytes = bytes
+	return prev
+}
+
 // vgc_pinned_headroom_mb answers the pinned headroom in MB, 0 while the pacer adapts.
 fn vgc_pinned_headroom_mb() int {
 	if vgc_headroom_pinned {
