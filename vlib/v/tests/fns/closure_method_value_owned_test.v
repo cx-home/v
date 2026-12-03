@@ -340,9 +340,10 @@ fn refill() [][]u64 {
 }
 
 // a dead method value's slot comes back: 100,000 made with 64 live, a
-// collection every 512 made; the slots in use (live map entries) stay far
-// below the number made. Under the pinned contexts (untagged) nothing is
-// asserted: that build never reclaims slots by walking.
+// collection every 512 made; the slots in use (live map entries) stay under
+// 8,192 (dev1 pv106w2 on v106/wrap-onp: 1,391 with W, 24,229 without).
+// Under the pinned contexts (untagged) nothing is asserted: that build never
+// reclaims slots by walking.
 fn test_dead_method_value_slots_come_back() {
 	made := 100_000
 	live := 64
@@ -389,6 +390,6 @@ fn test_dead_method_value_slots_come_back() {
 	println('method values made ${made}, live ${live}: live map ${n} entries, closure range ${vgc_closure_region_bytes() >> 10} KB, bad ${bad}')
 	assert bad == 0
 	$if vgc_closure_owned ? {
-		assert n < made / 4, 'dead method-value slots kept: ${n} of ${made} made still in the live map'
+		assert n < 8192, 'dead method-value slots kept: ${n} of ${made} made still in the live map'
 	}
 }
