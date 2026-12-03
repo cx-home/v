@@ -3747,7 +3747,7 @@ static void vgc_gctrace_phases(uint64_t cycle, uint64_t stw_us, uint64_t clear_u
 static void vgc_gctrace_cm(uint64_t cycle, uint64_t stop1_us, uint64_t middle_us,
                            uint64_t stop2_us, uint64_t rescan_us, uint64_t rescan_spans,
                            uint64_t rescan_objs, uint64_t missed, uint64_t born_kb,
-                           uint64_t cut) {
+                           uint64_t cut, uint64_t stop1_spans, uint64_t stop1_objs) {
     vgc__ws("[gc "); vgc__wdec(cycle);
     vgc__ws("] cm stop1="); vgc__wdec(stop1_us);
     vgc__ws(" middle="); vgc__wdec(middle_us);
@@ -3760,6 +3760,11 @@ static void vgc_gctrace_cm(uint64_t cycle, uint64_t stop1_us, uint64_t middle_us
        input) and whether they cut the middle short */
     vgc__ws(" born="); vgc__wdec(born_kb);
     vgc__ws("KB cut="); vgc__wdec(cut);
+    /* https://github.com/cx-home/v/issues/107 S1t: the NON-permanent spans and
+       objects the first stop's re-scan scanned (the termination re-scan's
+       counts above overwrite it) */
+    vgc__ws(" stop1_spans="); vgc__wdec(stop1_spans);
+    vgc__ws(" stop1_objs="); vgc__wdec(stop1_objs);
     vgc__ws("\n");
 }
 
