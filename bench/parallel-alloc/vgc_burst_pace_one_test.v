@@ -32,5 +32,32 @@ fn test_one_thread_adding_200_mb_live_over_200_mb_live_takes_no_burst_goal() {
 	println('vgc_burst_pace_one: cycles=${c1 - c0} burst_cycles=${b1 - b0} last: marked_mb=${r.marked / mb} lns_mb=${r.lns / mb} threads=${r.threads} one=${r.one} burst=${r.burst}')
 	assert more.len == 100 && base.len == 100
 	assert c1 > c0, 'the burst ran no collection: the test reads nothing'
-	assert b1 == b0, 'one allocating thread took ${b1 - b0} burst goals (want 0: today\'s terms)'
+	// r6b (design-core273h 23:25 ET 12-02): the burst flag moves nothing; one allocating thread's
+	// cycles set today's growth term to the byte (the pacer's own one-thread term included)
+	k := vgc_pace_knobs()
+	m := if c1 - c0 > 16 { u64(16) } else { c1 - c0 }
+	for bi in 0 .. int(m) {
+		q := vgc_pace_rec(bi)
+		if q.ok {
+			assert q.extra == today_extra(q, k), 'one thread: cycle ${q.cycle} set ${q.extra}, today\'s is ${today_extra(q, k)}'
+		}
+	}
+}
+
+// today_extra: the head's growth term from one cycle's inputs (as vgc_burst_pace_test.v)
+fn today_extra(r VgcPaceRec, k VgcPaceKnobs) u64 {
+	ns := if k.large_noscan_pct < k.gc_percent { k.large_noscan_pct } else { k.gc_percent }
+	mut e := (r.marked - r.lns) * k.gc_percent / 100 + r.lns * ns / 100
+	if r.one_term {
+		e = r.one_extra
+	}
+	if e < r.headroom {
+		e = r.headroom
+	}
+	if k.big_live_pct == 0 || r.one || r.threads <= 1 || r.threads > k.ncpu
+		|| r.marked < k.big_live_bytes || r.marked < u64(r.threads) * k.big_live_thread_bytes {
+		return e
+	}
+	cap := r.marked * k.big_live_pct / 100
+	return if e > cap { cap } else { e }
 }
