@@ -17,8 +17,14 @@ fn test_a_gate_deferral_with_nothing_allocated_since_the_cycle_carves() {
 	for _ in 0 .. 64 {
 		keep << []u8{len: 64 * 1024, init: 1}
 	}
+	// 128 MB of transients: the selftest's control case (90 MB since the cycle) needs them counted
+	mut sink := u64(0)
+	for i in 0 .. 128 {
+		t := []u8{len: 1024 * 1024, init: u8(i)}
+		sink += t[i]
+	}
 	gc_collect()
 	rc := vgc_gate_since_selftest()
-	assert keep.len == 64
+	assert keep.len == 64 && sink > 0
 	assert rc == 0, 'vgc_gate_since_selftest check ${rc}'
 }

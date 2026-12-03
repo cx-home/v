@@ -1895,7 +1895,7 @@ pub fn vgc_gate_since_selftest() u32 {
 	vgc_burst_pace = 1
 	vgc_grow_gate_fired = false
 	vgc_heap.total_alloc_at_gc = if now > 90 * mb { now - 90 * mb } else { u64(0) }
-	if now >= 90 * mb && !vgc_grow_gate_defers(4096) {
+	if now < 90 * mb || !vgc_grow_gate_defers(4096) {
 		rc = 2
 	}
 	// (b) nothing allocated since the cycle: no deferral — the request carves
