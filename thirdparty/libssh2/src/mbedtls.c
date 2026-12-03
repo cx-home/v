@@ -513,6 +513,14 @@ _libssh2_mbedtls_rsa_new_private_frommemory(libssh2_rsa_ctx **rsa,
     *rsa = (libssh2_rsa_ctx *) mbedtls_calloc(1, sizeof(libssh2_rsa_ctx));
     if(!*rsa)
         return -1;
+    /* cx-home/v#109: as the file variant does. With MBEDTLS_THREADING_C
+       the private operation locks ctx->mutex, which only mbedtls_rsa_init
+       sets up; on macOS the zeroed mutex failed the sign with -0x001E. */
+#if MBEDTLS_VERSION_NUMBER >= 0x03000000
+    mbedtls_rsa_init(*rsa);
+#else
+    mbedtls_rsa_init(*rsa, MBEDTLS_RSA_PKCS_V15, 0);
+#endif
 
     /*
     mbedtls checks in "mbedtls/pkparse.c:1184" if "key[keylen - 1] != '\0'"
@@ -705,11 +713,19 @@ gen_publickey_from_rsa(LIBSSH2_SESSION *session,
     unsigned char *key;
     unsigned char *p;
 
+    uint32_t e_pad, n_pad;
+
     e_bytes = (uint32_t)mbedtls_mpi_size(&rsa->MBEDTLS_PRIVATE(E));
     n_bytes = (uint32_t)mbedtls_mpi_size(&rsa->MBEDTLS_PRIVATE(N));
+    /* cx-home/v#109: an SSH mpint with its top bit set takes a leading
+       zero byte (RFC 4251 5), as e.g. every 2048-bit modulus does. */
+    e_pad = (e_bytes && mbedtls_mpi_get_bit(&rsa->MBEDTLS_PRIVATE(E),
+                                            e_bytes * 8 - 1)) ? 1 : 0;
+    n_pad = (n_bytes && mbedtls_mpi_get_bit(&rsa->MBEDTLS_PRIVATE(N),
+                                            n_bytes * 8 - 1)) ? 1 : 0;
 
     /* Key form is "ssh-rsa" + e + n. */
-    len = 4 + 7 + 4 + e_bytes + 4 + n_bytes;
+    len = 4 + 7 + 4 + e_pad + e_bytes + 4 + n_pad + n_bytes;
 
     key = LIBSSH2_ALLOC(session, len);
     if(!key) {
@@ -724,13 +740,21 @@ gen_publickey_from_rsa(LIBSSH2_SESSION *session,
     memcpy(p, "ssh-rsa", 7);
     p += 7;
 
-    _libssh2_htonu32(p, e_bytes);
+    /* cx-home/v#109: p moves past e and past n (it did not, so n's
+       length overwrote e and the blob was 19 bytes whatever the key). */
+    _libssh2_htonu32(p, e_pad + e_bytes);
     p += 4;
+    if(e_pad)
+        *p++ = 0;
     mbedtls_mpi_write_binary(&rsa->MBEDTLS_PRIVATE(E), p, e_bytes);
+    p += e_bytes;
 
-    _libssh2_htonu32(p, n_bytes);
+    _libssh2_htonu32(p, n_pad + n_bytes);
     p += 4;
+    if(n_pad)
+        *p++ = 0;
     mbedtls_mpi_write_binary(&rsa->MBEDTLS_PRIVATE(N), p, n_bytes);
+    p += n_bytes;
 
     *keylen = (size_t)(p - key);
     return key;
@@ -746,7 +770,7 @@ _libssh2_mbedtls_pub_priv_key(LIBSSH2_SESSION *session,
 {
     unsigned char *key = NULL, *mth = NULL;
     size_t keylen = 0, mthlen = 0;
-    int ret;
+    int ret = 0; /* cx-home/v#109: read on the success path */
     mbedtls_rsa_context *rsa;
 
     if(mbedtls_pk_get_type(pkey) != MBEDTLS_PK_RSA) {
