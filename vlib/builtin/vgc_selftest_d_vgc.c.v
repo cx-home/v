@@ -2056,8 +2056,10 @@ pub fn vgc_gate_since_selftest() u32 {
 	if rc == 0 && !vgc_grow_gate_defers(4096) {
 		rc = 4
 	}
-	// P5 r4: the frag gate the same (design-core273f issuecomment-7365362060 S2: q07's stops
-	// are the frag gate's) — a fragmented pool that covers the request (the test hook)
+	// P5 r5: the frag gate keeps today's terms (design-core273h 23:13 ET 12-02, cx-core-code#273
+	// issuecomment-7367398388): its collection is the vehicle of vgc_pool_defrag, a merge of
+	// pooled spans, so little allocated since does not make it worthless — the pin of
+	// cx-home/v#12 under P5 — a fragmented pool that covers the request (the test hook)
 	s_fon := vgc_frag_gate_on
 	s_ffired := vgc_frag_gate_fired
 	s_fcycle := vgc_frag_gate_cycle
@@ -2073,11 +2075,16 @@ pub fn vgc_gate_since_selftest() u32 {
 	if rc == 0 && !vgc_frag_gate_defers(4096) {
 		rc = 5
 	}
-	// (b) nothing allocated since the cycle: no deferral — the request carves
+	// nothing allocated since the cycle and a pool that covers the request: the GROW gate
+	// carves ((b)), the FRAG gate still defers and its collection defragments (cx-home/v#12)
+	vgc_grow_gate_fired = false
 	vgc_frag_gate_fired = false
 	vgc_heap.total_alloc_at_gc = now
-	if rc == 0 && vgc_frag_gate_defers(4096) {
+	if rc == 0 && vgc_grow_gate_defers(4096) {
 		rc = 6
+	}
+	if rc == 0 && !vgc_frag_gate_defers(4096) {
+		rc = 9
 	}
 	// the switch off: today's terms
 	vgc_burst_pace = 0
