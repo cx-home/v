@@ -20,9 +20,16 @@
 // A2 (regime off): the first collection after the ~80 MB list is dropped keeps
 // it on the base (red: first >= base + 50 MB, second back on the base) and the
 // first stop scans no non-permanent span (red: stop1_spans >= 1); arm B (the
-// real window in cx's order: a collection ends while the worker still appends
-// to its list, the worker drops it and is joined, then the next collection):
-// 0 of 5 rounds over the base + 4 MB.
+// real window: a collection's start meets a worker allocating from the span
+// that holds the last nodes of the list it dropped): 0 of 5 rounds over the
+// base (the live set after the worker left) + 4 MB.
+//
+// S2: at the termination re-scan a span flagged only born scans only its
+// marked objects (the middle's newborns): arm B above reads the termination's
+// share of the same burst (a worker allocating through the middle from the
+// span that holds the dropped list's last nodes), and stale_born/teeth.v
+// (-d vgc_cm_verify) keeps it sound — a newborn filled with the only pointer
+// to an old object, in a born-only span, keeps it: 0 missed, 0 torn, x3.
 //
 // Run: ./v -gc e -cc cc test bench/parallel-alloc/vgc_stale_born_span_test.v
 module main
@@ -98,11 +105,32 @@ fn test_the_real_window_keeps_no_dead_graph() {
 	rs := run(exe, 'B')
 	assert rs.len == 5
 	mut over := 0
+	mut flagged := 0
 	for r in rs {
 		if r.first > r.base + slack_mb {
 			over++
+			if r.spans > 0 {
+				flagged++
+			}
 		}
 	}
+	eprintln('arm B: ${flagged} of the rounds over the bar had a flagged span at the first stop')
 	eprintln('arm B: ${over} of ${rs.len} rounds over the base + ${slack_mb} MB')
 	assert over == 0, 'arm B: ${over} of ${rs.len} rounds kept the dropped list for a collection'
+}
+
+fn test_a_newborn_holding_the_only_pointer_keeps_its_referent() {
+	src := os.join_path(@DIR, 'stale_born', 'teeth.v')
+	exe := os.join_path(os.vtmp_dir(), 'vgc_stale_born_teeth_${os.getpid()}')
+	b :=
+		os.execute('${os.quoted_path(@VEXE)} -gc e -cc cc -d vgc_cm_verify -o ${os.quoted_path(exe)} ${os.quoted_path(src)}')
+	assert b.exit_code == 0, b.output
+	defer {
+		os.rm(exe) or {}
+	}
+	for k in 0 .. 3 {
+		r := os.execute('VGC_CM=1 ${os.quoted_path(exe)}')
+		eprintln('teeth run ${k}: ${r.output.trim_space()}')
+		assert r.exit_code == 0 && r.output.contains(' bad=0 missed=0'), r.output
+	}
 }
