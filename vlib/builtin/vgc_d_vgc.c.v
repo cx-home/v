@@ -1003,6 +1003,16 @@ pub fn vgc_closure_walk_note(slots u64) {
 	vgc_closure_walk_slots += slots
 }
 
+// vgc_closure_results answers the collections whose result
+// vgc_closure_ctx_freed can read (cx-home/v#106 P1): a collection's sweep is
+// eager — vgc_do_sweep runs inside the stop, before gc_cycle moves, on the
+// stop-the-world and the concurrent path alike (sweep_done is 1 by then) — so
+// every block a completed collection freed reads freed once gc_cycle counts it.
+// No lazy sweep is left for a walk to wait on; the count is gc_cycle.
+pub fn vgc_closure_results() u64 {
+	return C.vgc_atomic_load_u64(&vgc_heap.gc_cycle)
+}
+
 // vgc_closure_stats answers (collections, collections asked for by the closure
 // runtime, reclaim walks, slots visited by walks) — test hooks only.
 pub fn vgc_closure_stats() (u64, u64, u64, u64) {
