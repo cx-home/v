@@ -751,6 +751,23 @@ pub fn gc_set_goal_floor_mb(mb int) int {
 	}
 }
 
+// gc_answer_bytes tells the collector that the caller is about to allocate `n` bytes of an answer
+// — memory that stays live past the pass that builds it (a grouped pass's maps, sized from its
+// group count) — and answers the bytes told since the last collection. Until the next collection
+// the goal and the arena gates' growth since the last collection move up by the bytes told, so an
+// answer is not counted as possible garbage: allocating it collects no more than allocating
+// nothing would. Work memory stays counted. The next collection ends the lift (its goal is the
+// pacer's, to the byte); the soft heap limit and the arena capacity still clamp the goal. 0 answers
+// the bytes told and changes nothing; 0 with no collector that paces
+// (https://github.com/cx-home/cx-core-code/issues/273).
+pub fn gc_answer_bytes(n u64) u64 {
+	$if vgc ? {
+		return vgc_tell_answer(n)
+	} $else {
+		return 0
+	}
+}
+
 // gc_goal_floor_mb answers the floor gc_set_goal_floor_mb set, in MB (0: none, or with no
 // collector that paces).
 pub fn gc_goal_floor_mb() int {

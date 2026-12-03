@@ -2423,6 +2423,27 @@ fn vgc_goal_floor_extra(extra u64, marked u64, floor u64) u64 {
 	return extra
 }
 
+// vgc_answer_told is the bytes a program told the collector it is about to allocate as an answer
+// since the last cycle (gc_answer_bytes; https://github.com/cx-home/cx-core-code/issues/273): the
+// goal and both arena gates' "allocated since the last cycle" move up by them, and the next
+// cycle's trigger update clears them (vgc_update_trigger), so the lift lasts one cycle.
+__global vgc_answer_told = u64(0)
+
+// vgc_tell_answer adds `n` told bytes and answers the bytes told since the last cycle.
+fn vgc_tell_answer(n u64) u64 {
+	if n == 0 {
+		return C.vgc_atomic_load_u64(&vgc_answer_told)
+	}
+	return C.vgc_atomic_add_u64(&vgc_answer_told, n)
+}
+
+// vgc_answer_bytes_selftest answers the goal, the live bytes and the marked set
+// (bench/parallel-alloc/vgc_answer_bytes_test.v).
+pub fn vgc_answer_bytes_selftest() (u64, u64, u64) {
+	return C.vgc_atomic_load_u64(&vgc_heap.next_gc), C.vgc_atomic_load_u64(&vgc_heap.heap_live),
+		C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
+}
+
 // vgc_pinned_headroom_mb answers the pinned headroom in MB, 0 while the pacer adapts.
 fn vgc_pinned_headroom_mb() int {
 	if vgc_headroom_pinned {
