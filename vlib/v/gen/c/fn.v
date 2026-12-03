@@ -7250,12 +7250,12 @@ fn (mut g Gen) ref_or_deref_arg(arg ast.CallArg, expected_type_ ast.Type, lang a
 		pin := g.closure_arg_c_pin_kind(arg)
 		if pin != 0 {
 			// cx-home/v#105 part 5 / R2: a closure handed to C keeps its context pinned
-			pos := g.out.len
+			mark := g.closure_pin_mark()
 			g.ref_or_deref_arg_ex(arg, expected_type_, lang, is_smartcast, false)
 			if pin == 1 {
-				g.closure_pin_c_wrap_from(pos)
+				g.closure_pin_c_wrap_from(mark)
 			} else {
-				a := g.out.cut_to(pos).trim_space()
+				a := g.closure_pin_cut(mark)
 				g.write('builtin__closure__closure_pin_c((voidptr)(${a}))')
 			}
 			return
@@ -7271,11 +7271,42 @@ fn (mut g Gen) closure_c_pin_enabled() bool {
 		&& g.cur_mod.name !in ['builtin', 'closure', 'builtin.closure']
 }
 
-// closure_pin_c_wrap_from wraps the expression written since `pos` in
+// closure_pin_mark writes a marker where a pinned C argument (or C struct
+// field value) begins. Its expression can hoist a statement before the current
+// one (`f()!`, `f() or { ... }`: go_before_last_stmt moves the text written so
+// far after `_result_... _tN = ...;`), so a byte offset taken here goes stale;
+// the marker moves with the text and closure_pin_cut finds it again.
+fn (mut g Gen) closure_pin_mark() string {
+	g.closure_pin_seq++
+	mark := '/*v105pin${g.closure_pin_seq}*/'
+	g.write(mark)
+	return mark
+}
+
+// closure_pin_cut removes the marker and everything written after it, and
+// returns that text (the argument's C expression).
+fn (mut g Gen) closure_pin_cut(mark string) string {
+	mb := mark.bytes()
+	mut i := g.out.len - mb.len
+	for i >= 0 {
+		if g.out[i] == mb[0] && unsafe { vmemcmp(&g.out[i], mb.data, mb.len) } == 0 {
+			break
+		}
+		i--
+	}
+	if i < 0 {
+		verror('cgen: closure pin marker ${mark} lost')
+	}
+	a := g.out.cut_to(i + mb.len).trim_space()
+	g.out.go_back(mb.len)
+	return a
+}
+
+// closure_pin_c_wrap_from wraps the expression written since `mark` in
 // closure_pin_c, keeping its C type; __typeof__ does not evaluate its operand,
 // so the expression still runs once.
-fn (mut g Gen) closure_pin_c_wrap_from(pos int) {
-	a := g.out.cut_to(pos).trim_space()
+fn (mut g Gen) closure_pin_c_wrap_from(mark string) {
+	a := g.closure_pin_cut(mark)
 	g.write('((__typeof__(&*(${a})))builtin__closure__closure_pin_c((voidptr)(${a})))')
 }
 
