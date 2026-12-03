@@ -761,6 +761,39 @@ pub fn gc_goal_floor_mb() int {
 	}
 }
 
+// gc_set_flat_budget_mb gives the collector a FLAT BUDGET between collections until it is
+// cleared, and answers the previous budget in MB: the next collection starts once the heap has
+// grown `mb` MB over the smaller of the last two marked sets. The GOGC term, the adaptive
+// headroom, the one-thread and big-live terms and the goal floor do not apply while it is set;
+// the soft heap limit and the arena capacity still clamp the goal. A collection that marks more
+// than the one before (a set alive for one collection) gets a goal under its marked set, so the
+// next collection comes at once and, the set gone, the budget carries on from the smaller one;
+// a second early collection in a row takes marked + mb / 8. A bulk load collects about once per
+// `mb` MB it allocates, whatever the process keeps alive (cx's columnar put-docs session,
+// https://github.com/cx-home/cx-platform-store/issues/99). 0 clears it and the pacing it left is
+// back as it was (percent, headroom, pinned or not); a negative value leaves it and answers it;
+// 0 with no collector that paces. It takes effect at the next collection's trigger.
+pub fn gc_set_flat_budget_mb(mb int) int {
+	$if vgc ? {
+		if mb < 0 {
+			return int(vgc_flat_budget_bytes / (1024 * 1024))
+		}
+		return int(vgc_set_flat_budget(u64(mb) * 1024 * 1024) / (1024 * 1024))
+	} $else {
+		return 0
+	}
+}
+
+// gc_flat_budget_mb answers the budget gc_set_flat_budget_mb set, in MB (0: none, or with no
+// collector that paces).
+pub fn gc_flat_budget_mb() int {
+	$if vgc ? {
+		return int(vgc_flat_budget_bytes / (1024 * 1024))
+	} $else {
+		return 0
+	}
+}
+
 // gc_pinned_headroom_mb answers the headroom the collector's pacer is pinned at, in MB (by
 // gc_pin_headroom_mb or VGC_NEXT_GC_MB); 0 while it adapts, or with no collector that paces.
 pub fn gc_pinned_headroom_mb() int {
