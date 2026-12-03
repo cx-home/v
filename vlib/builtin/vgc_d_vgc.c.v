@@ -2547,6 +2547,15 @@ fn vgc_tell_answer(n u64) u64 {
 	return told
 }
 
+// vgc_gate_since_untold answers `since` (the bytes allocated since the last cycle) less the answer
+// bytes told since (gc_answer_bytes; P5's (b) in both gates reads it): an answer told is not
+// growth a collection could free.
+@[inline]
+fn vgc_gate_since_untold(since u64) u64 {
+	told := C.vgc_atomic_load_u64(&vgc_answer_told)
+	return if since > told { since - told } else { u64(0) }
+}
+
 // vgc_gate_base answers the marked set the arena gates measure the growth since the last cycle
 // from: the marked bytes plus the answer bytes told since (gc_answer_bytes), at most `live` —
 // an answer told is not growth that a collection could free.
@@ -6727,7 +6736,7 @@ fn vgc_grow_gate_defers(nbytes usize) bool {
 	marked := C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
 	goal := C.vgc_atomic_load_u64(&vgc_heap.next_gc)
 	live := C.vgc_atomic_load_u64(&vgc_heap.heap_live)
-	if vgc_gate_nothing_since(vgc_burst_pace != 0, vgc_gate_since_alloc(), marked) {
+	if vgc_gate_nothing_since(vgc_burst_pace != 0, vgc_gate_since_untold(vgc_gate_since_alloc()), marked) {
 		return false // cx-core-code#273 P5 r3 (b): nothing to reclaim since the last cycle — carve
 	}
 	// the growth since the last cycle is measured over the answer bytes told (gc_answer_bytes)
@@ -6851,7 +6860,7 @@ fn vgc_frag_gate_defers(nbytes usize) bool {
 	marked := C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
 	live := C.vgc_atomic_load_u64(&vgc_heap.heap_live)
 	goal := C.vgc_atomic_load_u64(&vgc_heap.next_gc)
-	if vgc_gate_nothing_since(vgc_burst_pace != 0, vgc_gate_since_alloc(), marked) {
+	if vgc_gate_nothing_since(vgc_burst_pace != 0, vgc_gate_since_untold(vgc_gate_since_alloc()), marked) {
 		return false // cx-core-code#273 P5 r4 (b): nothing to reclaim since the last cycle — carve
 	}
 	// the growth since the last cycle is measured over the answer bytes told (gc_answer_bytes)
