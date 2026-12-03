@@ -6368,7 +6368,13 @@ fn vgc_update_trigger() {
 	}
 	vgc_pace_cur_since = since_alloc
 	vgc_pace_cur_prev = vgc_grow_gate_prev_marked
-	vgc_burst = vgc_heap.gc_cycle > 0 && vgc_burst_next(vgc_burst_pace != 0, burst_cheap,
+	// cx-core-code#273 P5 r4 (iii): one allocating thread keeps today's goals — a one-thread
+	// program's burst is its own peak (cx-private#2052). The counts and the registered threads,
+	// not the pacer's one-thread state (its exit waits out stops: the first cycle of a 16-thread
+	// burst after a one-thread build still reads one) (vgc_burst_several)
+	vgc_burst = vgc_heap.gc_cycle > 0 && vgc_burst_several(nt, vgc_acct_threads, pprev,
+		int(C.vgc_atomic_load_u32(&vgc_heap.live_threads)))
+		&& vgc_burst_next(vgc_burst_pace != 0, burst_cheap,
 		vgc_own_forced, vgc_grow_gate_prev_marked, since_alloc, marked)
 	if vgc_burst_trace != 0 {
 		// the burst predicate's readings, one line a cycle (VGC_BURST_TRACE=1; an instrument)
