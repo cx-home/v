@@ -554,6 +554,15 @@ fn (mut g Gen) spawn_and_go_expr(node ast.SpawnExpr, mode SpawnGoMode) {
 			} else {
 				g.gowrappers.writeln('\tbuiltin___v_free(arg);')
 			}
+			// vgc (https://github.com/cx-home/cx-platform-store/issues/99): the
+			// thread's function has returned, its result is pinned and its
+			// argument released — from here to its exit it holds no root. The
+			// exit path's frames lie over the dead frames of its work, and the
+			// collector scanned them: the first collection after a merge worker
+			// set its done flag kept the worker's dropped graph (~60 MB).
+			if !g.pref.prealloc && g.pref.gc_mode == .vgc {
+				g.gowrappers.writeln('\tbuiltin__vgc_thread_finish();')
+			}
 		}
 		if g.pref.os != .windows && wrapper_return_type != ast.void_type {
 			g.gowrappers.writeln('\treturn ret_ptr;')
