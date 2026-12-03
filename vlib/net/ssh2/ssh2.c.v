@@ -385,7 +385,7 @@ pub fn (mut s Session) auth_password(user string, password string) ! {
 pub fn (mut s Session) auth_public_key(user string, private_pem string, passphrase string) ! {
 	// The mbedTLS backend derives the public half from the private key for
 	// RSA only; for ECDSA the public key line is handed in beside it.
-	public_line := ec_public_line(private_pem, passphrase) or { '' }
+	public_line := public_key_line(private_pem, passphrase) or { '' }
 	pub_ptr := if public_line == '' { &char(unsafe { nil }) } else { &char(public_line.str) }
 	rc := C.libssh2_userauth_publickey_frommemory(s.ptr, &char(user.str), usize(user.len), pub_ptr,
 		usize(public_line.len), &char(private_pem.str), usize(private_pem.len),
@@ -416,10 +416,13 @@ fn ssh2_rng(_ voidptr, buf &u8, n usize) int {
 	return 0
 }
 
-// ec_public_line — the OpenSSH public key line ("ecdsa-sha2-nistp256
+// public_key_line — the OpenSSH public key line ("ecdsa-sha2-nistp256
 // <base64 blob>") of an ECDSA private key in PEM, or an error for any other
-// key type (RSA's public half libssh2 derives itself).
-fn ec_public_line(private_pem string, passphrase string) !string {
+// key type (RSA's public half libssh2 derives itself). Public for a caller
+// that logs in through libssh2's fromfile route, where the mbedTLS backend
+// derives a public half for RSA only
+// (https://github.com/cx-home/v/issues/109).
+pub fn public_key_line(private_pem string, passphrase string) !string {
 	mut pk := C.mbedtls_pk_context{}
 	C.mbedtls_pk_init(&pk)
 	defer {
