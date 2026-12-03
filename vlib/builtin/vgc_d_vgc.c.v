@@ -6809,6 +6809,16 @@ fn vgc_burst_gate_down(burst bool, lns u64, marked u64) bool {
 	return burst && lns * 2 >= marked
 }
 
+// vgc_burst_several answers P5 r4's (iii) (cx-core-code#273): a burst goal needs several
+// allocating threads. Large blocks bypass the caches' counts (a 16-thread burst of 2 MB
+// blocks reads 0 by the stamp, the 64 KB count and the window), so the registered threads
+// count too: more than two (a cx run holds two: the program's thread waits on the
+// evaluation thread, cx-core-code#268), or any count over one — this cycle's stamp (nt),
+// its threads over 64 KB (acct), the window's last several reading (prev).
+fn vgc_burst_several(nt int, acct int, prev int, live int) bool {
+	return live > 2 || nt > 1 || acct > 1 || prev > 1
+}
+
 // vgc_gate_since_alloc reads the bytes allocated since the last collection ended:
 // the flushed total and every cache's unflushed delta (as vgc_cm_born_ok does).
 // Called with vgc_heap.lock held.
@@ -6973,6 +6983,9 @@ fn vgc_frag_gate_defers(nbytes usize) bool {
 	marked := C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
 	live := C.vgc_atomic_load_u64(&vgc_heap.heap_live)
 	goal := C.vgc_atomic_load_u64(&vgc_heap.next_gc)
+	if vgc_gate_nothing_since(vgc_burst_pace != 0, vgc_gate_since_alloc(), marked) {
+		return false // cx-core-code#273 P5 r4 (b): nothing to reclaim since the last cycle — carve
+	}
 	if vgc_gate_early_while_growing(marked, live, goal) {
 		return false
 	}
