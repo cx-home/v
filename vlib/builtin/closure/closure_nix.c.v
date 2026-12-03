@@ -210,6 +210,8 @@ fn closure_pin_c_slow(f voidptr) {
 }
 
 __global g_closure_reclaim_at = usize(0)
+// the collector result (vgc_closure_results) the last reclaim walk read
+__global g_closure_walk_result = u64(0)
 
 // closure_region_reclaim (cx-home/v#105 part 2; closure mutex held): before a
 // new page pair is carved, every slot whose context the collector has freed
@@ -224,11 +226,23 @@ __global g_closure_reclaim_at = usize(0)
 // metadata word. A walk that finds less than a quarter of the slots free puts
 // the next walk off until the range has grown by half, so the walks stay
 // linear in the closures created.
+// cx-home/v#106 P1: a walk is made only when a collection has finished since
+// the last one (vgc_closure_results moved). Without a new result a walk can
+// free nothing new; it found under a quarter free and climbed the back-off a
+// rung for good (page pairs 140 / 210 / 315 / 473), and the range settled on
+// the first rung at or above the closures made per collection. Now no result:
+// no walk, the carve goes ahead and g_closure_reclaim_at stays; the back-off is
+// for a walk that had a new result and still freed under a quarter.
 fn closure_region_reclaim() int {
 	$if vgc_closure_owned ? {
 		if g_closure_region_used == 0 || g_closure_region_used < g_closure_reclaim_at {
 			return 0
 		}
+		result := vgc_closure_results()
+		if result == g_closure_walk_result {
+			return 0
+		}
+		g_closure_walk_result = result
 		page := usize(g_closure.v_page_size)
 		per := page / usize(closure_size)
 		mut seen := 0
