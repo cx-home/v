@@ -1945,6 +1945,19 @@ pub fn vgc_gate_since_selftest() u32 {
 	if rc == 0 && !vgc_frag_gate_defers(4096) {
 		rc = 7
 	}
+	// P6 (gc_answer_bytes): 90 MB allocated since the cycle, 80 MB of it an answer told — the
+	// frag gate's since is 10 MB, under a quarter of the 100 MB marked: no deferral (the goal
+	// lifted by the told bytes, 280 MB); the same 90 MB with nothing told defers (case 5)
+	s_told := C.vgc_atomic_load_u64(&vgc_answer_told)
+	vgc_burst_pace = 1
+	vgc_frag_gate_fired = false
+	vgc_heap.total_alloc_at_gc = if now > 90 * mb { now - 90 * mb } else { u64(0) }
+	C.vgc_atomic_store_u64(&vgc_answer_told, 80 * mb)
+	C.vgc_atomic_store_u64(&vgc_heap.next_gc, 280 * mb)
+	if rc == 0 && vgc_frag_gate_defers(4096) {
+		rc = 9
+	}
+	C.vgc_atomic_store_u64(&vgc_answer_told, s_told)
 	vgc_test_frag_covers = false
 	vgc_frag_gate_on = s_fon
 	vgc_frag_gate_fired = s_ffired
