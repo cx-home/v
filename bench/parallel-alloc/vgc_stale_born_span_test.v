@@ -31,6 +31,12 @@
 // (-d vgc_cm_verify) keeps it sound — a newborn filled with the only pointer
 // to an old object, in a born-only span, keeps it: 0 missed, 0 torn, x3.
 //
+// S3: at the termination re-scan a dirty (or born) non-permanent span scans
+// only its marked objects: arm C (keepers in the spans of a dropped list,
+// stored into through every middle: barrier-dirtied spans) reads 0 of 5
+// rounds over the base + 4 MB; the re-scan scanned the dead list's nodes as
+// roots and kept the list for every collection the stores overlapped.
+//
 // Run: ./v -gc e -cc cc test bench/parallel-alloc/vgc_stale_born_span_test.v
 module main
 
@@ -44,6 +50,7 @@ struct Round {
 	second u64
 	spans  u64
 	objs   u64
+	tobjs  u64
 	line   string
 }
 
@@ -76,6 +83,7 @@ fn run(exe string, arm string) []Round {
 			second: field(line, 'second')
 			spans:  field(line, 'stop1_spans')
 			objs:   field(line, 'stop1_objs')
+			tobjs:  field(line, 'term_objs')
 			line:   line
 		}
 	}
@@ -117,6 +125,28 @@ fn test_the_real_window_keeps_no_dead_graph() {
 	eprintln('arm B: ${flagged} of the rounds over the bar had a flagged span at the first stop')
 	eprintln('arm B: ${over} of ${rs.len} rounds over the base + ${slack_mb} MB')
 	assert over == 0, 'arm B: ${over} of ${rs.len} rounds kept the dropped list for a collection'
+}
+
+fn test_a_dirty_span_keeps_no_dead_graph() {
+	exe := build()
+	defer {
+		os.rm(exe) or {}
+	}
+	rs := run(exe, 'C')
+	assert rs.len == 5
+	mut over := 0
+	mut rescanned := 0
+	for r in rs {
+		if r.first > r.base + slack_mb {
+			over++
+			if r.tobjs > 0 {
+				rescanned++
+			}
+		}
+	}
+	eprintln('arm C: ${rescanned} of the rounds over the bar had termination re-scan objects')
+	eprintln('arm C: ${over} of ${rs.len} rounds over the base + ${slack_mb} MB')
+	assert over == 0, 'arm C: ${over} of ${rs.len} rounds kept the dropped list through a dirty span'
 }
 
 fn test_a_newborn_holding_the_only_pointer_keeps_its_referent() {
