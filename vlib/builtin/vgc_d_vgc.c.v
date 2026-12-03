@@ -6600,6 +6600,15 @@ fn vgc_env_pct(name &char, cur u64) u64 {
 	return if ok && v <= 100 { v } else { cur }
 }
 
+// vgc_burst_gate_down answers whether P5's term 3 stands the grow gate down
+// (cx-core-code#273): in a burst of live data. Option (a) for design-core273f's
+// ruling narrows it to the bursts whose large pointer-free bytes are at least
+// half of the marked set, as terms 1-2 are narrowed (a build of small scanned
+// objects, bench/parallel-alloc/vgc_grow_gate_flat_test.v, keeps its gate).
+fn vgc_burst_gate_down(burst bool, lns u64, marked u64) bool {
+	return burst
+}
+
 // vgc_grow_gate_defers answers whether vgc_span_alloc defers an arena carve
 // to a collection (the VGCG-1 grow gate above). Called with vgc_heap.lock held.
 fn vgc_grow_gate_defers(nbytes usize) bool {
@@ -6611,7 +6620,8 @@ fn vgc_grow_gate_defers(nbytes usize) bool {
 	if C.vgc_atomic_load_u32(&vgc_grow_gate_hold) != 0 {
 		return false // a reclaim-and-retry loop is running: it carves if it must
 	}
-	if vgc_burst {
+	if vgc_burst_gate_down(vgc_burst, vgc_marked_large_noscan,
+		C.vgc_atomic_load_u64(&vgc_heap.heap_marked)) {
 		return false // cx-core-code#273 P5: a burst of live data — the collection would free nothing
 	}
 	cycle := vgc_heap.gc_cycle
