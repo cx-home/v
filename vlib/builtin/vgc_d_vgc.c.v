@@ -2595,6 +2595,9 @@ __global vgc_frag_gate_on = u64(1)
 __global vgc_frag_gate_late_pct = u64(0)
 __global vgc_frag_gate_cycle = u64(0)
 __global vgc_frag_gate_fired = false
+// vgc_test_frag_covers is a selftest's hook (vgc_frag_told_selftest): the pool covers every
+// request, as a fragmented pool of the request's pages does. Never set outside a selftest.
+__global vgc_test_frag_covers = false
 __global vgc_defrag_pending = u32(0)
 // atomic: a gate deferred a carve; the next sweep defragments
 // ── IDLE-RUN COALESCE (cx-home/v#14) ───────────────────────────────────────
@@ -6683,6 +6686,9 @@ fn vgc_gate_early_while_growing(marked u64, base u64, live u64, goal u64) bool {
 // twice `nbytes` and an eighth of an arena: enough free pages that a
 // defragmenting collection may serve the request from the arenas carved.
 fn vgc_frag_pool_covers(nbytes usize) bool {
+	if vgc_test_frag_covers {
+		return true // vgc_frag_told_selftest: a fragmented pool that covers the request
+	}
 	pooled := C.vgc_atomic_load_u64(&vgc_heap.pool_bytes) +
 		C.vgc_atomic_load_u64(&vgc_heap.pool_trimmed_bytes)
 	return pooled >= u64(nbytes) * 2 && pooled >= u64(vgc_arena_size / 8)
@@ -6715,8 +6721,8 @@ fn vgc_gate_affordable(marked u64, live u64, goal u64) bool {
 
 // vgc_frag_gate_defers answers whether vgc_span_alloc defers a new-arena
 // carve of `nbytes` to a defragmenting collection (the #1892 frag gate above).
-// Called with vgc_heap.lock held.
-fn vgc_frag_gate_defers(nbytes usize) bool {
+// `noscan`: the request is a pointer-free object's. Called with vgc_heap.lock held.
+fn vgc_frag_gate_defers(nbytes usize, noscan bool) bool {
 	if vgc_frag_gate_on == 0 || vgc_heap.narenas == 0
 		|| C.vgc_atomic_load_u32(&vgc_heap.gc_enabled) == 0
 		|| C.vgc_atomic_load_u32(&vgc_heap.gc_phase) != vgc_phase_off {
@@ -7094,25 +7100,26 @@ fn vgc_arena_ceiling() int {
 }
 
 fn vgc_span_alloc(npages u32) &VGC_Span {
-	return vgc_span_alloc_floor(npages, 0)
+	return vgc_span_alloc_floor(npages, 0, false)
 }
 
 // vgc_span_alloc_floor is vgc_span_alloc for a request rounded up from floor
 // pages (cx-home/v#58, vgc_large_round; floor 0 = not rounded): the rounded
 // size is looked for first, in the pool and then the arena tails, and when
 // neither serves it the exact size is looked for the same way before an
-// arena is carved — the rounding never costs an arena.
-fn vgc_span_alloc_floor(npages u32, floor u32) &VGC_Span {
+// arena is carved — the rounding never costs an arena. `noscan`: the request is
+// a pointer-free object's (the frag gate reads it, vgc_frag_gate_defers).
+fn vgc_span_alloc_floor(npages u32, floor u32, noscan bool) &VGC_Span {
 	// Each wait lets one collection's sweep refill the pool; collections can run
 	// back to back (an explicit gc_collect loop on a 2-vCPU box), so a few waits
 	// are allowed before the carve goes ahead regardless.
 	for _ in 0 .. 4 {
-		span, waited := vgc_span_alloc_once(npages, floor, true)
+		span, waited := vgc_span_alloc_once(npages, floor, true, noscan)
 		if !waited {
 			return span
 		}
 	}
-	last, _ := vgc_span_alloc_once(npages, floor, false)
+	last, _ := vgc_span_alloc_once(npages, floor, false, noscan)
 	return last
 }
 
@@ -7222,7 +7229,7 @@ fn vgc_gctrace_carve_emit(npages u32, new_arena int, arena_idx int, kinds VGC_Po
 
 // vgc_span_alloc_once answers the span, and whether it returned nil because it
 // waited for a collection in flight instead of carving (may_wait only).
-fn vgc_span_alloc_once(npages_in u32, floor u32, may_wait bool) (&VGC_Span, bool) {
+fn vgc_span_alloc_once(npages_in u32, floor u32, may_wait bool, noscan bool) (&VGC_Span, bool) {
 	mut npages := npages_in
 	mut kinds := VGC_PoolKinds{} // VGC_GCTRACE=3: the pool by kind at the carve (zeros: the first tail served it)
 	// cx-home/v#58: the request's arena kind, by the size asked for (the
@@ -7421,7 +7428,7 @@ fn vgc_span_alloc_once(npages_in u32, floor u32, may_wait bool) (&VGC_Span, bool
 			C.vgc_mutex_unlock(&vgc_heap.lock)
 			return unsafe { nil }, false
 		}
-		if vgc_frag_gate_defers(nbytes) {
+		if vgc_frag_gate_defers(nbytes, noscan) {
 			C.vgc_mutex_unlock(&vgc_heap.lock)
 			return unsafe { nil }, false
 		}
@@ -9177,7 +9184,7 @@ fn vgc_alloc_large(n usize, noscan bool, zero_fill bool) voidptr {
 		vgc_large_round(exact)
 	}
 	vgc_large_demand_note(npages)
-	mut span := vgc_span_alloc_floor(npages, exact)
+	mut span := vgc_span_alloc_floor(npages, exact, noscan)
 	if span == unsafe { nil } {
 		// Reclaim + retry before OOM (see vgc_collect_and_retry_span).
 		// MUST mirror vgc_collect_and_retry_span: after force_collect, WAIT for any
@@ -9197,7 +9204,7 @@ fn vgc_alloc_large(n usize, noscan bool, zero_fill bool) voidptr {
 			for C.vgc_atomic_load_u32(&vgc_heap.gc_phase) != vgc_phase_off {
 				C.vgc_atomic_fence()
 			}
-			span = vgc_span_alloc_floor(npages, exact)
+			span = vgc_span_alloc_floor(npages, exact, noscan)
 			if span != unsafe { nil } {
 				break
 			}

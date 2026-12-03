@@ -1927,3 +1927,86 @@ pub fn vgc_span_init_zero_selftest() int {
 	_ = probe
 	return left
 }
+
+// vgc_frag_told_selftest checks P6 r3's told-only frag rule (https://github.com/cx-home/cx-core-code/issues/309
+// DESIGN-309 4 (c), T3): while answer bytes the engine told (gc_answer_bytes) are still
+// outstanding, a frag-gate deferral for a pointer-free request that fits in them carves instead
+// of collecting; a program that told nothing keeps the frag gate (cx-home/v#12, cx-private#1892).
+// It drives vgc_frag_gate_defers on a synthetic heap reading under the heap lock: the last cycle
+// marked 100 MB (not growing), goal 200 MB, 190 MB live, a pool that covers every request (the
+// hook), the rate bound off. `tell`: false runs the untold arm alone on the bytes told now (none,
+// after a collection); true expects none told at entry, tells 32 MB and runs every case. The told
+// bytes stay told until the caller's next collection. 0 = every case as the rule says.
+pub fn vgc_frag_told_selftest(tell bool) u32 {
+	mb := u64(1024 * 1024)
+	if tell && C.vgc_atomic_load_u64(&vgc_answer_told) != 0 {
+		return 10
+	}
+	C.vgc_mutex_lock(&vgc_heap.lock)
+	s_marked := C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
+	s_live := C.vgc_atomic_load_u64(&vgc_heap.heap_live)
+	s_goal := C.vgc_atomic_load_u64(&vgc_heap.next_gc)
+	s_prev := vgc_grow_gate_prev_marked
+	s_rate := vgc_grow_gate_rate_pct
+	s_fon := vgc_frag_gate_on
+	s_ffired := vgc_frag_gate_fired
+	s_fcycle := vgc_frag_gate_cycle
+	s_flate := vgc_frag_gate_late_pct
+	s_pending := C.vgc_atomic_load_u32(&vgc_defrag_pending)
+	C.vgc_atomic_store_u64(&vgc_heap.heap_marked, 100 * mb)
+	C.vgc_atomic_store_u64(&vgc_heap.next_gc, 200 * mb)
+	C.vgc_atomic_store_u64(&vgc_heap.heap_live, 190 * mb)
+	vgc_grow_gate_prev_marked = 100 * mb
+	vgc_grow_gate_rate_pct = 100
+	vgc_test_frag_covers = true
+	vgc_frag_gate_on = 1
+	vgc_frag_gate_late_pct = 0
+	mut rc := u32(0)
+	// (control) nothing told: a pointer-free 4 MB request is deferred to the frag gate's
+	// collection, as on V main (the pin of cx-home/v#12)
+	vgc_frag_gate_fired = false
+	if !vgc_frag_gate_defers(usize(4 * mb), true) {
+		rc = 1
+	}
+	if tell && rc == 0 {
+		vgc_tell_answer(32 * mb)
+		// (rule) 32 MB told, a pointer-free 4 MB request: it fits in the told bytes — carve
+		vgc_frag_gate_fired = false
+		if vgc_frag_gate_defers(usize(4 * mb), true) {
+			rc = 2
+		}
+		// a request with pointers: the frag gate as on V main
+		vgc_frag_gate_fired = false
+		if rc == 0 && !vgc_frag_gate_defers(usize(4 * mb), false) {
+			rc = 3
+		}
+		// a pointer-free request past the 28 MB still outstanding: the frag gate as on V main
+		vgc_frag_gate_fired = false
+		if rc == 0 && !vgc_frag_gate_defers(usize(29 * mb), true) {
+			rc = 4
+		}
+		// the carves spend the told bytes: 28 MB fits (all that is left) ...
+		vgc_frag_gate_fired = false
+		if rc == 0 && vgc_frag_gate_defers(usize(28 * mb), true) {
+			rc = 5
+		}
+		// ... and then nothing does: the skipped merge is bounded by the told bytes
+		vgc_frag_gate_fired = false
+		if rc == 0 && !vgc_frag_gate_defers(usize(16 * 1024), true) {
+			rc = 6
+		}
+	}
+	vgc_test_frag_covers = false
+	vgc_frag_gate_on = s_fon
+	vgc_frag_gate_fired = s_ffired
+	vgc_frag_gate_cycle = s_fcycle
+	vgc_frag_gate_late_pct = s_flate
+	C.vgc_atomic_store_u32(&vgc_defrag_pending, s_pending)
+	C.vgc_atomic_store_u64(&vgc_heap.heap_marked, s_marked)
+	C.vgc_atomic_store_u64(&vgc_heap.heap_live, s_live)
+	C.vgc_atomic_store_u64(&vgc_heap.next_gc, s_goal)
+	vgc_grow_gate_prev_marked = s_prev
+	vgc_grow_gate_rate_pct = s_rate
+	C.vgc_mutex_unlock(&vgc_heap.lock)
+	return rc
+}
