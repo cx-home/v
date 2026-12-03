@@ -28,8 +28,9 @@
 //        Nodes of garbage and returns. The main thread, on the signal, collects
 //        24 times (first= the most live MB of them, term_spans= / term_objs=
 //        that collection's termination re-scan of non-permanent spans,
-//        vgc_cm_term_rescan), sets the stop word, joins, and collects twice
-//        with the keepers still held (the base); 5 rounds.
+//        vgc_cm_term_rescan; term_max= the most objects any of the 24
+//        termination re-scans scanned), sets the stop word, joins, and
+//        collects twice with the keepers still held (the base); 5 rounds.
 //
 // Prints one 'ROUND <arm> <k> base=<MB> first=<MB> second=<MB> stop1_spans=
 // stop1_objs=' line a round (stop1_*: the first collection's first-stop
@@ -243,7 +244,7 @@ fn baseline() u64 {
 // round_b answers the list's length, the first collection's live MB and its
 // first-stop re-scan, and the live MB after the worker left (two collections)
 @[noinline]
-fn round_b() (int, u64, u64, u64, int, u64) {
+fn round_b() (int, u64, u64, u64, u64, int, u64) {
 	mut j := &Job{}
 	t := spawn work(mut j)
 	for stdatomic.load_u64(&j.dropped) == 0 {
@@ -251,9 +252,10 @@ fn round_b() (int, u64, u64, u64, int, u64) {
 	gc_collect()
 	first := live_mb()
 	s1, o1 := vgc_cm_stop1_rescan()
+	_, to := vgc_cm_term_rescan()
 	stdatomic.store_u64(&j.stop, 1)
 	t.wait()
-	return j.n, first, s1, o1, j.added, baseline()
+	return j.n, first, s1, o1, to, j.added, baseline()
 }
 
 // round_c answers the list's length, the keepers, the store passes, the
@@ -261,7 +263,7 @@ fn round_b() (int, u64, u64, u64, int, u64) {
 // that collection's termination re-scan (non-permanent spans, objects), and
 // the live MB after the worker left (two collections, the keepers still held)
 @[noinline]
-fn round_c() (int, int, u64, u64, u64, u64, u64) {
+fn round_c() (int, int, u64, u64, u64, u64, u64, u64) {
 	mut j := &JobC{}
 	t := spawn work_c(mut j)
 	for stdatomic.load_u64(&j.dropped) == 0 {
@@ -269,6 +271,7 @@ fn round_c() (int, int, u64, u64, u64, u64, u64) {
 	mut most := u64(0)
 	mut ts := u64(0)
 	mut to := u64(0)
+	mut tmax := u64(0)
 	for _ in 0 .. 24 {
 		gc_collect()
 		mb := live_mb()
@@ -276,11 +279,14 @@ fn round_c() (int, int, u64, u64, u64, u64, u64) {
 		if mb > most {
 			most, ts, to = mb, s, o
 		}
+		if o > tmax {
+			tmax = o
+		}
 	}
 	stdatomic.store_u64(&j.stop, 1)
 	t.wait()
 	base := baseline()
-	return j.n, j.keep.len, j.passes, most, ts, to, base
+	return j.n, j.keep.len, j.passes, most, ts, to, tmax, base
 }
 
 fn main() {
@@ -292,14 +298,14 @@ fn main() {
 	for k in 0 .. rounds {
 		if arm == 'C' {
 			before := baseline()
-			n, kept, passes, most, ts, to, after := round_c()
-			println('ROUND C ${k} n=${n} keep=${kept} passes=${passes} before=${before} base=${after} first=${most} second=${after} term_spans=${ts} term_objs=${to}')
+			n, kept, passes, most, ts, to, tmax, after := round_c()
+			println('ROUND C ${k} n=${n} keep=${kept} passes=${passes} before=${before} base=${after} first=${most} second=${after} term_spans=${ts} term_objs=${to} term_max=${tmax}')
 			continue
 		}
 		if arm == 'B' {
 			before := baseline()
-			n, first, s1, o1, added, after := round_b()
-			println('ROUND B ${k} n=${n} added=${added} before=${before} base=${after} first=${first} second=${after} stop1_spans=${s1} stop1_objs=${o1}')
+			n, first, s1, o1, to, added, after := round_b()
+			println('ROUND B ${k} n=${n} added=${added} before=${before} base=${after} first=${first} second=${after} stop1_spans=${s1} stop1_objs=${o1} term_objs=${to}')
 			continue
 		}
 		base := baseline()
