@@ -2522,12 +2522,38 @@ fn vgc_goal_floor_extra(extra u64, marked u64, floor u64) u64 {
 // cycle's trigger update clears them (vgc_update_trigger), so the lift lasts one cycle.
 __global vgc_answer_told = u64(0)
 
-// vgc_tell_answer adds `n` told bytes and answers the bytes told since the last cycle.
+// vgc_tell_answer adds `n` told bytes, lifts the goal by them and answers the bytes told since
+// the last cycle. The lift stays under the soft heap limit and 7/8 of the arena capacity (the
+// pacer's clamps, vgc_update_trigger) and never lowers a goal already over them; two tellers at
+// once may each read the same room and pass the clamp by one answer at most.
 fn vgc_tell_answer(n u64) u64 {
 	if n == 0 {
 		return C.vgc_atomic_load_u64(&vgc_answer_told)
 	}
-	return C.vgc_atomic_add_u64(&vgc_answer_told, n)
+	told := C.vgc_atomic_add_u64(&vgc_answer_told, n)
+	goal := C.vgc_atomic_load_u64(&vgc_heap.next_gc)
+	mut cap := vgc_heap_soft_limit
+	phys_cap := u64(vgc_max_arenas_eff) * u64(vgc_arena_size)
+	if phys_cap > 0 && phys_cap - phys_cap / 8 < cap {
+		cap = phys_cap - phys_cap / 8
+	}
+	if goal < cap {
+		mut lift := n
+		if lift > cap - goal {
+			lift = cap - goal
+		}
+		C.vgc_atomic_add_u64(&vgc_heap.next_gc, lift)
+	}
+	return told
+}
+
+// vgc_gate_base answers the marked set the arena gates measure the growth since the last cycle
+// from: the marked bytes plus the answer bytes told since (gc_answer_bytes), at most `live` —
+// an answer told is not growth that a collection could free.
+@[inline]
+fn vgc_gate_base(marked u64, live u64) u64 {
+	base := marked + C.vgc_atomic_load_u64(&vgc_answer_told)
+	return if base > live { live } else { base }
 }
 
 // vgc_answer_bytes_selftest answers the goal, the live bytes and the marked set
@@ -6704,18 +6730,20 @@ fn vgc_grow_gate_defers(nbytes usize) bool {
 	if vgc_gate_nothing_since(vgc_burst_pace != 0, vgc_gate_since_alloc(), marked) {
 		return false // cx-core-code#273 P5 r3 (b): nothing to reclaim since the last cycle — carve
 	}
+	// the growth since the last cycle is measured over the answer bytes told (gc_answer_bytes)
+	base := vgc_gate_base(marked, live)
 	// a goal clamped toward the marked set (the soft limit, the arena
 	// ceiling) leaves a growth budget under half the live set: no gate there
-	if goal <= marked || live <= marked || (goal - marked) * 2 < marked {
+	if goal <= base || live <= base || (goal - base) * 2 < marked {
 		return false
 	}
-	if vgc_gate_early_while_growing(marked, live, goal) {
+	if vgc_gate_early_while_growing(marked, base, live, goal) {
 		return false
 	}
-	if (live - marked) * 100 < (goal - marked) * vgc_grow_gate_pct {
+	if (live - base) * 100 < (goal - base) * vgc_grow_gate_pct {
 		return false
 	}
-	if !vgc_gate_affordable(marked, live, goal) {
+	if !vgc_gate_affordable(base, live, goal) {
 		return false // cx-private#1916: the rate bound (vgc_grow_gate_credit)
 	}
 	vgc_grow_gate_fired = true
@@ -6735,24 +6763,26 @@ fn vgc_grow_gate_defers(nbytes usize) bool {
 // vgc_gate_early_while_growing answers whether a gate collection now would
 // come early in a cycle whose live set still grows (or that no collection has
 // measured yet): it would mark a set that is mostly live, so a gate probes
-// only at the cycle's last carve (cx-home/v#7 above). Both gates ask it — the
+// only at the cycle's last carve (cx-home/v#7 above; `base`: the marked set
+// plus the answer bytes told, vgc_gate_base; the growth test reads `marked`).
+// Both gates ask it — the
 // frag gate too (cx-private #1914: `cx fmt` on a 1.4 MB document fired it
 // right after the collection that marked its growing 264 MB tree, marked
 // 257 MB again for nothing, and the cycle phase it shifted landed the next
 // collection on the formatter's 349 MB live peak, so the pacer's goal went to
 // 698 MB: peak RSS 616 -> 768 MB, wall 1.22 -> 1.45 s). Expects goal > marked
 // and live > marked (the grow gate's first test); otherwise it answers true.
-fn vgc_gate_early_while_growing(marked u64, live u64, goal u64) bool {
+fn vgc_gate_early_while_growing(marked u64, base u64, live u64, goal u64) bool {
 	prev := vgc_grow_gate_prev_marked
 	growing := prev == 0 || marked * 100 > prev * (100 + vgc_grow_gate_growth_pct)
 	if !growing {
 		return false
 	}
-	if goal <= marked || live <= marked || vgc_grow_gate_growing_pct == 0 {
+	if goal <= base || live <= base || vgc_grow_gate_growing_pct == 0 {
 		return true
 	}
 	return live + u64(vgc_arena_size) <= goal
-		|| (live - marked) * 100 < (goal - marked) * vgc_grow_gate_growing_pct
+		|| (live - base) * 100 < (goal - base) * vgc_grow_gate_growing_pct
 }
 
 // vgc_frag_pool_covers answers whether the pool (hot + trimmed) holds at least
@@ -6824,14 +6854,16 @@ fn vgc_frag_gate_defers(nbytes usize) bool {
 	if vgc_gate_nothing_since(vgc_burst_pace != 0, vgc_gate_since_alloc(), marked) {
 		return false // cx-core-code#273 P5 r4 (b): nothing to reclaim since the last cycle — carve
 	}
-	if vgc_gate_early_while_growing(marked, live, goal) {
+	// the growth since the last cycle is measured over the answer bytes told (gc_answer_bytes)
+	base := vgc_gate_base(marked, live)
+	if vgc_gate_early_while_growing(marked, base, live, goal) {
 		return false
 	}
-	if vgc_frag_gate_late_pct > 0 && (goal <= marked || live <= marked
-		|| (live - marked) * 100 < (goal - marked) * vgc_frag_gate_late_pct) {
+	if vgc_frag_gate_late_pct > 0 && (goal <= base || live <= base
+		|| (live - base) * 100 < (goal - base) * vgc_frag_gate_late_pct) {
 		return false
 	}
-	if !vgc_gate_affordable(marked, live, goal) {
+	if !vgc_gate_affordable(base, live, goal) {
 		return false // cx-private#1916: the rate bound (vgc_grow_gate_credit)
 	}
 	vgc_frag_gate_fired = true
