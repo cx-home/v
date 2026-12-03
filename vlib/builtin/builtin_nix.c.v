@@ -3,6 +3,11 @@
 // that can be found in the LICENSE file.
 module builtin
 
+// kill(): the SIGSEGV handler ends the process with kill(getpid(), sig) (builtin.c.v);
+// <sys/signal.h> declares signal() and SIGSEGV but not kill(), and only a vgc build
+// included <signal.h> through its own headers.
+#include <signal.h>
+
 @[markused]
 fn builtin_init() {
 	$if gcboehm ? {
