@@ -6372,6 +6372,16 @@ fn vgc_update_trigger() {
 	// https://github.com/cx-home/cx-core-code/issues/324): over the terms above, under the clamps below
 	extra = vgc_goal_floor_extra(extra, marked, vgc_goal_floor_bytes)
 	mut goal := marked + extra
+	// a program's flat budget in place of the terms above (gc_set_flat_budget_mb, vgc_flat_goal,
+	// https://github.com/cx-home/cx-platform-store/issues/99): the smaller of the last two marked
+	// sets + B; the clamps below stay, the minimum-progress budget for all but an early goal
+	flat := vgc_flat_budget_bytes
+	mut flat_early := false
+	if flat > 0 {
+		goal, flat_early = vgc_flat_goal(marked, vgc_flat_prev_marked, flat, vgc_flat_early)
+		vgc_flat_prev_marked = marked
+		vgc_flat_early = flat_early
+	}
 	// the grow gate's credit (cx-private#1916, vgc_d_vgc.c.v)
 	vgc_grow_gate_credit += vgc_grow_gate_rate_pct * 10
 	if vgc_grow_gate_credit > 2000 {
@@ -6384,7 +6394,7 @@ fn vgc_update_trigger() {
 		pm := vgc_grow_gate_probe_marked
 		pl := vgc_grow_gate_probe_live
 		pg := vgc_grow_gate_probe_goal
-		if pg > pl && pl > pm && marked > pm && (marked - pm) * 2 >= pl - pm {
+		if flat == 0 && pg > pl && pl > pm && marked > pm && (marked - pm) * 2 >= pl - pm {
 			goal += pg - pl
 		}
 	}
@@ -6433,12 +6443,12 @@ fn vgc_update_trigger() {
 	// budget, up to the live set itself (shift 4); a cycle under 1/8 of it halves it
 	// back; a goal under the limit again resets it.
 	vgc_limit_shift = vgc_limit_step(vgc_limit_shift, vgc_cpu_limit && goal < marked + marked / 16
-		&& !vgc_headroom_pinned, vgc_gate_last_pause, vgc_gate_last_interval, vgc_cpu_limit_div)
+		&& !vgc_headroom_pinned && !flat_early, vgc_gate_last_pause, vgc_gate_last_interval, vgc_cpu_limit_div)
 	mut min_budget := (marked / 16) << vgc_limit_shift
 	if min_budget < hr_min {
 		min_budget = hr_min
 	}
-	if goal < marked + min_budget {
+	if goal < marked + min_budget && !flat_early {
 		goal = marked + min_budget
 	}
 	// cx-home/v#56 step 2: a full cycle records its marked set and its goal —
