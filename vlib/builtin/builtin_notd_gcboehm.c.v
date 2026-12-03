@@ -71,7 +71,15 @@ pub fn gc_collect() {
 // end of a load whose scratch is dead (https://github.com/cx-home/cx-core-code/issues/309).
 // gc_collect() instead returns the whole pool to the OS. A NOP without vgc.
 pub fn gc_collect_keep() {
-	gc_collect() // RED stub: the pool goes back to the OS
+	$if vgc ? {
+		// as gc_collect: the collection's frames land on zeroed stack, cleared
+		// from this frame with no locals (cx-home/v#51, cx-home/v#102)
+		C.vgc_clear_caller_dead_stack()
+		// the frag gate's request: this cycle's sweep runs vgc_pool_defrag(0);
+		// no vgc_eager_trim_pending, so the trim keeps its aged, budgeted rule
+		C.vgc_atomic_store_u32(&vgc_defrag_pending, 1)
+		vgc_force_collect()
+	}
 }
 
 // gc_pin registers `p` as a GC root until a matching gc_unpin — the V analog of Go's
