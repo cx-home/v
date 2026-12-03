@@ -358,6 +358,13 @@ mut:
 	// free_spans recycle list (a span is on at most one at a time).
 	next &VGC_Span = unsafe { nil }
 	prev &VGC_Span = unsafe { nil }
+	// cx-home/v#108: while pooled, the span is also linked among the pooled spans
+	// of its own arena kind on its list (vgc_pool_kind_head / vgc_pool_over_head),
+	// so a request finds a span of its kind without stepping over the others.
+	// pkind is the kind noted at the push (vgc_pool_kind_note).
+	knext &VGC_Span = unsafe { nil }
+	kprev &VGC_Span = unsafe { nil }
+	pkind u8
 	// Which central list this span is currently linked on: 0=none, 1=partial, 2=full.
 	// The sweep MUST unlink a span from its central list before recycling it via
 	// vgc_put_free_span (which reuses `next`); otherwise the central list's `next`
@@ -4175,6 +4182,97 @@ __global vgc_pool_kind_tally = [49158]u32{}
 __global vgc_pool_kind_bits = [774]u64{}
 __global vgc_pool_over_kind = [3]u32{}
 
+// cx-home/v#108: the pooled spans of each kind on each sized list (row kind * 2 +
+// cold, as the tallies) and on the oversized list, linked through knext / kprev:
+// heads, and tails (a span vgc_pool_push_aged files tailward of younger spans
+// goes to its kind's tail). The tallies say a list holds the kind; these find
+// the span. Before them vgc_pool_at walked the sized list from its head and the
+// oversized fit walked the whole oversized list, one arena lookup a span passed:
+// with the pool thin in small spans (store#99's 1M put-docs window, 18.8-20.4k
+// small spans) the main thread's refills spent 24-40 samples a run there.
+__global vgc_pool_kind_head = [49158]voidptr{}
+__global vgc_pool_kind_tail = [49158]voidptr{}
+__global vgc_pool_over_head = [3]voidptr{}
+
+// vgc_pool_kind_link files span at the head of its kind's list (slot ki of the
+// sized heads, or the oversized head of the kind when over).
+fn vgc_pool_kind_link(mut span VGC_Span, kind u8, over bool, ki int) {
+	unsafe {
+		me := &VGC_Span(voidptr(&span))
+		mut h := &VGC_Span(vgc_pool_kind_head[ki])
+		if over {
+			h = &VGC_Span(vgc_pool_over_head[kind])
+		}
+		span.kprev = nil
+		span.knext = h
+		if h != nil {
+			h.kprev = me
+		} else if !over {
+			vgc_pool_kind_tail[ki] = voidptr(me)
+		}
+		if over {
+			vgc_pool_over_head[kind] = voidptr(me)
+		} else {
+			vgc_pool_kind_head[ki] = voidptr(me)
+		}
+	}
+}
+
+// vgc_pool_kind_unlink takes span off its kind's list (a span not on it is left).
+fn vgc_pool_kind_unlink(mut span VGC_Span, kind u8, over bool, ki int) {
+	unsafe {
+		me := voidptr(&span)
+		mut head := vgc_pool_kind_head[ki]
+		if over {
+			head = vgc_pool_over_head[kind]
+		}
+		if span.kprev == nil && head != me {
+			return
+		}
+		if span.kprev != nil {
+			span.kprev.knext = span.knext
+		} else if over {
+			vgc_pool_over_head[kind] = voidptr(span.knext)
+		} else {
+			vgc_pool_kind_head[ki] = voidptr(span.knext)
+		}
+		if span.knext != nil {
+			span.knext.kprev = span.kprev
+		} else if !over {
+			vgc_pool_kind_tail[ki] = voidptr(span.kprev)
+		}
+		span.knext = nil
+		span.kprev = nil
+	}
+}
+
+// vgc_pool_kind_to_tail moves a hot sized span to its kind's tail (the span
+// vgc_pool_push_aged filed tailward of younger ones: the kind's list keeps the
+// young spans toward its head, as the sized list does).
+fn vgc_pool_kind_to_tail(mut span VGC_Span) {
+	kind := span.pkind
+	if kind > vgc_kind_small || span.decommitted || span.npages > u32(vgc_max_pooled_pages) {
+		return
+	}
+	ki := vgc_pool_kind_row(kind, false) * 8193 + int(span.npages)
+	me := unsafe { voidptr(&span) }
+	if vgc_pool_kind_tail[ki] == me {
+		return
+	}
+	vgc_pool_kind_unlink(mut span, kind, false, ki)
+	unsafe {
+		t := &VGC_Span(vgc_pool_kind_tail[ki])
+		span.knext = nil
+		span.kprev = t
+		if t != nil {
+			t.knext = &VGC_Span(me)
+		} else {
+			vgc_pool_kind_head[ki] = me
+		}
+		vgc_pool_kind_tail[ki] = me
+	}
+}
+
 @[inline]
 fn vgc_pool_kind_row(kind u8, cold bool) int {
 	return int(kind) * 2 + if cold { 1 } else { 0 }
@@ -4182,16 +4280,23 @@ fn vgc_pool_kind_row(kind u8, cold bool) int {
 
 // vgc_pool_kind_note adds d (+1 linked, -1 unlinked) to the tally of span's kind
 // on its list, and keeps the list's bit for that kind.
-fn vgc_pool_kind_note(span &VGC_Span, d int) {
+fn vgc_pool_kind_note(mut span VGC_Span, d int) {
 	kind := vgc_span_kind(span)
+	if d > 0 {
+		span.pkind = kind
+	}
 	if kind > vgc_kind_small {
 		return
 	}
 	if span.npages > u32(vgc_max_pooled_pages) {
 		if d > 0 {
 			vgc_pool_over_kind[kind]++
-		} else if vgc_pool_over_kind[kind] > 0 {
-			vgc_pool_over_kind[kind]--
+			vgc_pool_kind_link(mut span, kind, true, 0)
+		} else {
+			if vgc_pool_over_kind[kind] > 0 {
+				vgc_pool_over_kind[kind]--
+			}
+			vgc_pool_kind_unlink(mut span, kind, true, 0)
 		}
 		return
 	}
@@ -4200,6 +4305,11 @@ fn vgc_pool_kind_note(span &VGC_Span, d int) {
 	ti := row * 8193 + n
 	bi := row * 129 + (n >> 6)
 	bit := u64(1) << u64(n & 63)
+	if d > 0 {
+		vgc_pool_kind_link(mut span, kind, false, ti)
+	} else {
+		vgc_pool_kind_unlink(mut span, kind, false, ti)
+	}
 	if d > 0 {
 		vgc_pool_kind_tally[ti]++
 		vgc_pool_kind_bits[bi] |= bit
@@ -4294,7 +4404,7 @@ fn vgc_pool_push(mut span VGC_Span) {
 			vgc_pool_hot_bits[span.npages >> 6] |= u64(1) << u64(span.npages & 63)
 		}
 	}
-	vgc_pool_kind_note(span, 1)
+	vgc_pool_kind_note(mut span, 1)
 }
 
 // vgc_pool_push_aged pools a span that INHERITS a trim clock older than now —
@@ -4392,6 +4502,9 @@ fn vgc_pool_push_aged(mut span VGC_Span, gen u32) {
 		if young {
 			vgc_heap.free_spans_aged_mark[slot] = me
 		}
+		if !young {
+			vgc_pool_kind_to_tail(mut span)
+		}
 		// unlink from the head …
 		vgc_heap.free_spans[n] = span.next
 		span.next.prev = nil
@@ -4410,7 +4523,7 @@ fn vgc_pool_push_aged(mut span VGC_Span, gen u32) {
 // vgc_pool_unlink removes a pooled span from whichever free list holds it.
 // Same locking contract as vgc_pool_push.
 fn vgc_pool_unlink(mut span VGC_Span) {
-	vgc_pool_kind_note(span, -1)
+	vgc_pool_kind_note(mut span, -1)
 	sz := u64(span.npages) * u64(vgc_page_size)
 	if span.decommitted {
 		vgc_heap.pool_trimmed_bytes -= sz
@@ -4977,12 +5090,14 @@ fn vgc_pool_at(n u32, kind u8) &VGC_Span {
 	if kind > vgc_kind_small || n > u32(vgc_max_pooled_pages) {
 		return s
 	}
-	// cx-platform-store#55: a list holding no span of the kind is not walked
-	if vgc_pool_kind_has(n, kind, false) {
-		s = vgc_pool_first_of_kind(vgc_heap.free_spans[n], kind)
+	// cx-home/v#108: the head of the kind's own list — no span of another kind
+	// is looked at (cx-platform-store#55 skipped only lists holding none)
+	s = unsafe { &VGC_Span(vgc_pool_kind_head[vgc_pool_kind_row(kind, false) * 8193 + int(n)]) }
+	if s == unsafe { nil } {
+		s = unsafe { &VGC_Span(vgc_pool_kind_head[vgc_pool_kind_row(kind, true) * 8193 + int(n)]) }
 	}
-	if s == unsafe { nil } && vgc_pool_kind_has(n, kind, true) {
-		s = vgc_pool_first_of_kind(vgc_heap.free_spans_cold[n], kind)
+	if s != unsafe { nil } {
+		vgc_pool_kind_steps++
 	}
 	return s
 }
@@ -5318,11 +5433,19 @@ fn vgc_get_free_span_locked(npages u32, cap u32, kind u8) (&VGC_Span, bool) {
 // holds a span of the kind, cx-platform-store#55; each span looked at counts in
 // vgc_pool_kind_steps). Under free_spans_lock.
 fn vgc_pool_over_fit(npages u32, cap u32, kind u8) &VGC_Span {
-	mut o := if kind <= vgc_kind_small && vgc_pool_over_kind[kind] == 0 {
-		&VGC_Span(unsafe { nil })
-	} else {
-		vgc_heap.free_oversized
+	if kind <= vgc_kind_small {
+		// cx-home/v#108: the kind's own spans only
+		mut k := unsafe { &VGC_Span(vgc_pool_over_head[kind]) }
+		for k != unsafe { nil } {
+			vgc_pool_kind_steps++
+			if k.npages >= npages && (cap == 0 || k.npages <= cap || !k.large_born) {
+				return k
+			}
+			k = k.knext
+		}
+		return unsafe { nil }
 	}
+	mut o := vgc_heap.free_oversized
 	for o != unsafe { nil } {
 		vgc_pool_kind_steps++
 		if o.npages >= npages && (cap == 0 || o.npages <= cap || !o.large_born)

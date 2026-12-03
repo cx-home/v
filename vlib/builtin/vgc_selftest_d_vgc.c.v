@@ -1375,37 +1375,57 @@ pub fn vgc_pool_kind_thin_selftest(n int) (u32, u64, u64) {
 	return rc, sized_steps, over_steps
 }
 
-// the oversized list's per-kind state beyond vgc_pool_over_kind (none before cx-home/v#108's fix), saved,
-// cleared and restored by a selftest that files its own descriptors on the list
-fn vgc_pool_over_save() u8 {
-	return 0
+// the oversized list's per-kind heads (cx-home/v#108), saved, cleared and restored by a selftest that files
+// its own descriptors on the list
+fn vgc_pool_over_save() [3]voidptr {
+	mut k := [3]voidptr{}
+	for r in 0 .. 3 {
+		k[r] = vgc_pool_over_head[r]
+	}
+	return k
 }
 
 fn vgc_pool_over_clear() {
+	vgc_pool_over_restore([3]voidptr{})
 }
 
-fn vgc_pool_over_restore(k u8) {
+fn vgc_pool_over_restore(k [3]voidptr) {
+	for r in 0 .. 3 {
+		vgc_pool_over_head[r] = k[r]
+	}
 }
 
 // the pool's per-kind tallies of list np (vgc_pool_kind_tally), saved, cleared and restored by a selftest
 // that files its own descriptors on the list
-fn vgc_pool_kind_save(np u32) [6]u32 {
-	mut k := [6]u32{}
+// (and, cx-home/v#108, the kind lists' heads and tails)
+struct VGC_PoolKindSave {
+mut:
+	tally [6]u32
+	head  [6]voidptr
+	tail  [6]voidptr
+}
+
+fn vgc_pool_kind_save(np u32) VGC_PoolKindSave {
+	mut k := VGC_PoolKindSave{}
 	for r in 0 .. 6 {
-		k[r] = vgc_pool_kind_tally[r * 8193 + int(np)]
+		k.tally[r] = vgc_pool_kind_tally[r * 8193 + int(np)]
+		k.head[r] = vgc_pool_kind_head[r * 8193 + int(np)]
+		k.tail[r] = vgc_pool_kind_tail[r * 8193 + int(np)]
 	}
 	return k
 }
 
 fn vgc_pool_kind_clear(np u32) {
-	vgc_pool_kind_restore(np, [6]u32{})
+	vgc_pool_kind_restore(np, VGC_PoolKindSave{})
 }
 
-fn vgc_pool_kind_restore(np u32, k [6]u32) {
+fn vgc_pool_kind_restore(np u32, k VGC_PoolKindSave) {
 	bit := u64(1) << u64(np & 63)
 	for r in 0 .. 6 {
-		vgc_pool_kind_tally[r * 8193 + int(np)] = k[r]
-		if k[r] > 0 {
+		vgc_pool_kind_head[r * 8193 + int(np)] = k.head[r]
+		vgc_pool_kind_tail[r * 8193 + int(np)] = k.tail[r]
+		vgc_pool_kind_tally[r * 8193 + int(np)] = k.tally[r]
+		if k.tally[r] > 0 {
 			vgc_pool_kind_bits[r * 129 + int(np >> 6)] |= bit
 		} else {
 			vgc_pool_kind_bits[r * 129 + int(np >> 6)] &= ~bit
