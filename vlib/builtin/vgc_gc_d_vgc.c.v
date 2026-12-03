@@ -2191,7 +2191,8 @@ fn vgc_gctrace_emit() {
 fn vgc_scan_suspended_roots(self_idx int) {
 	for i in 0 .. vgc_heap.ncaches {
 		c := unsafe { vgc_cache(i) }
-		if !c.registered || i == self_idx || c.mach_port == 0 {
+		// store#99: a finished thread (vgc_thread_finish) has no roots left
+		if !c.registered || i == self_idx || c.mach_port == 0 || c.finished {
 			continue
 		}
 		$if !vgc_legacy_stw ? {
@@ -2571,7 +2572,8 @@ fn vgc_roots_stacks_slice(slot int, n int) {
 	mut i := slot
 	for i < vgc_heap.ncaches {
 		cache := unsafe { vgc_cache(i) }
-		if cache.registered && cache.stack_lo > 0 && cache.stack_hi > cache.stack_lo {
+		if cache.registered && !cache.finished && cache.stack_lo > 0
+			&& cache.stack_hi > cache.stack_lo {
 			vgc_scan_thread_stack(i, cache.stack_lo, cache.stack_hi, cache.spill_hi, slot)
 		}
 		i += n
@@ -2666,7 +2668,8 @@ fn vgc_mark_roots() {
 	}
 	for i in 0 .. nstk {
 		cache := unsafe { vgc_cache(i) }
-		if !cache.registered {
+		// store#99: a finished thread (vgc_thread_finish) has no roots left
+		if !cache.registered || cache.finished {
 			continue
 		}
 		if cache.stack_lo > 0 && cache.stack_hi > 0 && cache.stack_hi > cache.stack_lo {
