@@ -18,9 +18,13 @@
 // Shape (deterministic): a key destructor that runs before vgc's (vgc_finished_thread_hold.h)
 // holds the worker in its exit path with a stack word naming the head of the
 // 360 k-node list (~80 MB) the worker built and dropped. The main thread waits until
-// the worker is in it (and still registered), then collects twice: the FIRST collection
-// must free the graph — the live heap within 4 MB of the baseline. Also the joined
-// form (t.wait(), then collect), which kept the baseline before the fix and must keep it.
+// the worker is in it (and still registered), then collects: that collection must
+// free the graph — the live heap within 4 MB of the live set after the worker has
+// left (released, joined, two collections). The bound is not taken from the heap
+// before the round: an unrelated stale root kept a 26 MB suffix of one round's list
+// through every later round on x86 (ardec-dev3, 1 run of 3), so the round compares
+// against what stays live without the worker. Also the joined form (t.wait(), then
+// collect), which kept the baseline before the fix and must keep it.
 //
 // Run: ./v -gc vgc test bench/parallel-alloc/vgc_finished_thread_roots_test.v
 module main
@@ -109,19 +113,19 @@ fn test_the_first_collection_meeting_a_finished_worker_frees_its_graph() {
 		state := C.vgc_fth_state()
 		gc_collect()
 		first := live_mb()
-		gc_collect()
-		second := live_mb()
 		C.vgc_fth_let_go()
 		t.wait()
+		// the live set without the worker: what the first collection may keep
+		after := baseline()
 		assert j.n == nodes
 		assert state == 1, 'the holder ran after the worker left the collector (state ${state}): the test reads nothing'
-		up := if first > base { first - base } else { u64(0) }
+		up := if first > after { first - after } else { u64(0) }
 		if up > worst {
 			worst = up
 		}
-		eprintln('exiting round ${round}: base ${base} MB, first ${first} MB, second ${second} MB (+${up})')
+		eprintln('exiting round ${round}: before ${base} MB, first ${first} MB, after ${after} MB (+${up})')
 	}
-	assert worst <= slack_mb, 'the first collection meeting a finished worker kept its dropped graph: +${worst} MB over the baseline (bar ${slack_mb} MB)'
+	assert worst <= slack_mb, 'the first collection meeting a finished worker kept its dropped graph: +${worst} MB over the live set after it left (bar ${slack_mb} MB)'
 }
 
 fn test_the_first_collection_after_a_joined_worker_frees_its_graph() {
