@@ -1995,3 +1995,75 @@ pub fn vgc_burst_pace_selftest() u32 {
 	}
 	return 0
 }
+
+// vgc_gate_since_selftest checks P5 r3's term (b) (cx-core-code#273): a cycle, then a span
+// request with nothing allocated since -> the grow gate does not defer (no second cycle).
+// Drives vgc_grow_gate_defers on a synthetic heap reading under the heap lock and restores
+// every field it set. 0 = ok, else the number of the first failed case.
+pub fn vgc_gate_since_selftest() u32 {
+	mb := u64(1024 * 1024)
+	if !vgc_gate_nothing_since(true, 0, 100 * mb) || !vgc_gate_nothing_since(true, 24 * mb, 100 * mb)
+		|| vgc_gate_nothing_since(true, 25 * mb, 100 * mb) || vgc_gate_nothing_since(false, 0, 100 * mb) {
+		return 1
+	}
+	C.vgc_mutex_lock(&vgc_heap.lock)
+	s_marked := C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
+	s_live := C.vgc_atomic_load_u64(&vgc_heap.heap_live)
+	s_goal := C.vgc_atomic_load_u64(&vgc_heap.next_gc)
+	s_at := vgc_heap.total_alloc_at_gc
+	s_burst := vgc_burst
+	s_pace := vgc_burst_pace
+	s_fired := vgc_grow_gate_fired
+	s_cycle := vgc_grow_gate_cycle
+	s_prev := vgc_grow_gate_prev_marked
+	s_rate := vgc_grow_gate_rate_pct
+	s_armed := vgc_grow_gate_probe_armed
+	s_pm := vgc_grow_gate_probe_marked
+	s_pl := vgc_grow_gate_probe_live
+	s_pg := vgc_grow_gate_probe_goal
+	// the last cycle marked 100 MB, its goal 200 MB, 90 MB live over marked: the gate's
+	// own tests pass (not growing, affordable)
+	C.vgc_atomic_store_u64(&vgc_heap.heap_marked, 100 * mb)
+	C.vgc_atomic_store_u64(&vgc_heap.next_gc, 200 * mb)
+	C.vgc_atomic_store_u64(&vgc_heap.heap_live, 190 * mb)
+	vgc_burst = false
+	vgc_grow_gate_prev_marked = 100 * mb
+	vgc_grow_gate_rate_pct = 100
+	now := vgc_gate_since_alloc() + vgc_heap.total_alloc_at_gc // today's allocation count
+	mut rc := u32(0)
+	// (control) 90 MB allocated since the cycle: the gate defers, as today
+	vgc_burst_pace = 1
+	vgc_grow_gate_fired = false
+	vgc_heap.total_alloc_at_gc = if now > 90 * mb { now - 90 * mb } else { u64(0) }
+	if now >= 90 * mb && !vgc_grow_gate_defers(4096) {
+		rc = 2
+	}
+	// (b) nothing allocated since the cycle: no deferral — the request carves
+	vgc_grow_gate_fired = false
+	vgc_heap.total_alloc_at_gc = now
+	if rc == 0 && vgc_grow_gate_defers(4096) {
+		rc = 3
+	}
+	// the switch off (VGC_BURST_PACE=0): today's terms, the gate defers
+	vgc_burst_pace = 0
+	vgc_grow_gate_fired = false
+	if rc == 0 && !vgc_grow_gate_defers(4096) {
+		rc = 4
+	}
+	C.vgc_atomic_store_u64(&vgc_heap.heap_marked, s_marked)
+	C.vgc_atomic_store_u64(&vgc_heap.heap_live, s_live)
+	C.vgc_atomic_store_u64(&vgc_heap.next_gc, s_goal)
+	vgc_heap.total_alloc_at_gc = s_at
+	vgc_burst = s_burst
+	vgc_burst_pace = s_pace
+	vgc_grow_gate_fired = s_fired
+	vgc_grow_gate_cycle = s_cycle
+	vgc_grow_gate_prev_marked = s_prev
+	vgc_grow_gate_rate_pct = s_rate
+	vgc_grow_gate_probe_armed = s_armed
+	vgc_grow_gate_probe_marked = s_pm
+	vgc_grow_gate_probe_live = s_pl
+	vgc_grow_gate_probe_goal = s_pg
+	C.vgc_mutex_unlock(&vgc_heap.lock)
+	return rc
+}
