@@ -1192,6 +1192,17 @@ fn vgc_rescan_walk(w int, n int) {
 				if !dirty {
 					continue
 				}
+				// https://github.com/cx-home/v/issues/107: a span flagged only by
+				// the alloc-black hook (born, no barrier store) holds the middle's
+				// newborns, each marked by that hook; at the termination only its
+				// marked objects are scanned. An unmarked object in it was
+				// allocated before the cycle: dead, or traced from the roots and
+				// the marked objects in the drain that follows. Scanning it as a
+				// root kept a graph it named that the program had dropped: a
+				// worker allocating through the middle from the span holding the
+				// last nodes of a list it dropped kept the list for the cycle.
+				born_only := term && C.vgc_atomic_load_u32(&span.dirty) == 0
+					&& span.mark_bits != unsafe { nil }
 				unsafe {
 					C.vgc_atomic_store_u32(&(&VGC_Span(span)).dirty, 0)
 					C.vgc_atomic_store_u32(&(&VGC_Span(span)).born, 0)
@@ -1213,7 +1224,10 @@ fn vgc_rescan_walk(w int, n int) {
 				np_spans++
 				nbytes := (span.nelems + 7) / 8
 				for b in 0 .. nbytes {
-					alloc_byte := unsafe { span.alloc_bits[b] }
+					mut alloc_byte := unsafe { span.alloc_bits[b] }
+					if born_only {
+						alloc_byte &= unsafe { span.mark_bits[b] }
+					}
 					if alloc_byte == 0 {
 						continue
 					}
