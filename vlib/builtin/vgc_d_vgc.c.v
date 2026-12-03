@@ -990,6 +990,25 @@ pub fn vgc_closure_region_bytes() u64 {
 	return u64(vgc_closure_len)
 }
 
+// cx-home/v#106 slice P counters (closure mutex held by every writer): the
+// reclaim walks made, the slots they visited, and the collections the closure
+// runtime asked for (slots handed out since the last collection began).
+__global vgc_closure_walks = u64(0)
+__global vgc_closure_walk_slots = u64(0)
+__global vgc_closure_asks = u64(0)
+
+// vgc_closure_walk_note counts one reclaim walk over `slots` slots.
+pub fn vgc_closure_walk_note(slots u64) {
+	vgc_closure_walks++
+	vgc_closure_walk_slots += slots
+}
+
+// vgc_closure_stats answers (collections, collections asked for by the closure
+// runtime, reclaim walks, slots visited by walks) — test hooks only.
+pub fn vgc_closure_stats() (u64, u64, u64, u64) {
+	return vgc_heap.gc_cycle, vgc_closure_asks, vgc_closure_walks, vgc_closure_walk_slots
+}
+
 // vgc_closure_ctx_freed answers whether the collector has freed the object
 // that began at ctx (cx-home/v#105 part 2): no span holds it, or its
 // allocation bit is clear. A slot whose context is freed was unreachable in

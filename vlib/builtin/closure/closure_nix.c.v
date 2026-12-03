@@ -270,6 +270,7 @@ fn closure_region_reclaim() int {
 			}
 			pair += page * 2
 		}
+		vgc_closure_walk_note(u64(g_closure_region_used / (page * 2) * per))
 		if freed * 4 < seen {
 			g_closure_reclaim_at = g_closure_region_used + g_closure_region_used / 2
 		}
