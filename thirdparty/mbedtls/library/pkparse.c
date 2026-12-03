@@ -219,6 +219,18 @@ static int pk_group_from_specified(const mbedtls_asn1_buf *params, mbedtls_ecp_g
         return MBEDTLS_ERROR_ADD(MBEDTLS_ERR_PK_KEY_INVALID_FORMAT, ret);
     }
 
+    /*
+     * cx-home/v#109: a prime-field curve is short Weierstrass. The group is
+     * typed by its G (mbedtls_ecp_get_type reads G.X / G.Y), which is not
+     * read yet, so the read below answered -0x4E80 for the untyped group and
+     * an uncompressed G (0x04, what `ssh-keygen -m PEM` writes on macOS) was
+     * refused with -0x3D00. Type the group before reading G into it.
+     */
+    if ((ret = mbedtls_mpi_lset(&grp->G.X, 0)) != 0 ||
+        (ret = mbedtls_mpi_lset(&grp->G.Y, 0)) != 0) {
+        return ret;
+    }
+
     if ((ret = mbedtls_ecp_point_read_binary(grp, &grp->G,
                                              (const unsigned char *) p, len)) != 0) {
         /*
