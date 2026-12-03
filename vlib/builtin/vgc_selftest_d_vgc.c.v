@@ -2006,6 +2006,12 @@ pub fn vgc_gate_since_selftest() u32 {
 		|| vgc_gate_nothing_since(true, 25 * mb, 100 * mb) || vgc_gate_nothing_since(false, 0, 100 * mb) {
 		return 1
 	}
+	// (iii): one allocating thread by every count keeps today's goals; several by any count bursts
+	if vgc_burst_several(1, 1, 1, 1) || vgc_burst_several(0, 0, 0, 2) || !vgc_burst_several(16, 0, 0, 1)
+		|| !vgc_burst_several(0, 16, 0, 1) || !vgc_burst_several(0, 0, 13, 1)
+		|| !vgc_burst_several(0, 0, 0, 17) {
+		return 8
+	}
 	C.vgc_mutex_lock(&vgc_heap.lock)
 	s_marked := C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
 	s_live := C.vgc_atomic_load_u64(&vgc_heap.heap_live)
