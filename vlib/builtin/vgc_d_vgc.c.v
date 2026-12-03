@@ -2429,6 +2429,13 @@ fn vgc_goal_floor_extra(extra u64, marked u64, floor u64) u64 {
 // cycle's trigger update clears them (vgc_update_trigger), so the lift lasts one cycle.
 __global vgc_answer_told = u64(0)
 
+// vgc_answer_out is the told answer bytes (gc_answer_bytes) still outstanding for the frag
+// gate's told-only rule (https://github.com/cx-home/cx-core-code/issues/309 DESIGN-309 4 (c), P6
+// r3): a frag-gate deferral for a pointer-free request that fits in them carves instead and
+// spends them (vgc_frag_gate_defers); the next cycle's trigger update clears them
+// (vgc_update_trigger). A program that told nothing has none, so its frag gate is V main's.
+__global vgc_answer_out = u64(0)
+
 // vgc_tell_answer adds `n` told bytes, lifts the goal by them and answers the bytes told since
 // the last cycle. The lift stays under the soft heap limit and 7/8 of the arena capacity (the
 // pacer's clamps, vgc_update_trigger) and never lowers a goal already over them; two tellers at
@@ -2438,6 +2445,7 @@ fn vgc_tell_answer(n u64) u64 {
 		return C.vgc_atomic_load_u64(&vgc_answer_told)
 	}
 	told := C.vgc_atomic_add_u64(&vgc_answer_told, n)
+	C.vgc_atomic_add_u64(&vgc_answer_out, n)
 	goal := C.vgc_atomic_load_u64(&vgc_heap.next_gc)
 	mut cap := vgc_heap_soft_limit
 	phys_cap := u64(vgc_max_arenas_eff) * u64(vgc_arena_size)
@@ -6752,6 +6760,21 @@ fn vgc_frag_gate_defers(nbytes usize, noscan bool) bool {
 	if vgc_frag_gate_late_pct > 0 && (goal <= base || live <= base
 		|| (live - base) * 100 < (goal - base) * vgc_frag_gate_late_pct) {
 		return false
+	}
+	// P6 r3, told-only (https://github.com/cx-home/cx-core-code/issues/309 DESIGN-309 4 (c)): while
+	// answer bytes the engine told are outstanding, a pointer-free request that fits in them
+	// carves instead of collecting, and the carve spends them — the skipped merge is bounded by
+	// the told bytes and ends at the next cycle. q21's answer, told (P6 r1), crossed no goal and
+	// a frag-gate stop took its place (pbm1-pc273p6n: [gate 14] marked 68, live 133, goal 165).
+	// Untold, nothing is outstanding and the frag gate collects (the pool merge of cx-home/v#12).
+	// The consumers hold vgc_heap.lock, as the cycle that clears the bytes does, and tellers only
+	// add: the check and the spend cannot underflow.
+	if noscan {
+		out := C.vgc_atomic_load_u64(&vgc_answer_out)
+		if out > 0 && u64(nbytes) <= out {
+			C.vgc_atomic_sub_u64(&vgc_answer_out, u64(nbytes))
+			return false
+		}
 	}
 	if !vgc_gate_affordable(base, live, goal) {
 		return false // cx-private#1916: the rate bound (vgc_grow_gate_credit)
