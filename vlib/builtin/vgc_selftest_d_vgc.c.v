@@ -1985,14 +1985,6 @@ pub fn vgc_burst_pace_selftest() u32 {
 			return 10
 		}
 	}
-	// option (a): the grow gate stands down in a burst whose large pointer-free bytes are at
-	// least half of marked (q01's 176 of 200 MB), not in a burst of small scanned objects
-	// (vgc_grow_gate_flat_test's build, 0 of 200 MB), and never outside a burst
-	if !vgc_burst_gate_down(true, 176 * mb, 200 * mb) || !vgc_burst_gate_down(true, 100 * mb, 200 * mb)
-		|| vgc_burst_gate_down(true, 0, 200 * mb) || vgc_burst_gate_down(true, 99 * mb, 200 * mb)
-		|| vgc_burst_gate_down(false, 176 * mb, 200 * mb) {
-		return 11
-	}
 	return 0
 }
 
@@ -2005,12 +1997,6 @@ pub fn vgc_gate_since_selftest() u32 {
 	if !vgc_gate_nothing_since(true, 0, 100 * mb) || !vgc_gate_nothing_since(true, 24 * mb, 100 * mb)
 		|| vgc_gate_nothing_since(true, 25 * mb, 100 * mb) || vgc_gate_nothing_since(false, 0, 100 * mb) {
 		return 1
-	}
-	// (iii): one allocating thread by every count keeps today's goals; several by any count bursts
-	if vgc_burst_several(1, 1, 1, 1) || vgc_burst_several(0, 0, 0, 2) || !vgc_burst_several(16, 0, 0, 1)
-		|| !vgc_burst_several(0, 16, 0, 1) || !vgc_burst_several(0, 0, 13, 1)
-		|| !vgc_burst_several(0, 0, 0, 17) {
-		return 8
 	}
 	C.vgc_mutex_lock(&vgc_heap.lock)
 	s_marked := C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
@@ -2056,6 +2042,20 @@ pub fn vgc_gate_since_selftest() u32 {
 	if rc == 0 && !vgc_grow_gate_defers(4096) {
 		rc = 4
 	}
+	// r6b (design-core273h 23:25 ET 12-02): no burst term in the grow gate — 90 MB since, a
+	// burst reading with every marked byte large pointer-free: the gate defers, as today
+	s_lns := vgc_marked_large_noscan
+	vgc_burst_pace = 1
+	vgc_burst = true
+	vgc_marked_large_noscan = 100 * mb
+	vgc_grow_gate_fired = false
+	vgc_heap.total_alloc_at_gc = if now > 90 * mb { now - 90 * mb } else { u64(0) }
+	if rc == 0 && !vgc_grow_gate_defers(4096) {
+		rc = 10
+	}
+	vgc_burst = false
+	vgc_marked_large_noscan = s_lns
+	vgc_burst_pace = 0
 	// P5 r5: the frag gate keeps today's terms (design-core273h 23:13 ET 12-02, cx-core-code#273
 	// issuecomment-7367398388): its collection is the vehicle of vgc_pool_defrag, a merge of
 	// pooled spans, so little allocated since does not make it worthless — the pin of
