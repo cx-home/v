@@ -1013,6 +1013,21 @@ pub fn vgc_closure_results() u64 {
 	return C.vgc_atomic_load_u64(&vgc_heap.gc_cycle)
 }
 
+// vgc_closure_ask (cx-home/v#106 P2; closure mutex held): the closure runtime
+// has handed out its budget of slots since the last collection, so it asks for
+// one — heap_live is brought to the trigger and the next allocation check
+// (vgc_maybe_gc) collects; the cycle's start stores heap_live back to the marked
+// bytes, so the bump does not outlive it (the hook of v-runtime/105-r3pace
+// a220285a3a, counted in slots handed out instead of range growth).
+pub fn vgc_closure_ask() {
+	vgc_closure_asks++
+	live := C.vgc_atomic_load_u64(&vgc_heap.heap_live)
+	goal := C.vgc_atomic_load_u64(&vgc_heap.next_gc)
+	if live < goal {
+		C.vgc_atomic_add_u64(&vgc_heap.heap_live, goal - live)
+	}
+}
+
 // vgc_closure_stats answers (collections, collections asked for by the closure
 // runtime, reclaim walks, slots visited by walks) — test hooks only.
 pub fn vgc_closure_stats() (u64, u64, u64, u64) {
