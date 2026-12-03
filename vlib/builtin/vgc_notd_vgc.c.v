@@ -64,6 +64,7 @@ struct VGC_Heap {
 mut:
 	total_alloc u64
 	gc_cycle    u64
+	gc_percent  int
 }
 
 struct VGC_Span {
@@ -82,6 +83,8 @@ __global vgc_heap = VGC_Heap{}
 __global vgc_arena_lo = usize(0)
 __global vgc_arena_hi = usize(0)
 __global vgc_watch_addr = usize(0)
+__global vgc_goal_floor_bytes = u64(0)
+__global vgc_flat_budget_bytes = u64(0)
 
 fn C.vgc_atomic_load_u64(ptr &u64) u64
 fn C.vgc_atomic_store_u64(ptr &u64, val u64)
@@ -127,4 +130,43 @@ fn vgc_uaf_check_buf(strptr usize, slen int) bool {
 }
 
 fn vgc_spchk_report(pkey voidptr, myframe usize) {
+}
+
+// the gc_set_* knobs in allocation.c.v (gc_set_percent, gc_set_goal_floor_mb,
+// gc_set_flat_budget_mb, gc_pin_headroom_mb) and the owned closure contexts of
+// builtin.closure (cx-home/v#105) read these inside their vgc arms.
+fn vgc_pin_headroom(bytes u64) {
+}
+
+fn vgc_set_gc_percent(percent int) int {
+	return 0
+}
+
+fn vgc_set_goal_floor(bytes u64) u64 {
+	return 0
+}
+
+fn vgc_set_flat_budget(bytes u64) u64 {
+	return 0
+}
+
+fn vgc_pinned_headroom_mb() int {
+	return 0
+}
+
+pub fn vgc_closure_region(lo voidptr, len usize, page usize, slot usize) {
+}
+
+pub fn vgc_closure_pin(ctx voidptr) {
+}
+
+pub fn vgc_closure_unpin(ctx voidptr) {
+}
+
+pub fn vgc_closure_ctx_freed(ctx voidptr) bool {
+	return false
+}
+
+pub fn vgc_closure_ctx_word(ctx voidptr) usize {
+	return 0
 }
