@@ -953,17 +953,48 @@ __global vgc_arena_hi = usize(0)
 // range is laid out in pairs of pages, [metadata page | executable page].
 __global vgc_closure_lo = usize(0)
 __global vgc_closure_len = usize(0)
+// VGC_CLOSURE_PACE=0: carved closure pairs do not count for the pacer (the head)
+__global vgc_closure_pace = true
+__global vgc_closure_pace_cycle = u64(0)
+__global vgc_closure_pace_base = usize(0)
+
+const vgc_closure_pace_budget = usize(4) << 20
 __global vgc_closure_page = usize(0)
 __global vgc_closure_slot = usize(0)
 
 // vgc_closure_region is called by the closure runtime each time it carves a
 // page pair from its range (the collector reads only carved pages).
+// R3 pace (cx-home/v#105): once the closure range has grown by
+// vgc_closure_pace_budget (4 MB) since the last cycle began, heap_live is
+// brought to the trigger, so dead slots pace a collection whatever headroom the
+// rest of the heap was given — the range follows the closures made between two
+// collections, and a collection is what lets closure_region_reclaim hand dead
+// slots back. VGC_CLOSURE_PACE=0: the head.
 pub fn vgc_closure_region(lo voidptr, len usize, page usize, slot usize) {
+	grown := if len > vgc_closure_len { len - vgc_closure_len } else { usize(0) }
 	vgc_closure_page = page
 	vgc_closure_slot = slot
 	vgc_closure_lo = usize(lo)
 	C.vgc_atomic_fence()
 	vgc_closure_len = len
+	if grown > 0 && vgc_closure_pace {
+		// the range grew by vgc_closure_pace_budget since the last cycle began:
+		// bring heap_live to the trigger, so the next allocation's check
+		// collects and closure_region_reclaim can hand dead slots back
+		cyc := vgc_heap.gc_cycle
+		if cyc != vgc_closure_pace_cycle {
+			vgc_closure_pace_cycle = cyc
+			vgc_closure_pace_base = len - grown
+		}
+		if len - vgc_closure_pace_base >= vgc_closure_pace_budget {
+			vgc_closure_pace_base = len
+			live := C.vgc_atomic_load_u64(&vgc_heap.heap_live)
+			goal := C.vgc_atomic_load_u64(&vgc_heap.next_gc)
+			if live < goal {
+				C.vgc_atomic_add_u64(&vgc_heap.heap_live, goal - live)
+			}
+		}
+	}
 }
 
 // vgc_closure_pin / vgc_closure_unpin: a context whose closure was handed to C
@@ -3526,6 +3557,10 @@ pub fn vgc_init() {
 	moo_env := C.getenv(c'VGC_MARK_ONE_OVER_LINE')
 	if moo_env != unsafe { nil } {
 		vgc_mark_one_over_line = C.atoll(moo_env) != 0
+	}
+	cpace_env := C.getenv(c'VGC_CLOSURE_PACE')
+	if cpace_env != unsafe { nil } {
+		vgc_closure_pace = C.atoll(cpace_env) != 0
 	}
 	pow_env := C.getenv(c'VGC_PACE_ONE_WORK')
 	if pow_env != unsafe { nil } {
