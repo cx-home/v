@@ -6910,7 +6910,14 @@ fn vgc_gate_early_while_growing(marked u64, live u64, goal u64) bool {
 // vgc_frag_pool_covers answers whether the pool (hot + trimmed) holds at least
 // twice `nbytes` and an eighth of an arena: enough free pages that a
 // defragmenting collection may serve the request from the arenas carved.
+// vgc_test_frag_covers: a test hook (vgc_gate_since_selftest) — the pool answers that it
+// covers every request, so the frag gate's own tests can be driven on a synthetic reading
+__global vgc_test_frag_covers = false
+
 fn vgc_frag_pool_covers(nbytes usize) bool {
+	if vgc_test_frag_covers {
+		return true
+	}
 	pooled := C.vgc_atomic_load_u64(&vgc_heap.pool_bytes) +
 		C.vgc_atomic_load_u64(&vgc_heap.pool_trimmed_bytes)
 	return pooled >= u64(nbytes) * 2 && pooled >= u64(vgc_arena_size / 8)
