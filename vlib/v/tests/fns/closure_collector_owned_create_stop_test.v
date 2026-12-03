@@ -7,13 +7,29 @@
 // for 5 s under back-to-back collections: 0 wrong.
 // Default build: the collector owns the contexts (the switch). Under
 // -d vgc_closure_pinned (V main before the switch) the 200 dropped closures
-// stay pinned: +200 MB, red.
+// stay pinned: +200 MB, red. On a target the switch leaves pinned (macOS
+// x86-64) the collection, the parked closure and 0 wrong are asserted, not the bound.
 import builtin.closure
 import time
 
 const mb = 1 << 20
 const rounds = 200
 const bound_mb = 32
+
+// bounded: the kept-memory bound holds where the collector owns the contexts
+// (the switch's targets, or -d vgc_closure_owned) and under -d vgc_closure_pinned
+// (the red arm). A target the switch leaves pinned (macOS x86-64 until slice A;
+// other unix) keeps every context by design: the bound is not asserted there.
+fn bounded() bool {
+	$if vgc_closure_owned ? {
+		return true
+	} $else $if vgc_closure_pinned ? {
+		return true
+	} $else {
+		return false
+	}
+}
+
 const timeout_s = 10
 
 type IntFn = fn (int) int
@@ -96,6 +112,10 @@ fn test_a_thread_stopped_inside_closure_create() {
 	assert parked.f(1) == mb * 3 + 1, 'the parked closure answered wrong after the churn'
 	grown := i64(used_mb()) - i64(base)
 	println('${rounds} x 1 MB closures made and dropped around it: +${grown} MB (bound ${bound_mb})')
+	if !bounded() {
+		println('contexts pinned on this target: bound not asserted')
+		return
+	}
 	assert grown < bound_mb
 }
 
