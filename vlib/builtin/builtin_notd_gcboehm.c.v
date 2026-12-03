@@ -65,6 +65,15 @@ pub fn gc_collect() {
 	}
 }
 
+// gc_collect_keep performs a full collection that merges the collector's free
+// span pool (every run of adjacent free spans becomes one span) and KEEPS the
+// pool committed — for a caller that is about to allocate again, e.g. at the
+// end of a load whose scratch is dead (https://github.com/cx-home/cx-core-code/issues/309).
+// gc_collect() instead returns the whole pool to the OS. A NOP without vgc.
+pub fn gc_collect_keep() {
+	gc_collect() // RED stub: the pool goes back to the OS
+}
+
 // gc_pin registers `p` as a GC root until a matching gc_unpin — the V analog of Go's
 // `runtime.Pinner`. Use it across an FFI boundary that parks a V/GC pointer in non-GC
 // memory (e.g. a C library that holds a buffer across an async write): the PRECISE vgc

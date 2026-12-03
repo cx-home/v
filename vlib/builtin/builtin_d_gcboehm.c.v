@@ -236,6 +236,9 @@ pub fn gc_collect() {
 	C.GC_gcollect()
 }
 
+// gc_collect_keep: NOP under boehm (see builtin_notd_gcboehm.c.v).
+pub fn gc_collect_keep() {}
+
 // gc_pin / gc_unpin: NOPs under boehm. Boehm scans conservatively (incl. the C heap
 // and foreign memory), so a GC pointer parked in non-GC memory is already covered —
 // the precise-collector blind spot the Pinner addresses does not exist here. The API
