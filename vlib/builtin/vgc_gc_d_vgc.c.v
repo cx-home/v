@@ -1056,6 +1056,11 @@ __global vgc_cm_rescan_np_objs = u64(0)
 __global vgc_cm_stop1_spans = u64(0)
 __global vgc_cm_stop1_objs = u64(0)
 
+// https://github.com/cx-home/v/issues/107: set across a concurrent cycle's
+// first-stop clear (vgc_walk_clear), which then also clears every
+// non-permanent span's dirty and born flags
+__global vgc_clear_np_flags = false
+
 // vgc_cm_stop1_rescan answers the last concurrent cycle's first-stop re-scan:
 // the non-permanent spans and objects it scanned (https://github.com/cx-home/v/issues/107 S1t).
 pub fn vgc_cm_stop1_rescan() (u64, u64) {
@@ -1190,6 +1195,16 @@ fn vgc_rescan_walk(w int, n int) {
 				unsafe {
 					C.vgc_atomic_store_u32(&(&VGC_Span(span)).dirty, 0)
 					C.vgc_atomic_store_u32(&(&VGC_Span(span)).born, 0)
+				}
+				// https://github.com/cx-home/v/issues/107: at a full cycle's first
+				// stop the flags are cleared and the span is not scanned. A full
+				// cycle traces every live object from the roots of this same stop;
+				// a flag set before it (born: an allocation between the last
+				// cycle's resume and its phase-off store; dirty: a barrier store
+				// between cycles) made this walk scan the span's dead objects as
+				// roots: +50-77 MB marked for one cycle on cx's columnar load.
+				if !term && !vgc_minor_this_cycle {
+					continue
 				}
 				if span.noscan || span.alloc_bits == unsafe { nil } {
 					continue
@@ -1928,7 +1943,15 @@ fn vgc_gc_start_concurrent() {
 			vgc_cm_born_bound = vgc_cm_born_min
 		}
 	}
+	// https://github.com/cx-home/v/issues/107: the non-permanent spans' dirty and
+	// born flags set before this stop are cleared here, permanent regime on or
+	// off, before the barrier is live and before any mutator runs: with the
+	// regime off no re-scan runs at this stop, and a stale flag lived into the
+	// middle, where the termination re-scan scanned the span's dead objects as
+	// roots. This cycle traces every live object from this stop's roots.
+	vgc_clear_np_flags = true
 	vgc_clear_mark_bits()
+	vgc_clear_np_flags = false
 	vgc_ph[1] = C.vgc_now_ns()
 	// The barrier and alloc-gray are live BEFORE the roots are taken and
 	// before any mutator runs again: gc_phase is already vgc_phase_mark (the
@@ -2339,6 +2362,13 @@ fn vgc_walk_clear(w int, n int) {
 				span := unsafe { vgc_heap.allspans[int(wi) * 8 + bi] }
 				if span == unsafe { nil } || !span.in_use {
 					continue
+				}
+				// https://github.com/cx-home/v/issues/107: a concurrent cycle's first stop
+				if vgc_clear_np_flags && span.perm == 0 {
+					unsafe {
+						C.vgc_atomic_store_u32(&(&VGC_Span(span)).dirty, 0)
+						C.vgc_atomic_store_u32(&(&VGC_Span(span)).born, 0)
+					}
 				}
 				if span.mark_bits != unsafe { nil } {
 					bitmap_size := (span.nelems + 7) / 8
