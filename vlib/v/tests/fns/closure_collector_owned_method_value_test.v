@@ -132,8 +132,10 @@ fn test_method_value_churn_owned_bar() {
 	defer {
 		os.rmdir_all(dir) or {}
 	}
-	owned_exe := build_child(dir, 'owned', '')
-	pinned_exe := build_child(dir, 'pinned', '-d vgc_closure_pinned')
+	// the children are built as this test is: -prod with -prod
+	child_prod := $if prod { '-prod' } $else { '' }
+	owned_exe := build_child(dir, 'owned', child_prod)
+	pinned_exe := build_child(dir, 'pinned', '${child_prod} -d vgc_closure_pinned')
 	base := run_child(owned_exe, 0)
 	owned := run_child(owned_exe, 8_000_000)
 	pinned := run_child(pinned_exe, 8_000_000)
