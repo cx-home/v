@@ -223,10 +223,15 @@ const closure_ask_min_slots = u64(32768)
 
 // closure_handed_note (cx-home/v#106 P2; closure mutex held) counts a slot
 // handed out. Once max(32,768, a quarter of the slots in use after the last
-// walk) were handed out since the last collection, it asks the collector for
-// one (vgc_closure_ask): the closures made, not the rest of the heap, pace the
-// collections a reclaim walk needs, so the range stays near the closures made
-// per 32,768 (2-4 MB at 1,000 live) instead of per heap-paced collection.
+// walk, the bytes the last collection marked / 256) were handed out since the
+// last collection, it asks the collector for one (vgc_closure_ask): the
+// closures made, not the rest of the heap, pace the collections a reclaim walk
+// needs, so the range stays near the closures made per 32,768 (2-4 MB at 1,000
+// live) instead of per heap-paced collection. P2m: an asked collection marks
+// the whole live heap, so it is paid for by at least one closure made per 256
+// bytes it marks (vgc_closure_marked = vgc_heap.heap_marked; inactive under
+// 8 MB marked) — a 256 MB live heap is asked once per 1 M closures, not per
+// 32,768.
 fn closure_handed_note() {
 	$if vgc_closure_owned ? {
 		result := vgc_closure_results()
@@ -238,6 +243,10 @@ fn closure_handed_note() {
 		mut budget := g_closure_in_use / 4
 		if budget < closure_ask_min_slots {
 			budget = closure_ask_min_slots
+		}
+		by_marked := vgc_closure_marked() / 256
+		if budget < by_marked {
+			budget = by_marked
 		}
 		if g_closure_handed >= budget {
 			g_closure_handed = 0
