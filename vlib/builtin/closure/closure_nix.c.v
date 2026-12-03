@@ -212,6 +212,39 @@ fn closure_pin_c_slow(f voidptr) {
 __global g_closure_reclaim_at = usize(0)
 // the collector result (vgc_closure_results) the last reclaim walk read
 __global g_closure_walk_result = u64(0)
+// cx-home/v#106 P2: slots handed out (carved or reused) since the last
+// collection (g_closure_handed_result = the result they count from), and the
+// slots in use after the last walk
+__global g_closure_handed = u64(0)
+__global g_closure_handed_result = u64(0)
+__global g_closure_in_use = u64(0)
+
+const closure_ask_min_slots = u64(32768)
+
+// closure_handed_note (cx-home/v#106 P2; closure mutex held) counts a slot
+// handed out. Once max(32,768, a quarter of the slots in use after the last
+// walk) were handed out since the last collection, it asks the collector for
+// one (vgc_closure_ask): the closures made, not the rest of the heap, pace the
+// collections a reclaim walk needs, so the range stays near the closures made
+// per 32,768 (2-4 MB at 1,000 live) instead of per heap-paced collection.
+fn closure_handed_note() {
+	$if vgc_closure_owned ? {
+		result := vgc_closure_results()
+		if result != g_closure_handed_result {
+			g_closure_handed_result = result
+			g_closure_handed = 0
+		}
+		g_closure_handed++
+		mut budget := g_closure_in_use / 4
+		if budget < closure_ask_min_slots {
+			budget = closure_ask_min_slots
+		}
+		if g_closure_handed >= budget {
+			g_closure_handed = 0
+			vgc_closure_ask()
+		}
+	}
+}
 
 // closure_region_reclaim (cx-home/v#105 part 2; closure mutex held): before a
 // new page pair is carved, every slot whose context the collector has freed
@@ -285,6 +318,7 @@ fn closure_region_reclaim() int {
 			pair += page * 2
 		}
 		vgc_closure_walk_note(u64(g_closure_region_used / (page * 2) * per))
+		g_closure_in_use = u64(seen - freed)
 		if freed * 4 < seen {
 			g_closure_reclaim_at = g_closure_region_used + g_closure_region_used / 2
 		}

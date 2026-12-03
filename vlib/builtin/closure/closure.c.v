@@ -878,6 +878,9 @@ fn closure_create_impl(func voidptr, data voidptr, owns_data bool, tagged bool) 
 			g_closure.closure_ptr = &u8(g_closure.closure_ptr) + closure_size
 		}
 	}
+	$if vgc_closure_owned ? {
+		closure_handed_note()
+	}
 	unsafe {
 		// Write closure metadata (data + function pointer)
 		mut p := closure_slot_meta(curr_closure)
