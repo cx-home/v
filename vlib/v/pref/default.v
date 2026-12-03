@@ -338,7 +338,7 @@ pub fn (mut p Preferences) fill_with_defaults() {
 	p.normalize_gc_defaults_for_resolved_ccompiler()
 	p.prefer_source_boehm_without_thread_local_alloc()
 	p.default_vgc_closure_owned()
-	p.is_test =p.path.ends_with('_test.v') || p.path.ends_with('_test.vv')
+	p.is_test = p.path.ends_with('_test.v') || p.path.ends_with('_test.vv')
 		|| p.path.all_before_last('.v').all_before_last('.').ends_with('_test')
 	p.is_vsh = p.path.ends_with('.vsh') || p.raw_vsh_tmp_prefix != ''
 	p.is_script = p.is_vsh || p.path.ends_with('.v') || p.path.ends_with('.vv')
@@ -773,10 +773,24 @@ pub fn (mut p Preferences) vroot_file(path string) string {
 // contexts are no longer pinned roots until closure.release. Resolved after the
 // gc mode and the target are final. `-d vgc_closure_pinned` keeps the pinned
 // contexts; Windows and -freestanding have no closure range, so they keep them too.
+// Slice B: only the targets whose stop is read sound own them — macOS arm64,
+// Linux arm64, Linux x86-64; every other unix and architecture keeps the pinned
+// contexts (macOS x86-64 until its stop captures the program counter, slice A).
+// `-d vgc_closure_owned` still opts in anywhere.
 fn (mut p Preferences) default_vgc_closure_owned() {
 	if p.gc_mode != .vgc || p.os == .windows || p.is_bare
 		|| 'vgc_closure_pinned' in p.compile_defines_all
 		|| 'vgc_closure_owned' in p.compile_defines_all {
+		return
+	}
+	arch := if p.arch == ._auto { get_host_arch() } else { p.arch }
+	sound := match p.os {
+		.macos { arch == .arm64 }
+		.linux { arch in [.arm64, .amd64] }
+		else { false }
+	}
+
+	if !sound {
 		return
 	}
 	p.parse_define('vgc_closure_owned')
