@@ -37,19 +37,10 @@ fn answer(n int) [][]u8 {
 	return parts
 }
 
-// cycles_for answers the collections that allocating an answer of twice the goal's distance
-// runs, telling its bytes first when `tell` is set, and the goal's extra over the marked set
-// that the next cycle leaves after it
-fn cycles_for(tell bool) (u64, u64) {
-	gc_collect()
-	goal, live, _ := vgc_answer_bytes_selftest()
-	assert goal > live
-	n := (goal - live) * 2
-	if tell {
-		assert gc_answer_bytes(0) == 0
-		assert gc_answer_bytes(n) == n
-		assert gc_answer_bytes(0) == n
-	}
+// build_answer allocates the answer of `n` bytes and answers the collections that ran while it
+// did and the bytes told after it; the parts are dead when it returns
+@[noinline]
+fn build_answer(n u64) (u64, u64) {
 	c0 := gc_cycles()
 	parts := answer(int(n))
 	ran := gc_cycles() - c0
@@ -59,14 +50,28 @@ fn cycles_for(tell bool) (u64, u64) {
 		sum += p[0]
 	}
 	assert sum == 8
+	return ran, told
+}
+
+// cycles_for answers the collections that allocating an answer of twice the goal's distance
+// runs, telling its bytes first when `tell` is set, the bytes told before the next cycle, and
+// the goal's extra over the marked set that the next cycle leaves after it
+fn cycles_for(tell bool) (u64, u64, u64, u64) {
+	gc_collect()
+	goal, live, _ := vgc_answer_bytes_selftest()
+	assert goal > live
+	n := (goal - live) * 2
+	if tell {
+		assert gc_answer_bytes(0) == 0
+		assert gc_answer_bytes(n) == n
+		assert gc_answer_bytes(0) == n
+	}
+	ran, told := build_answer(n)
 	gc_collect()
 	after, _, marked := vgc_answer_bytes_selftest()
 	assert gc_answer_bytes(0) == 0, 'the next cycle ends the lift'
 	eprintln('tell=${tell}: goal ${goal} live ${live} answer ${n}: ${ran} collections, told ${told} before the next cycle; after it goal ${after} over marked ${marked}')
-	if tell {
-		assert told == n
-	}
-	return ran, after - marked
+	return ran, told, n, after - marked
 }
 
 fn test_an_answer_told_moves_the_goal_until_the_next_cycle() {
@@ -80,9 +85,10 @@ fn test_an_answer_told_moves_the_goal_until_the_next_cycle() {
 	}
 	// a goal that does not adapt: marked + 16 MB over a small live set
 	gc_pin_headroom_mb(16)
-	untold, extra_untold := cycles_for(false)
-	told, extra_told := cycles_for(true)
+	untold, _, _, extra_untold := cycles_for(false)
+	told, bytes_told, n, extra_told := cycles_for(true)
 	assert untold == 1, 'control: an answer twice the goal away untold runs ${untold} collections'
 	assert told == 0, 'an answer told runs ${told} collections'
+	assert bytes_told == n, 'told ${bytes_told} of ${n} before the next cycle'
 	assert extra_told == extra_untold, 'the goal over the marked set after the next cycle: ${extra_told} told, ${extra_untold} untold'
 }
