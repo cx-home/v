@@ -8,6 +8,9 @@
 // A cycle, then a span request with nothing allocated since -> the gate does not defer (no
 // second cycle); 90 MB allocated since -> it defers as today; VGC_BURST_PACE=0 -> today's terms.
 // The selftest drives vgc_grow_gate_defers on a synthetic heap reading under the heap lock.
+// P5 r5 (design-core273h, issuecomment-7367398388): the FRAG gate keeps today's terms — with
+// nothing allocated since and a pool that covers the request it still defers, its collection
+// defragments (cx-home/v#12; check 9), while the grow gate carves (check 6).
 //
 //   ../../v -gc vgc test bench/parallel-alloc/vgc_burst_gate_since_test.v
 module main
