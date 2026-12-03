@@ -6828,7 +6828,7 @@ fn vgc_gate_since_alloc() u64 {
 // the live bytes over marked were allocated during gc 10's own mark). `on` is the P5
 // switch (VGC_BURST_PACE=0: today's terms).
 fn vgc_gate_nothing_since(on bool, since u64, marked u64) bool {
-	return false
+	return on && since * 4 < marked
 }
 
 // vgc_grow_gate_defers answers whether vgc_span_alloc defers an arena carve
