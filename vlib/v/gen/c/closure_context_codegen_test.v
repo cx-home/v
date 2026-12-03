@@ -892,3 +892,86 @@ fn main() {
 	assert run_res.exit_code == 0, run_res.output
 	assert run_res.output.trim_space() == '71'
 }
+
+// cx-home/v#106 W: under owned closure contexts (the vgc default) a method
+// value's context is a wrapper whose first word is the slot tag, created with
+// closure_create_tagged: { tag, receiver copy } for a value receiver, { tag,
+// receiver pointer } for a pointer receiver, and the generated function reads
+// its receiver through the wrapper. -d vgc_closure_pinned (and every non-vgc
+// build) keeps today's text: closure_create_with_data, memdup of the receiver
+// for a value receiver (owns), the receiver itself for a pointer one.
+fn test_method_value_context_is_a_tagged_wrapper_under_owned_contexts() {
+	workdir := os.join_path(os.vtmp_dir(), 'closure_method_value_codegen_${os.getpid()}')
+	os.mkdir_all(workdir)!
+	defer {
+		os.rmdir_all(workdir) or {}
+	}
+	source_path := os.join_path(workdir, 'main.v')
+	os.write_file(source_path, 'module main
+
+struct Receiver {
+	value int
+}
+
+@[heap]
+struct PointerReceiver {
+	value int
+}
+
+fn (r Receiver) read() int {
+	return r.value
+}
+
+fn (r &PointerReceiver) peek() int {
+	return r.value
+}
+
+fn main() {
+	receiver := Receiver{
+		value: 10
+	}
+	pointer_receiver := &PointerReceiver{
+		value: 20
+	}
+	value_cb := receiver.read
+	pointer_cb := pointer_receiver.peek
+	println(value_cb() + pointer_cb())
+}
+')!
+	owned_cmd := '${test_vexe} -gc vgc -o - ${os.quoted_path(source_path)}'
+	owned_res := os.execute(owned_cmd)
+	assert owned_res.exit_code == 0, '${owned_cmd}\n${owned_res.output}'
+	owned := owned_res.output.replace('\r\n', '\n')
+	value_create := bounded_window(owned,
+		'builtin__closure__closure_create_tagged(_V_closure_main__Receiver_read_', 0, 300)
+	assert value_create.contains('builtin__memdup(&(struct _V_closure_main__Receiver_read_')
+	assert value_create.contains('._v105_slot = 0, .recv = *(&receiver)}')
+	pointer_create := bounded_window(owned,
+		'builtin__closure__closure_create_tagged(_V_closure_main__PointerReceiver_peek_', 0, 300)
+	assert pointer_create.contains('builtin__memdup(&(struct _V_closure_main__PointerReceiver_peek_')
+	assert pointer_create.contains('._v105_slot = 0, .recv = pointer_receiver}')
+	assert !owned.contains('builtin__closure__closure_create_with_data(_V_closure_main__')
+	value_ctx := bounded_window(owned, 'struct _V_closure_main__Receiver_read_', 0, 120)
+	assert value_ctx.contains('_Ctx {\n\tusize _v105_slot;\n\tmain__Receiver recv;\n};')
+	pointer_ctx := bounded_window(owned, 'struct _V_closure_main__PointerReceiver_peek_', 0, 120)
+	assert pointer_ctx.contains('_Ctx {\n\tusize _v105_slot;\n\tvoid* recv;\n};')
+	value_fn := bounded_window(owned, 'int _V_closure_main__Receiver_read_', 0, 300)
+	assert value_fn.contains('main__Receiver* a0 = (main__Receiver*)&((struct _V_closure_main__Receiver_read_')
+	pointer_fn := bounded_window(owned, 'int _V_closure_main__PointerReceiver_peek_', 0, 300)
+	assert pointer_fn.contains('main__PointerReceiver* a0 = (main__PointerReceiver*)((struct _V_closure_main__PointerReceiver_peek_')
+
+	pinned_cmd := '${test_vexe} -gc vgc -d vgc_closure_pinned -o - ${os.quoted_path(source_path)}'
+	pinned_res := os.execute(pinned_cmd)
+	assert pinned_res.exit_code == 0, '${pinned_cmd}\n${pinned_res.output}'
+	pinned := pinned_res.output.replace('\r\n', '\n')
+	assert !pinned.contains('_Ctx {\n\tusize _v105_slot;\n\tmain__Receiver recv;')
+	assert !pinned.contains('builtin__closure__closure_create_tagged(_V_closure_main__')
+	pinned_value := bounded_window(pinned,
+		'builtin__closure__closure_create_with_data(_V_closure_main__Receiver_read_', 0, 300)
+	assert pinned_value.contains('builtin__memdup(&receiver, sizeof(main__Receiver)), true)')
+	pinned_pointer := bounded_window(pinned,
+		'builtin__closure__closure_create_with_data(_V_closure_main__PointerReceiver_peek_', 0, 300)
+	assert pinned_pointer.contains(', pointer_receiver, false)')
+	pinned_fn := bounded_window(pinned, 'int _V_closure_main__Receiver_read_', 0, 300)
+	assert pinned_fn.contains('main__Receiver* a0 = g_closure.closure_get_data();')
+}
