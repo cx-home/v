@@ -247,3 +247,49 @@ fn test_control_named_curve_ecdsa_logs_in_and_reads_a_file() {
 	println('CONTROL ECDSA P-256 named curve: ${if e == '' { 'logged in, payload read' } else { e }}')
 	assert e == '', 'control (named-curve ECDSA): ${e}; sshd: ${sshd_log_tail(d)}'
 }
+
+fn two_fields(line string) string {
+	f := line.trim_space().split(' ')
+	if f.len < 2 {
+		return line.trim_space()
+	}
+	return '${f[0]} ${f[1]}'
+}
+
+// https://github.com/cx-home/v/issues/109 slice V1: the OpenSSH public key
+// line net.ssh2 derives from an ECDSA private key in PEM is public, so a
+// caller that logs in through libssh2's fromfile route (the mbedTLS backend
+// derives a public half for RSA only) can hand it in. Its first two fields
+// equal `ssh-keygen -y -f <key>` for a named-curve key and for an
+// explicit-parameter key (`ssh-keygen -m PEM` on macOS); an RSA key answers
+// an error.
+fn test_public_key_line_equals_ssh_keygen_y() {
+	if find_tool('ssh-keygen') == '' {
+		println('SKIPPED: no ssh-keygen on this box')
+		assert os.getenv('CX_TEST_SFTP_REQUIRED') != '1', 'CX_TEST_SFTP_REQUIRED=1 and no ssh-keygen'
+		return
+	}
+	dir := os.join_path(os.vtmp_dir(), 'v109_pkl_${os.getpid()}')
+	os.rmdir_all(dir) or {}
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	named := os.join_path(dir, 'ec_named')
+	os.write_file(named, named_curve_p256_pem()) or { panic(err) }
+	os.chmod(named, 0o600) or { panic(err) }
+	explicit := keygen(dir, 'ec_pem', ['-t', 'ecdsa', '-b', '256', '-m', 'PEM'])
+	for k in [named, explicit] {
+		pem := os.read_file(k) or { panic(err) }
+		line := ssh2.public_key_line(pem, '') or { 'error: ${err}' }
+		r := os.execute('${find_tool('ssh-keygen')} -y -f ${k}')
+		assert r.exit_code == 0, r.output
+		println('PUBLIC LINE ${os.base(k)}: ${two_fields(line) == two_fields(r.output)}')
+		assert two_fields(line) == two_fields(r.output), '${os.base(k)}: net.ssh2 ${line} != ssh-keygen -y ${r.output}'
+	}
+	rsa := keygen(dir, 'rsa_pem', ['-t', 'rsa', '-b', '2048', '-m', 'PEM'])
+	rpem := os.read_file(rsa) or { panic(err) }
+	if l := ssh2.public_key_line(rpem, '') {
+		assert false, 'an RSA key answered a line: ${l}'
+	}
+}
