@@ -7715,6 +7715,17 @@ fn vgc_dg_report(side &u8) {
 				hb := vgc_dg_h[j]
 				C.vgc_say(0x1938, unsafe { *(&u64(voidptr(hb))) })
 				C.vgc_say(0x193a, vgc_dg_born_meta(hb))
+				mut bix := u64(0xffffffff)
+				bn := C.vgc_atomic_load_u64(&vgc_young_born_n)
+				if vgc_young_born_objs != unsafe { nil } {
+					for q in 0 .. bn {
+						if q < vgc_young_born_cap && unsafe { vgc_young_born_objs[q] } == hb {
+							bix = q
+						}
+					}
+				}
+				C.vgc_say(0x193d, bix | (bn << 32))
+				C.vgc_say(0x193e, vgc_young_born_last | (vgc_dg_born_n << 32))
 				C.vgc_say(0x193c, u64(vgc_heap.gc_cycle))
 			}
 		}
