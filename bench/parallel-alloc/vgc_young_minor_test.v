@@ -108,12 +108,15 @@ fn test_no_minor_cycle_with_the_regime_off() {
 // minor cycles — the permanent rescan of its dirty span scans it beside the
 // permanent objects (vgc_rescan_perm_span); before the fix only the permanent
 // objects were scanned, the record was swept, and the read-back was torn.
+// The set-up needs a new cell in a permanent span's free slot, which only
+// VGC_PERM_FILL=1 allows (https://github.com/cx-home/v/issues/107 L2: with 0
+// a permanent span takes no further allocation), so both runs pin it.
 fn test_an_old_object_in_a_permanent_span_keeps_its_young_record_across_a_minor_cycle() {
 	exe := build('young/minor_perm.v', '')
 	defer {
 		os.rm(exe) or {}
 	}
-	r := os.execute('VGC_YOUNG=1 VGC_GCTRACE=2 STEPS=4000 ${os.quoted_path(exe)}')
+	r := os.execute('VGC_PERM_FILL=1 VGC_YOUNG=1 VGC_GCTRACE=2 STEPS=4000 ${os.quoted_path(exe)}')
 	assert r.exit_code == 0, r.output
 	assert r.output.contains(' same_span='), r.output
 	assert r.output.all_after('same_span=').int() > 0, 'no new cell took a permanent span:\n${r.output}'
@@ -126,7 +129,7 @@ fn test_the_verifier_counts_no_miss_over_the_permanent_spans() {
 	defer {
 		os.rm(exe) or {}
 	}
-	r := os.execute('VGC_YOUNG=1 VGC_GCTRACE=2 STEPS=4000 ${os.quoted_path(exe)}')
+	r := os.execute('VGC_PERM_FILL=1 VGC_YOUNG=1 VGC_GCTRACE=2 STEPS=4000 ${os.quoted_path(exe)}')
 	assert r.exit_code == 0, r.output
 	assert r.output.contains(' bad=0 '), r.output
 	assert r.output.all_after('minors=').int() > 0, r.output
