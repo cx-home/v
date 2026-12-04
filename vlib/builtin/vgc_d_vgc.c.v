@@ -2046,9 +2046,10 @@ __global vgc_perm_clear_zero = false
 
 // https://github.com/cx-home/v/issues/107 S4: at a full cycle's termination a
 // dirty or born permanent span scans only its permanent and marked objects
-// (vgc_rescan_perm_span). VGC_PERM_TERM_MARKED=1 turns it on; 0, the default
-// until the collector-root levers' graded read, scans every allocated object.
-__global vgc_perm_term_marked = false
+// (vgc_rescan_perm_span). On by default (design-v107h 10:23 ET 12-04: the
+// issue closes with the fix on); VGC_PERM_TERM_MARKED=0 keeps the old scan of
+// every allocated object as a knob.
+__global vgc_perm_term_marked = true
 // the perm_bits slab: 272-byte buffers (perm_bits + young_bits), bump-carved,
 // never returned (a span keeps its buffer across recycling, zeroed by span_init)
 __global vgc_perm_slab_cur = usize(0)
@@ -3576,7 +3577,7 @@ pub fn vgc_init() {
 		// cx-home/v#107 S4: the termination re-scan of a permanent span
 		ptm_env := C.getenv(c'VGC_PERM_TERM_MARKED')
 		if ptm_env != unsafe { nil } {
-			vgc_perm_term_marked = C.atoll(ptm_env) == 1
+			vgc_perm_term_marked = C.atoll(ptm_env) != 0
 		}
 		// cx-home/v#56 step 1: the young regime (the old generation's card barrier)
 		young_env := C.getenv(c'VGC_YOUNG')

@@ -41,8 +41,8 @@
 // cause outside S3's class, keeps the list in some rounds).
 //
 // S4: at the termination re-scan a dirty (or born) PERMANENT span scans only
-// its permanent and marked objects (switch VGC_PERM_TERM_MARKED=1; 0, the
-// default until the graded read, scans every allocated object as before):
+// its permanent and marked objects (on by default; VGC_PERM_TERM_MARKED=0
+// scans every allocated object as before):
 // arm D (keepers promoted among dropped fillers, so the permanent spans have
 // free slots; a worker's forward list lands its first nodes there, is
 // dropped, and the keepers are stored into through every middle) — in 4 of 5
@@ -50,7 +50,8 @@
 // unmarked non-permanent objects of permanent spans, nor more than the
 // keepers + 8 objects of them, and the most live MB stays within the base +
 // 4 MB (red, switch off: the dead list's first nodes are scanned as roots and
-// the whole ~80 MB list is kept while the stores run). teeth.v TEETH=P under
+// the whole ~80 MB list is kept while the stores run; VGC_PERM_TERM_MARKED=0
+// reads the same). teeth.v TEETH=P under
 // -d vgc_cm_verify: a marked non-permanent Box in a permanent span, filled in
 // the middle with the only pointer to an old Item, keeps it: missed 0, x3.
 //
@@ -221,7 +222,7 @@ fn test_a_dead_object_in_a_permanent_span_keeps_no_dead_graph() {
 	defer {
 		os.rm(exe) or {}
 	}
-	r := os.execute('ARM=D VGC_CM=1 VGC_PERM_TERM_MARKED=1 ${os.quoted_path(exe)}')
+	r := os.execute('ARM=D VGC_CM=1 ${os.quoted_path(exe)}')
 	assert r.exit_code == 0, 'D: ${r.output}'
 	mut rs := []RoundD{}
 	for line in r.output.split_into_lines() {
@@ -269,7 +270,7 @@ fn test_a_marked_object_in_a_permanent_span_keeps_its_referent() {
 		os.rm(exe) or {}
 	}
 	for k in 0 .. 3 {
-		r := os.execute('TEETH=P VGC_CM=1 VGC_PERM_TERM_MARKED=1 ${os.quoted_path(exe)}')
+		r := os.execute('TEETH=P VGC_CM=1 ${os.quoted_path(exe)}')
 		eprintln('teeth P run ${k}: ${r.output.trim_space()}')
 		assert r.exit_code == 0 && r.output.contains(' bad=0 missed=0'), r.output
 	}
