@@ -91,8 +91,11 @@ fn test_vgc_perm_0_turns_the_generation_off() {
 // cx-home/v#15 / cx-private's repr-guard red on fe3095ab6: the first cycle
 // promotes nothing unless the program asked (vgc_set_permanent), so ~8 MB held
 // across it and dropped after is reclaimed by the next collections. The teeth:
-// VGC_PERM_CYCLE=1 (the old automatic promotion) keeps it for the life of the
-// process.
+// the program asking (PERM_TEETH=1: vgc_set_permanent before that collection)
+// keeps the strings for the life of the process. (VGC_PERM_CYCLE=1, the old
+// teeth, no longer keeps them: its promotion is the first pacer cycle inside
+// the fill, and it leaves young the array a stack word names —
+// https://github.com/cx-home/v/issues/113 — the strings then die with it.)
 fn test_no_automatic_promotion_of_the_first_cycles_live_set() {
 	exe := build_src('perm_transient.v', '')
 	defer {
@@ -103,10 +106,10 @@ fn test_no_automatic_promotion_of_the_first_cycles_live_set() {
 	assert !r.output.contains('] perm spans='), 'promoted without a request: ${r.output}'
 	held := r.output.all_after('held_kb=').int()
 	assert held < 2048, 'the dropped transient stayed live: ${held} KB\n${r.output}'
-	t := os.execute('VGC_PERM_CYCLE=1 ${os.quoted_path(exe)}')
+	t := os.execute('PERM_TEETH=1 ${os.quoted_path(exe)}')
 	assert t.exit_code == 0, t.output
 	theld := t.output.all_after('held_kb=').int()
-	assert theld > 6144, 'no teeth: VGC_PERM_CYCLE=1 held only ${theld} KB\n${t.output}'
+	assert theld > 6144, 'no teeth: PERM_TEETH=1 held only ${theld} KB\n${t.output}'
 }
 
 // cx-home/v#15: vgc_set_permanent's epoch — the promotion cycle runs while

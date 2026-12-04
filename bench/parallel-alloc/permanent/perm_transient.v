@@ -4,14 +4,21 @@
 // data immortal (cx-private's bench/repr read +1.0 input copy on its xml, cx
 // and cxel formats on fe3095ab6). The transient here is ~8 MB of 64-byte
 // strings, held across the first gc_collect, then dropped; the live heap after
-// two more collections is printed as `after_kb=`.
+// two more collections is printed as `after_kb=`. PERM_TEETH=1 asks for the
+// promotion (vgc_set_permanent before that collection): the strings become
+// permanent and stay, which the test reads as its teeth.
 module main
+
+import os
 
 @[noinline]
 fn hold_transient(n int) int {
 	mut xs := []string{cap: n}
 	for i in 0 .. n {
 		xs << 'transient-record-${i:08}-'.repeat(2)
+	}
+	if os.getenv('PERM_TEETH') == '1' {
+		vgc_set_permanent()
 	}
 	gc_collect() // the first cycle: the transient is live here
 	mut total := 0
