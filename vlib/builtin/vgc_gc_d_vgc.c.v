@@ -342,6 +342,9 @@ fn vgc_gc_start() {
 		}
 		if vgc_minor_this_cycle {
 			vgc_minor_cards()
+			if vgc_young_age_n != 0 {
+				vgc_young_age_scan() // cx-home/v#114
+			}
 		}
 	}
 	vgc_roots_par_n = 1
@@ -428,7 +431,9 @@ fn vgc_gc_start() {
 	if !vgc_minor_this_cycle {
 		vgc_young_end(marked)
 	}
-	vgc_young_age_cards() // cx-home/v#114: after this stop's cards are read
+	if vgc_young_mode != 0 {
+		vgc_young_age_note() // cx-home/v#114: the next minor scans what it notes
+	}
 	vgc_wb_set(vgc_wb_regime())
 	vgc_ph[6] = C.vgc_now_ns()
 	vgc_mark_adapt(marked) // cx-home/v#16: the next cycle's marker count
@@ -1952,24 +1957,30 @@ fn vgc_perm_exclude_stack_refs() u64 {
 }
 
 // vgc_stack_ref_one is the walk's step for one word: the permanent
-// promotion's exclusion, or the young regime's aging guard (cx-home/v#114).
+// promotion's exclusion, or the young regime's note (cx-home/v#114).
 @[inline]
 fn vgc_stack_ref_one(a usize, young bool) u64 {
 	if young {
-		return vgc_young_age_card_one(a)
+		return vgc_young_age_note_one(a)
 	}
 	return vgc_perm_exclude_one(a)
 }
 
-// https://github.com/cx-home/v/issues/114: the objects the last cycle under
-// the young regime found named by a thread's stack, registers or spill while
-// old (marked), whose page's card it left set (vgc_young_age_cards).
-__global vgc_young_age_carded = u64(0)
+// https://github.com/cx-home/v/issues/114: the old objects the last cycle
+// under the young regime found named by a thread's stack, registers or
+// safe-region spill (vgc_young_age_note): their bases, in a buffer outside the
+// heap, which the next minor scans whole (vgc_young_age_scan). Not the cards:
+// a full cycle ends with every card clear (vgc_young_end), which the minor's
+// card walk and vgc_young_cards_test read.
+__global vgc_young_age_objs = &usize(unsafe { nil })
+__global vgc_young_age_cap = u64(0)
+__global vgc_young_age_n = u64(0)
+// the objects the last cycle's end noted
+__global vgc_young_age_noted = u64(0)
 
-// vgc_young_age_card_one sets the card of the page holding the object a
-// names, if a is a word into an old (allocated and marked) object of a
-// scanned span: the next minor re-scans that object whole (vgc_minor_cards).
-fn vgc_young_age_card_one(a usize) u64 {
+// vgc_young_age_note_one notes the base of the object a names, if a is a word
+// into an old (allocated and marked) object of a scanned span.
+fn vgc_young_age_note_one(a usize) u64 {
 	if a < vgc_arena_lo || a >= vgc_arena_hi {
 		return 0
 	}
@@ -1987,29 +1998,75 @@ fn vgc_young_age_card_one(a usize) u64 {
 	if unsafe { span.alloc_bits[b] & span.mark_bits[b] & m } == 0 {
 		return 0
 	}
-	vgc_card_mark(span.base + usize(idx) * usize(span.elem_size))
+	base := span.base + usize(idx) * usize(span.elem_size)
+	if vgc_young_age_n > 0 && unsafe { vgc_young_age_objs[vgc_young_age_n - 1] } == base {
+		return 0
+	}
+	if vgc_young_age_n == vgc_young_age_cap {
+		ncap := if vgc_young_age_cap == 0 { u64(512) } else { vgc_young_age_cap * 2 }
+		nb := &usize(C.vgc_os_alloc(usize(ncap) * sizeof(usize)))
+		if nb == unsafe { nil } {
+			return 0
+		}
+		if vgc_young_age_objs != unsafe { nil } {
+			unsafe {
+				C.memcpy(nb, vgc_young_age_objs, usize(vgc_young_age_n) * sizeof(usize))
+			}
+			C.vgc_os_free(vgc_young_age_objs, usize(vgc_young_age_cap) * sizeof(usize))
+		}
+		vgc_young_age_objs = nb
+		vgc_young_age_cap = ncap
+	}
+	unsafe {
+		vgc_young_age_objs[vgc_young_age_n] = base
+	}
+	vgc_young_age_n++
 	return 1
 }
 
-// vgc_young_age_cards (STW, at the end of every cycle — full or minor —
-// under the armed young regime; https://github.com/cx-home/v/issues/114): an
-// object a thread's stack, registers or safe-region spill names may be in the
-// middle of its initialisation (a struct literal whose next field's
-// expression allocated, or whose own allocation ran the stop:
-// vgc_malloc_typed_opts claims the slot before the pacer's check). The cycle
-// just marked it, so it is old, and its remaining initialising stores carry no
-// card barrier: a minor would never trace what they add. Its page's card is
-// left set after this stop's cards were read and cleared, so the next minor
-// scans it whole and shades what those stores added; if that minor's stop
-// lands in the initialisation again, its end sets the card again. The object
-// stays old (marked), so an old object that already points at it needs no
-// re-scan. The sources are vgc_perm_exclude_stack_refs's (one walk). With the
-// regime off (VGC_YOUNG=0, the default) vgc_young_on is 0 and nothing runs.
-fn vgc_young_age_cards() {
+// vgc_young_age_note (STW, at the end of every cycle — full or minor — under
+// the armed young regime; https://github.com/cx-home/v/issues/114): an object
+// a thread's stack, registers or safe-region spill names may be in the middle
+// of its initialisation (a struct literal whose next field's expression
+// allocated, or whose own allocation ran the stop: vgc_malloc_typed_opts
+// claims the slot before the pacer's check). The cycle just marked it, so it
+// is old, and its remaining initialising stores carry no card barrier: a minor
+// would never trace what they add. It is noted, and the next minor scans it
+// whole (vgc_young_age_scan) and shades what those stores added; if that
+// minor's stop lands in the initialisation again, its end notes it again. The
+// object stays old (marked), so an old object that already points at it needs
+// no re-scan. The sources are vgc_perm_exclude_stack_refs's (one walk). With
+// the regime off (VGC_YOUNG=0, the default) vgc_young_on is 0 and nothing
+// is noted.
+fn vgc_young_age_note() {
+	vgc_young_age_n = 0
 	if vgc_young_on == 0 {
+		vgc_young_age_noted = 0
 		return
 	}
-	vgc_young_age_carded = vgc_stack_refs_walk(true)
+	vgc_young_age_noted = vgc_stack_refs_walk(true)
+}
+
+// vgc_young_age_scan (STW, a minor's mark, beside vgc_minor_cards) scans
+// whole every object the last cycle's end noted that is still old.
+fn vgc_young_age_scan() {
+	for i in 0 .. vgc_young_age_n {
+		base := unsafe { vgc_young_age_objs[i] }
+		span := vgc_find_span(voidptr(base))
+		if span == unsafe { nil } || !span.in_use || span.elem_size == 0 || base < span.base
+			|| span.alloc_bits == unsafe { nil } || span.mark_bits == unsafe { nil } {
+			continue
+		}
+		idx := u32((base - span.base) / usize(span.elem_size))
+		if idx >= span.nelems {
+			continue
+		}
+		if unsafe { span.alloc_bits[idx >> 3] & span.mark_bits[idx >> 3] & (u8(1) << (idx & 7)) } == 0 {
+			continue
+		}
+		vgc_scan_range(base, base + usize(span.elem_size), 0)
+	}
+	vgc_young_age_n = 0
 }
 
 // vgc_stack_refs_walk visits every aligned word of every registered thread's
@@ -2327,7 +2384,9 @@ fn vgc_gc_start_concurrent() {
 
 	marked := vgc_count_marked()
 	vgc_young_end(marked) // cx-home/v#56 lever 12: armed by the marked set
-	vgc_young_age_cards() // cx-home/v#114: after the cards are cleared
+	if vgc_young_mode != 0 {
+		vgc_young_age_note() // cx-home/v#114: the next minor scans what it notes
+	}
 	vgc_wb_set(vgc_wb_regime()) // cx-home/v#15: the permanent regime stays
 	vgc_full_marked = marked
 	vgc_ph[6] = C.vgc_now_ns()
