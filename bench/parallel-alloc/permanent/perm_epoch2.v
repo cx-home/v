@@ -8,7 +8,8 @@
 // Prints one line:
 //   first_mark_us=<full mark before the 2nd epoch> first_traced_kb=<marked - perm>
 //   next_mark_us=<the full after the promotion> next_traced_kb=<marked - perm>
-//   perm_kb=<generation> bad=<records not intact>
+//   perm_kb=<generation> boot_bitmap_b / load_bitmap_b=<the permanent range's page
+//   bitmap after each promotion: the second replaces the first> bad=<records not intact>
 module main
 
 import os
@@ -56,6 +57,7 @@ fn main() {
 	boot := build(2000, 'boot')
 	vgc_set_permanent()
 	gc_collect()
+	boot_pages := vgc_perm_pages_bytes()
 	// the bulk load: a record (~48 B) + its string (~16-32 B) ~ 80 B per record
 	n := mb * 1024 * 1024 / 80
 	mut load := build(n, 'load')
@@ -88,5 +90,5 @@ fn main() {
 		}
 	}
 	_, _, perm := vgc_last_full_probe()
-	println('first_mark_us=${first_mark} first_traced_kb=${first_traced} next_mark_us=${next_mark} next_traced_kb=${next_traced} perm_kb=${perm / 1024} bad=${bad} missed=${vgc_cm_verify_missed_count()}')
+	println('first_mark_us=${first_mark} first_traced_kb=${first_traced} next_mark_us=${next_mark} next_traced_kb=${next_traced} perm_kb=${perm / 1024} boot_bitmap_b=${boot_pages} load_bitmap_b=${vgc_perm_pages_bytes()} bad=${bad} missed=${vgc_cm_verify_missed_count()}')
 }

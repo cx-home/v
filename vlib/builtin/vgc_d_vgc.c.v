@@ -2010,6 +2010,12 @@ pub fn vgc_last_full_probe() (u64, u64, u64) {
 	return vgc_mark_last_ns, vgc_full_marked, vgc_perm_bytes
 }
 
+// vgc_perm_pages_bytes reports the permanent range's page bitmap (bytes); a
+// promotion that widens the range replaces it (cx-home/v#107 L3).
+pub fn vgc_perm_pages_bytes() u64 {
+	return u64(vgc_perm_pages_n) * 8
+}
+
 // vgc_cm_verify_missed_count reports the objects -d vgc_cm_verify found
 // unmarked after a cycle, in all (0 under other builds).
 pub fn vgc_cm_verify_missed_count() u64 {
