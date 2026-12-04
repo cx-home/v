@@ -7514,6 +7514,18 @@ __global vgc_dg_h = [64]usize{}
 __global vgc_dg_hoff = [64]usize{}
 __global vgc_dg_hm = [64]int{}
 __global vgc_dg_hn = 0
+__global vgc_dg_ring = [65536]usize{}
+__global vgc_dg_ring_n = u32(0)
+
+fn vgc_dg_born_black(base usize) bool {
+	n := if vgc_dg_ring_n > 65536 { u32(65536) } else { vgc_dg_ring_n }
+	for i in 0 .. n {
+		if vgc_dg_ring[i] == base {
+			return true
+		}
+	}
+	return false
+}
 
 fn vgc_dg_stack_names(lo usize, hi usize) bool {
 	self_idx := C.vgc_get_cache_idx()
@@ -7622,6 +7634,9 @@ fn vgc_dg_report(side &u8) {
 						}
 						if span.perm != 0 {
 							fl |= 32
+						}
+						if vgc_dg_born_black(olo) {
+							fl |= 64
 						}
 						vgc_dg_hm[vgc_dg_hn] = fl | (k << 8)
 						vgc_dg_hn++
