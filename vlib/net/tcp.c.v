@@ -3,6 +3,7 @@ module net
 import io
 import time
 import strings
+import sync.stdatomic
 
 pub const tcp_default_read_timeout = 30 * time.second
 pub const tcp_default_write_timeout = 30 * time.second
@@ -366,6 +367,11 @@ pub mut:
 	accept_timeout  time.Duration
 	accept_deadline time.Time
 	is_blocking     bool = true
+	// closed is set (atomically) by close() before the socket is shut down, so an
+	// accept() woken by that close in another thread returns an error instead of
+	// calling accept() on a stored fd number the next listener may already reuse
+	// (https://github.com/cx-home/v/issues/111).
+	closed u64
 }
 
 @[params]
@@ -510,6 +516,9 @@ pub fn (mut l TcpListener) accept_only() !&TcpConn {
 			l.wait_for_accept()!
 		}
 	}
+	if stdatomic.load_u64(&l.closed) != 0 {
+		return error('accept: the listener is closed')
+	}
 
 	mut new_handle := $if is_coroutine ? {
 		C.photon_accept(l.sock.handle, 0, 0, tcp_default_read_timeout)
@@ -520,6 +529,9 @@ pub fn (mut l TcpListener) accept_only() !&TcpConn {
 	if !l.is_blocking && new_handle <= 0 {
 		if code in [int(error_einprogress), int(error_ewouldblock), int(error_eagain), C.EINTR] {
 			l.wait_for_accept()!
+			if stdatomic.load_u64(&l.closed) != 0 {
+				return error('accept: the listener is closed')
+			}
 			new_handle = $if is_coroutine ? {
 				C.photon_accept(l.sock.handle, 0, 0, tcp_default_read_timeout)
 			} $else {
@@ -563,6 +575,7 @@ pub fn (mut c TcpListener) wait_for_accept() ! {
 }
 
 pub fn (mut c TcpListener) close() ! {
+	stdatomic.store_u64(&c.closed, 1)
 	c.sock.close()!
 }
 
