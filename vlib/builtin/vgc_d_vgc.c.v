@@ -1850,6 +1850,13 @@ __global vgc_force_full = u32(0)
 // (vgc_pace_due; VGC_PACE_RECHECK=0 off), and the calls that stood down
 __global vgc_pace_recheck = true
 __global vgc_pace_stood_down = u64(0)
+// cx-home/v#107 L5 (gc_collect_if_due): the heap the last cycle left (heap_live at its end,
+// the base the trigger's range starts from), the cache slot + 1 of a thread whose
+// vgc_collect_if_due is running a cycle before the trigger (vgc_pace_due lets that thread's
+// call through below the trigger), and the cycles it ran
+__global vgc_due_base = u64(0)
+__global vgc_due_request = u32(0)
+__global vgc_due_runs = u64(0)
 // cx-home/v#56 lever 10: the gate reads the card through the table of chunk
 // tables (vgc_chunk_cards in vgc_platform.h: one byte a page, 8,192 a 64 MB
 // chunk, found from the stored-into address by one shift) — any arena's,
@@ -1984,6 +1991,88 @@ pub fn vgc_spans_in_use() u64 {
 // minor cycles that follow it (cx-home/v#56 step 2; 0 before the first).
 pub fn vgc_full_goal_probe() u64 {
 	return vgc_full_goal
+}
+
+// vgc_due_probe reports what gc_collect_if_due reads (cx-home/v#107 L5): the heap the last
+// cycle left, the heap now (flushed plus every thread's unflushed delta), the trigger, and the
+// cycles gc_collect_if_due ran.
+pub fn vgc_due_probe() (u64, u64, u64, u64) {
+	return C.vgc_atomic_load_u64(&vgc_due_base), vgc_due_live(), C.vgc_atomic_load_u64(&vgc_heap.next_gc), vgc_due_runs
+}
+
+// vgc_due_live is heap_live with every thread's unflushed live delta folded in — a racy read
+// of each slot, exact for the calling thread's own (the flush is ~1 MB a thread, so the
+// flushed count alone can stand a few MB behind a statement's start).
+fn vgc_due_live() u64 {
+	mut live := i64(C.vgc_atomic_load_u64(&vgc_heap.heap_live))
+	for ci in 0 .. vgc_heap.ncaches {
+		live += unsafe { vgc_cache(ci).live_delta }
+	}
+	return if live > 0 { u64(live) } else { 0 }
+}
+
+// vgc_due_reached: the heap since the last cycle is at or over pct % of the way from that
+// cycle's end to the trigger (a trigger at or under the base: due).
+fn vgc_due_reached(pct int) bool {
+	base := C.vgc_atomic_load_u64(&vgc_due_base)
+	goal := C.vgc_atomic_load_u64(&vgc_heap.next_gc)
+	live := vgc_due_live()
+	if goal <= base {
+		return true
+	}
+	if live <= base {
+		return false
+	}
+	return (live - base) * 100 >= (goal - base) * u64(pct)
+}
+
+// vgc_collect_if_due runs one cycle now when the heap is at or over pct % of the way to the
+// trigger and no cycle is in flight — the cycle the trigger would start (vgc_gc_start picks
+// minor / stop-the-world / concurrent as for a paced call; not a forced full, no trim) —
+// and answers whether it ran one (cx-home/v#107 L5: a caller collects at a statement's start
+// instead of inside it). pct <= 0: never.
+fn vgc_collect_if_due(pct int) bool {
+	if pct <= 0 || C.vgc_atomic_load_u32(&vgc_heap.gc_enabled) == 0 {
+		return false
+	}
+	if C.vgc_atomic_load_u32(&vgc_heap.gc_phase) != vgc_phase_off || !vgc_due_reached(pct) {
+		return false
+	}
+	vgc_ensure_registered()
+	ci := C.vgc_get_cache_idx()
+	if ci < 0 {
+		return false
+	}
+	before := C.vgc_atomic_load_u64(&vgc_heap.gc_cycle)
+	C.vgc_atomic_store_u32(&vgc_due_request, u32(ci + 1))
+	vgc_collect_due_run()
+	C.vgc_atomic_store_u32(&vgc_due_request, 0)
+	ran := C.vgc_atomic_load_u64(&vgc_heap.gc_cycle) != before
+	if ran {
+		vgc_due_runs++
+	}
+	if C.vgc_atomic_load_u32(&vgc_heap.gc_stop_flag) != 0 {
+		vgc_safepoint()
+	}
+	return ran
+}
+
+// vgc_collect_due_run lays the collection's entry on zeroed stack, as vgc_force_collect does
+// (cx-home/v#102).
+fn vgc_collect_due_run() {
+	C.vgc_clear_caller_dead_stack()
+	vgc_collect_due_body()
+}
+
+@[noinline]
+fn vgc_collect_due_body() {
+	ci := C.vgc_get_cache_idx()
+	unsafe {
+		C.vgc_clear_dead_stack(vgc_cache(ci).stack_limit_lo, vgc_cache(ci).stack_limit_hi)
+		C.vgc_run_gc_spilled(&vgc_cache(ci).stack_lo, &vgc_cache(ci).stack_hi, &vgc_cache(ci).spill_hi,
+			vgc_cache(ci).stack_base)
+		C.vgc_clear_dead_stack(vgc_cache(ci).stack_limit_lo, vgc_cache(ci).stack_limit_hi)
+	}
 }
 
 // vgc_stw_last_pause_probe reports the last stop-the-world pause (ns) the

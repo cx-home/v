@@ -466,6 +466,7 @@ fn vgc_gc_start() {
 	vgc_acct_threads_prev = vgc_acct_threads
 	vgc_acct_threads = acct_threads
 	C.vgc_atomic_store_u64(&vgc_heap.heap_live, marked)
+	C.vgc_atomic_store_u64(&vgc_due_base, marked) // cx-home/v#107 L5: the trigger range's base
 
 	// === Phase 4: Sweep ===
 	vgc_heap.sweep_gen++
@@ -2116,6 +2117,7 @@ fn vgc_gc_start_concurrent() {
 	vgc_acct_threads_prev = vgc_acct_threads
 	vgc_acct_threads = acct_threads
 	C.vgc_atomic_store_u64(&vgc_heap.heap_live, marked)
+	C.vgc_atomic_store_u64(&vgc_due_base, marked) // cx-home/v#107 L5: the trigger range's base
 
 	// Sweep, stopped: no span is freed during the middle, so this is the STW
 	// collector's sweep. vgc_protect_cached_spans first, as there (a span a
@@ -5632,6 +5634,11 @@ fn vgc_pace_due() bool {
 		return true
 	}
 	if C.vgc_atomic_load_u32(&vgc_force_full) != 0 {
+		return true
+	}
+	// cx-home/v#107 L5: this thread's gc_collect_if_due asked for this cycle below the trigger
+	due := C.vgc_atomic_load_u32(&vgc_due_request)
+	if due != 0 && int(due) == C.vgc_get_cache_idx() + 1 {
 		return true
 	}
 	if C.vgc_atomic_load_u64(&vgc_heap.heap_live) >= C.vgc_atomic_load_u64(&vgc_heap.next_gc) {

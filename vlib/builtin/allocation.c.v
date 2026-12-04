@@ -848,6 +848,20 @@ pub fn gc_memory_use() usize {
 	}
 }
 
+// gc_collect_if_due runs one collection now when the heap allocated since the last one is at or
+// over `pct` % of the way to the collector's next trigger and no collection is in flight — the
+// collection the trigger itself would start (not a forced full cycle) — and answers whether it
+// ran one. A program calls it at a boundary (before a statement runs) so a collection that
+// would fall inside the work falls before it (https://github.com/cx-home/v/issues/107 L5).
+// pct <= 0, or no collector that paces: false, nothing done.
+pub fn gc_collect_if_due(pct int) bool {
+	$if vgc ? {
+		return vgc_collect_if_due(pct)
+	} $else {
+		return false
+	}
+}
+
 // GcChurnMetric selects what gc_collect_if_churned measures growth against.
 pub enum GcChurnMetric {
 	// committed — sum of arena bytes carved (vgc: Σ arenas.used; boehm:
