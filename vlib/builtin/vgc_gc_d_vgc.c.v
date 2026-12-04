@@ -1871,12 +1871,16 @@ fn vgc_perm_promote() {
 		// stop's end); the cards are the chunk tables' (vgc_chunk_cards, lever 10)
 		vgc_perm_len = hi - lo
 		// the page bitmap over the range (a promotion that widened the range
-		// takes a fresh one; the old is left to the OS at exit — promotions are
-		// one or two per process)
+		// takes a fresh one and frees the old: nothing reads the bitmap outside
+		// this stop since the barrier's gate moved to the chunk cards (lever 10),
+		// so no mutator holds it — cx-home/v#107 L3, a later epoch per load)
 		if hi > lo {
 			npg := (hi - lo + vgc_page_size - 1) / vgc_page_size
 			nwords := (npg + 63) / 64
 			if nwords > vgc_perm_pages_n || vgc_perm_pages == unsafe { nil } {
+				if vgc_perm_pages != unsafe { nil } {
+					C.vgc_os_free(voidptr(vgc_perm_pages), vgc_perm_pages_n * 8)
+				}
 				vgc_perm_pages = unsafe { &u64(C.vgc_os_alloc(nwords * 8)) }
 				vgc_perm_pages_n = if vgc_perm_pages != unsafe { nil } { nwords } else { 0 }
 			}
