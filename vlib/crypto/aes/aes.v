@@ -21,7 +21,7 @@ mut:
 	enc []u32
 	dec []u32
 	// hw: enc / dec hold the round keys of the processor's AES instructions
-	// (aes_block_arm64.h), not the generic schedule.
+	// (aes_block_arm64.h / aes_block_amd64.h), not the generic schedule.
 	hw bool
 }
 
@@ -57,6 +57,9 @@ pub fn new_cipher(key []u8) cipher.Block {
 		if c := new_cipher_arm64(key) {
 			return c
 		}
+		if c := new_cipher_amd64(key) {
+			return c
+		}
 	}
 	return new_cipher_generic(key)
 }
@@ -82,7 +85,11 @@ pub fn (c &AesCipher) encrypt(mut dst []u8, src []u8) {
 		if hw_inexact_overlap(dst, src) {
 			panic('crypto.aes: invalid buffer overlap')
 		}
-		unsafe { C.v_aes_arm64_encrypt_block(&c.enc[0], c.enc.len / 4 - 1, &dst[0], &src[0]) }
+		$if amd64 {
+			unsafe { C.v_aes_amd64_encrypt_block(&c.enc[0], c.enc.len / 4 - 1, &dst[0], &src[0]) }
+		} $else {
+			unsafe { C.v_aes_arm64_encrypt_block(&c.enc[0], c.enc.len / 4 - 1, &dst[0], &src[0]) }
+		}
 		return
 	}
 	// if subtle.inexact_overlap(dst[:block_size], src[:block_size]) {
@@ -108,7 +115,11 @@ pub fn (c &AesCipher) decrypt(mut dst []u8, src []u8) {
 		if hw_inexact_overlap(dst, src) {
 			panic('crypto.aes: invalid buffer overlap')
 		}
-		unsafe { C.v_aes_arm64_decrypt_block(&c.dec[0], c.dec.len / 4 - 1, &dst[0], &src[0]) }
+		$if amd64 {
+			unsafe { C.v_aes_amd64_decrypt_block(&c.dec[0], c.dec.len / 4 - 1, &dst[0], &src[0]) }
+		} $else {
+			unsafe { C.v_aes_arm64_decrypt_block(&c.dec[0], c.dec.len / 4 - 1, &dst[0], &src[0]) }
+		}
 		return
 	}
 	if subtle.inexact_overlap(dst[..block_size], src[..block_size]) {
