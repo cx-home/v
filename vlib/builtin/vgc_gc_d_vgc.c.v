@@ -1630,6 +1630,27 @@ fn vgc_rescan_perm_span(span &VGC_Span, dirty bool, term bool, w int) (u64, u64,
 		pbyte := unsafe { span.perm_bits[b] }
 		sel := if !dirty {
 			unsafe { yb[b] }
+		} else if term && vgc_perm_term_marked && !vgc_minor_this_cycle
+			&& span.mark_bits != unsafe { nil } {
+			// https://github.com/cx-home/v/issues/107 S4: at a full cycle's
+			// termination a dirty or born permanent span scans its PERMANENT
+			// and its MARKED objects only, as S3 does for the other spans.
+			// Stop 2 runs vgc_cm_roots, then this re-scan, then vgc_cm_drain.
+			// The re-scan is needed only for black objects whose words changed
+			// after their scan (a barrier store, an initialising store into a
+			// marked newborn) and for the permanent ones (pre-marked, never
+			// traced: every one is scanned, so young_bits is re-taken in full
+			// below). Black implies marked or permanent. An unmarked
+			// non-permanent object is white: dead, or reached from the roots
+			// or a marked object in the drain, which scans all its words then.
+			// Scanning every allocated object kept, for the cycle, whatever a
+			// dead one in the span's free slots named (K4: 31.3 MB newly marked
+			// by this re-scan at one termination, gone at a stop-the-world
+			// echo). A concurrent cycle sets vgc_minor_this_cycle = false at
+			// its start, and the clear walk starts a permanent span's mark bits
+			// from perm_bits (vgc_clear_mark_bits); the minor guard and the
+			// perm_bits term keep both true by construction.
+			unsafe { span.alloc_bits[b] & (pbyte | span.mark_bits[b]) }
 		} else if term {
 			unsafe { span.alloc_bits[b] }
 		} else if vgc_minor_this_cycle && span.mark_bits != unsafe { nil } {
