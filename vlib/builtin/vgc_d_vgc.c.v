@@ -1697,6 +1697,15 @@ __global vgc_perm_spans = u64(0)
 __global vgc_perm_bytes = u64(0)
 __global vgc_perm_rescan_ns = u64(0)
 __global vgc_perm_promoted_cycle = u64(0)
+// cx-home/cx-core-code#273 P9 (the room after a load's epoch): VGC_ROOM_AFTER_EPOCH_MB=n,
+// 0 = off (today). A promotion that adds n MB or more to the permanent generation arms
+// vgc_room_once; the trigger update that follows sets the next trigger at no less than
+// the marked set + n MB, ONCE (the trigger after the next collection is the pacer's
+// own). cx's start-up epoch promotes under 1 MB, so a process with no load site never
+// arms it.
+__global vgc_room_after_epoch = u64(0)
+__global vgc_room_once = u64(0)
+__global vgc_room_fired = u64(0)
 // the epoch (vgc_set_permanent): the candidate bits of every span in use at
 // the call, one 136-byte row per span in one vgc_os_alloc'd block, released
 // by the promotion
@@ -2035,6 +2044,12 @@ pub fn vgc_arenas_count() int {
 // arena space the heap has touched, which an arena never gives back (cx-home/v#65's
 // evidence: the pages a thread per request strands, against the inline run's).
 // A diagnostic read for a quiet heap.
+// vgc_room_probe answers the next trigger (next_gc), how many times the room after
+// an epoch was applied, and whether one is armed (cx-home/cx-core-code#273 P9).
+pub fn vgc_room_probe() (u64, u64, u64) {
+	return C.vgc_atomic_load_u64(&vgc_heap.next_gc), vgc_room_fired, vgc_room_once
+}
+
 pub fn vgc_carved_probe() u64 {
 	mut carved := u64(0)
 	for i in 0 .. vgc_arenas_count() {
@@ -3600,6 +3615,14 @@ pub fn vgc_init() {
 		ptm_env := C.getenv(c'VGC_PERM_TERM_MARKED')
 		if ptm_env != unsafe { nil } {
 			vgc_perm_term_marked = C.atoll(ptm_env) != 0
+		}
+		// cx-home/cx-core-code#273 P9: the room after a load's epoch (vgc_room_after_epoch)
+		room_env := C.getenv(c'VGC_ROOM_AFTER_EPOCH_MB')
+		if room_env != unsafe { nil } {
+			rv := C.atoll(room_env)
+			if rv > 0 && rv <= 65536 {
+				vgc_room_after_epoch = u64(rv) * 1024 * 1024
+			}
 		}
 		// cx-home/v#56 step 1: the young regime (the old generation's card barrier)
 		young_env := C.getenv(c'VGC_YOUNG')

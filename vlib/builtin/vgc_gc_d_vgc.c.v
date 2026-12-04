@@ -1875,6 +1875,11 @@ fn vgc_perm_promote() {
 		}
 		vgc_perm_range_set(lo, hi)
 		vgc_perm_spans = nsp
+		// cx-home/cx-core-code#273 P9: an epoch that adds the room's size or more arms
+		// the room for the trigger this cycle sets (vgc_update_trigger)
+		if vgc_room_after_epoch != 0 && epoch && nbytes_total >= vgc_perm_bytes + vgc_room_after_epoch {
+			vgc_room_once = vgc_room_after_epoch
+		}
 		vgc_perm_bytes = nbytes_total
 		vgc_perm_promoted_cycle = vgc_heap.gc_cycle
 		vgc_perm_request = false
@@ -7311,6 +7316,22 @@ fn vgc_update_trigger() {
 		if marked + share < goal {
 			goal = marked + share
 		}
+	}
+	// cx-home/cx-core-code#273 P9: after a load's epoch the marked set is near 0 and the
+	// goal falls to the headroom floor, so the statement that follows the load collects
+	// inside itself; the room sets this one trigger at marked + n MB at least (bounded by
+	// the pace cap), and the next trigger update is the pacer's own again
+	if vgc_room_once != 0 {
+		mut room_goal := marked + vgc_room_once
+		room_cap := u64(vgc_max_arenas_eff) * u64(vgc_arena_size)
+		if room_cap > 0 && room_goal > room_cap - room_cap / 8 {
+			room_goal = room_cap - room_cap / 8
+		}
+		if goal < room_goal {
+			goal = room_goal
+		}
+		vgc_room_once = 0
+		vgc_room_fired++
 	}
 	C.vgc_atomic_store_u64(&vgc_heap.next_gc, goal)
 	// cx-home/v#56: the per-thread accounting flush follows the budget when
