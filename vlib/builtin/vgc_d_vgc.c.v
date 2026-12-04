@@ -8110,6 +8110,14 @@ fn vgc_alloc_black_hook(span &VGC_Span, obj_idx u32) {
 					vgc_cm_born_add(u64(span.elem_size))
 				}
 			}
+			// pv107-p8a DIAG2 (job-only): every birth the hook marks under the
+			// young regime, by base, in a ring the verify diag reads
+			$if vgc_cm_verify ? {
+				if vgc_young_on != 0 && (old & mask) == 0 {
+					k := C.vgc_atomic_add_u32(&vgc_dg_ring_n, 1)
+					vgc_dg_ring[int(k & 65535)] = span.base + usize(obj_idx) * usize(span.elem_size)
+				}
+			}
 		}
 	}
 }
