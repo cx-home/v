@@ -2046,12 +2046,12 @@ __global vgc_young_born_overflows = u64(0)
 // span is re-scanned at the termination (alloc-gray). A birth before the
 // buffer exists counts as an overflow.
 @[noinline]
-fn vgc_young_born_note(span &VGC_Span, obj_idx u32) {
+fn vgc_young_born_note(span &VGC_Span, obj_idx u32) u64 {
 	if span.noscan {
-		return
+		return 0xfffffffe
 	}
 	if (C.vgc_atomic_load_u32(&vgc_wb_mode) & 1) != 0 {
-		return
+		return 0xfffffffd
 	}
 	k := C.vgc_atomic_add_u64(&vgc_young_born_n, 1) - 1
 	if k < vgc_young_born_cap && vgc_young_born_objs != unsafe { nil } {
@@ -2059,6 +2059,7 @@ fn vgc_young_born_note(span &VGC_Span, obj_idx u32) {
 			vgc_young_born_objs[k] = span.base + usize(obj_idx) * usize(span.elem_size)
 		}
 	}
+	return k
 }
 
 // vgc_young_born_overflow (STW, a minor's mark): more births than the buffer
@@ -7578,6 +7579,25 @@ fn vgc_dg_born_black(base usize) bool {
 	return false
 }
 
+// the newest ring entry's list index for base, and what the list holds there
+fn vgc_dg_born_k(base usize) u64 {
+	top := vgc_dg_ring_n
+	mut j := u32(0)
+	for j < 65536 && j < top {
+		k := (top - j) & 65535
+		if vgc_dg_ring[k] == base {
+			kk := vgc_dg_ring_k[k]
+			mut same := u64(0)
+			if kk < vgc_young_born_cap && vgc_young_born_objs != unsafe { nil } && unsafe { vgc_young_born_objs[kk] } == base {
+				same = 1
+			}
+			return (kk & 0xffffffff) | (same << 32) | (u64(j) << 40)
+		}
+		j++
+	}
+	return 0xffffffffffffffff
+}
+
 // the newest ring entry's meta for base (0 if none)
 fn vgc_dg_born_meta(base usize) u64 {
 	top := vgc_dg_ring_n
@@ -7749,6 +7769,7 @@ fn vgc_dg_report(side &u8) {
 				hb := vgc_dg_h[j]
 				C.vgc_say(0x1938, unsafe { *(&u64(voidptr(hb))) })
 				C.vgc_say(0x193a, vgc_dg_born_meta(hb))
+				C.vgc_say(0x1943, vgc_dg_born_k(hb))
 				mut bix := u64(0xffffffff)
 				bn := C.vgc_atomic_load_u64(&vgc_young_born_n)
 				if vgc_young_born_objs != unsafe { nil } {
