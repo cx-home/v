@@ -18,6 +18,18 @@
 // The job-only knob -d vgc_s2_teeth skips every born-only span at the
 // termination: missed > 0 there, else this arm tests nothing.
 //
+// TEETH=P (https://github.com/cx-home/v/issues/107 S4): the same move into a
+// MARKED non-permanent Box that sits in a PERMANENT span's free slot. Keeper
+// Boxes are allocated among fillers before vgc_set_permanent and promoted by
+// one collection (the fillers dropped: their slots free); then K Boxes are
+// taken from those free slots (in_perm=, vgc_test_in_perm_span), held live
+// (marked by every cycle: black when the worker stores into them), and only
+// after them the chain, the Holders and the Items (young). The worker moves
+// each Item from its Holder into its Box (`h.f = nil`, then `b.item = w`: a
+// barrier store into a black object of a permanent span, which dirties the
+// span) and back. At the termination a dirty permanent span scans its
+// permanent and MARKED objects (S4): the Box is marked, so its Item is kept.
+//
 // Prints `teeth cycles= moves= bad= missed=`; exits 1 on bad > 0 or missed > 0.
 module main
 
@@ -66,8 +78,10 @@ mut:
 @[heap]
 struct State {
 mut:
-	chain &Link = unsafe { nil }
-	boxes []&Box
+	chain  &Link = unsafe { nil }
+	boxes  []&Box
+	pboxes []&Box
+	keep   []&Box
 	keys  &u64 = unsafe { nil }
 	stop  u64
 	moves u64
@@ -133,15 +147,77 @@ fn step(mut st State, i int) {
 	}
 }
 
+// step_p moves item i between its Holder and its Box in a permanent span
+@[noinline]
+fn step_p(mut st State, i int) {
+	mut h := unsafe { &Holder(voidptr(usize(st.keys[i] ^ key_mask))) }
+	mut b := st.pboxes[i]
+	w := h.f
+	if w != unsafe { nil } {
+		h.f = unsafe { nil }
+		b.item = w
+	} else if b.item != unsafe { nil } {
+		h.f = b.item
+		b.item = unsafe { nil }
+	}
+}
+
 @[noinline]
 fn steps(mut st State) {
 	k := st.boxes.len
+	perm := st.pboxes.len > 0
 	mut i := 0
 	for stdatomic.load_u64(&st.stop) == 0 {
-		step(mut st, i)
+		if perm {
+			step_p(mut st, i)
+		} else {
+			step(mut st, i)
+		}
 		i = (i + 1) % k
 		st.moves++
 	}
+}
+
+// keepers_p allocates k keeper Boxes, each after 7 fillers of the same size
+// class, before the epoch; the fillers are dropped on return
+@[noinline]
+fn keepers_p(k int) []&Box {
+	mut keep := []&Box{cap: k}
+	mut fill := []&Box{cap: k * 7}
+	for i in 0 .. k * 8 {
+		x := &Box{}
+		if i % 8 == 7 {
+			keep << x
+		} else {
+			fill << x
+		}
+	}
+	return keep
+}
+
+@[noinline]
+fn promote_p() {
+	C.vgc_clear_caller_dead_stack()
+	gc_collect()
+	gc_collect()
+}
+
+// boxes_p takes k Boxes from the permanent spans' free slots (a Box that
+// lands elsewhere is dropped), at most 64 k tries; answers how many landed
+@[noinline]
+fn boxes_p(mut st State, k int) int {
+	mut n := 0
+	for _ in 0 .. k * 64 {
+		b := &Box{}
+		if vgc_test_in_perm_span(b) {
+			st.pboxes << b
+			n++
+			if n == k {
+				break
+			}
+		}
+	}
+	return n
 }
 
 @[noinline]
@@ -154,11 +230,25 @@ fn main() {
 	k := os.getenv_opt('K') or { '4096' }.int()
 	n := os.getenv_opt('CHAIN_N') or { '400000' }.int()
 	cycles := os.getenv_opt('CYCLES') or { '40' }.int()
-	// no vgc_set_permanent: its promotion would make the holders and items
+	// no vgc_set_permanent before the holders (arm P takes its epoch and
+	// promotion before them): its promotion would make the holders and items
 	// permanent (pre-marked at every cycle, never white), and this arm tests
 	// nothing
+	arm_p := os.getenv('TEETH') == 'P'
 	mut st := &State{
 		boxes: []&Box{len: k, init: unsafe { nil }}
+	}
+	if arm_p {
+		st.keep = keepers_p(k)
+		vgc_set_permanent()
+		promote_p()
+		got := boxes_p(mut st, k)
+		ps, pf := vgc_test_perm_spans()
+		println('teeth P perm_spans=${ps} perm_free=${pf} in_perm=${got} of ${k}')
+		if got < k {
+			println('teeth P: only ${got} of ${k} Boxes landed in permanent spans')
+			exit(2)
+		}
 	}
 	build(mut st, k, n)
 	gc_collect()
@@ -174,6 +264,8 @@ fn main() {
 		mut it := &Item(unsafe { nil })
 		if h.f != unsafe { nil } {
 			it = h.f
+		} else if arm_p {
+			it = st.pboxes[i].item
 		} else if st.boxes[i] != unsafe { nil } {
 			it = st.boxes[i].item
 		}

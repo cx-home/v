@@ -32,6 +32,25 @@
 //        termination re-scans scanned), sets the stop word, joins, and
 //        collects twice with the keepers still held (the base); 5 rounds.
 //
+// ARM=D  a PERMANENT span (S4): before vgc_set_permanent the main thread
+//        allocates 2,000 keeper Nodes, each after 15 filler Nodes (the same
+//        size class: the keepers spread over ~600 spans), keeps the keepers,
+//        drops the fillers and runs one collection — the promotion cycle,
+//        stop-the-world under every VGC_CM — so the keepers' spans are
+//        permanent and ~94 % of their slots free (perm_spans= perm_free=).
+//        Each round a worker builds the 360,000-node list FORWARD (each node
+//        names the one built after it, so the first nodes reach the whole
+//        list) — its first nodes land in the permanent spans' free slots
+//        (in_perm=, vgc_test_in_perm_span) — drops it, clears its dead stack,
+//        signals, and stores a pointer into every keeper pass after pass until
+//        the stop word (barrier stores into permanent objects in each middle:
+//        the permanent spans dirty at the termination), then allocates 20,000
+//        Nodes of garbage. The main thread, on the signal, collects 24 times
+//        (first= the most live MB; perm_max= / dead_max= the most objects of
+//        permanent spans any termination re-scan scanned, and of those the
+//        unmarked non-permanent ones, vgc_cm_term_rescan_perm), sets the stop
+//        word, joins, and collects twice (the base); 5 rounds.
+//
 // Prints one 'ROUND <arm> <k> base=<MB> first=<MB> second=<MB> stop1_spans=
 // stop1_objs=' line a round (stop1_*: the first collection's first-stop
 // re-scan of non-permanent spans, vgc_cm_stop1_rescan).
@@ -231,6 +250,155 @@ fn work_c(mut j JobC) {
 	after_drop_c(mut j)
 }
 
+// make_keepers allocates n keepers, each after 15 fillers of the same size
+// class, and answers the keepers: the fillers are dropped on return
+@[noinline]
+fn make_keepers(n int) []&Node {
+	mut keep := []&Node{cap: n}
+	mut fill := []&Node{cap: n * 15}
+	for i in 0 .. n * 16 {
+		x := &Node{}
+		if i % 16 == 15 {
+			keep << x
+		} else {
+			fill << x
+		}
+	}
+	return keep
+}
+
+@[heap]
+struct JobD {
+mut:
+	keep    []&Node
+	dropped u64
+	stop    u64
+	n       int
+	in_perm int
+	passes  u64
+	added   int
+	spin    u64
+}
+
+// build_forward builds the list from its head (each node names the one
+// built after it: the first nodes reach every later one), counts the nodes
+// that landed in a permanent span, and drops the list
+@[noinline]
+fn build_forward(mut j JobD) int {
+	mut head := &Node{
+		key: 'k${0:010}xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+	}
+	mut tail := head
+	mut in_perm := if vgc_test_in_perm_span(head) { 1 } else { 0 }
+	for i in 1 .. nodes {
+		mut x := &Node{
+			key: 'k${i:010}xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+		}
+		if vgc_test_in_perm_span(x) {
+			in_perm++
+		}
+		tail.next = x
+		tail = x
+	}
+	j.in_perm = in_perm
+	return count(head)
+}
+
+// store_pass_d stores a pointer into every keeper (permanent objects): in a
+// cycle's middle each store dirties the keeper's permanent span
+@[noinline]
+fn store_pass_d(mut j JobD) {
+	n := j.keep.len
+	for i in 0 .. n {
+		j.keep[i].next = j.keep[(i + 1) % n]
+	}
+	j.passes++
+}
+
+@[noinline]
+fn store_loop_d(mut j JobD) {
+	stdatomic.store_u64(&j.dropped, 1)
+	for stdatomic.load_u64(&j.stop) == 0 {
+		store_pass_d(mut j)
+		mut x := j.spin
+		for i in 0 .. 20000 {
+			x = x * 6364136223846793005 + u64(i)
+		}
+		j.spin = x
+	}
+	mut added := 0
+	for _ in 0 .. 20000 {
+		g := &Node{}
+		j.spin += u64(usize(g) & 1)
+		added++
+	}
+	j.added = added
+}
+
+@[noinline]
+fn after_drop_d(mut j JobD) {
+	C.vgc_clear_caller_dead_stack()
+	j.spin += scrub(int(j.spin & 1023))
+	store_loop_d(mut j)
+}
+
+fn work_d(mut j JobD) {
+	j.n = build_forward(mut j)
+	after_drop_d(mut j)
+}
+
+// round_d answers the list's length, its nodes in permanent spans, the store
+// passes, the most live MB of 24 collections while the worker stores into
+// the keepers, the most permanent-span objects and unmarked non-permanent
+// ones any of their termination re-scans scanned, and the live MB after the
+// worker left (two collections)
+@[noinline]
+fn round_d(keep []&Node) (int, int, u64, u64, u64, u64, u64) {
+	mut j := &JobD{
+		keep: keep
+	}
+	t := spawn work_d(mut j)
+	for stdatomic.load_u64(&j.dropped) == 0 {
+	}
+	mut most := u64(0)
+	mut pmax := u64(0)
+	mut dmax := u64(0)
+	for _ in 0 .. 24 {
+		gc_collect()
+		mb := live_mb()
+		po, pd := vgc_cm_term_rescan_perm()
+		if mb > most {
+			most = mb
+		}
+		if po > pmax {
+			pmax = po
+		}
+		if pd > dmax {
+			dmax = pd
+		}
+	}
+	stdatomic.store_u64(&j.stop, 1)
+	t.wait()
+	return j.n, j.in_perm, j.passes, most, pmax, dmax, baseline()
+}
+
+// set_up_d builds the keepers among fillers, takes the epoch and promotes
+// the keepers on a cleared stack (no dead frame names a filler)
+@[noinline]
+fn set_up_d() []&Node {
+	keep := make_keepers(2000)
+	vgc_set_permanent()
+	return keep
+}
+
+@[noinline]
+fn promote_d() {
+	C.vgc_clear_caller_dead_stack()
+	scrub(7)
+	gc_collect()
+	gc_collect()
+}
+
 fn live_mb() u64 {
 	return u64(gc_heap_usage().total_bytes) / (1024 * 1024)
 }
@@ -291,6 +459,17 @@ fn round_c() (int, int, u64, u64, u64, u64, u64, u64) {
 
 fn main() {
 	arm := os.getenv('ARM')
+	if arm == 'D' {
+		keep := set_up_d()
+		promote_d()
+		ps, pf := vgc_test_perm_spans()
+		for k in 0 .. 5 {
+			before := baseline()
+			n, in_perm, passes, most, pmax, dmax, after := round_d(keep)
+			println('ROUND D ${k} n=${n} keep=${keep.len} perm_spans=${ps} perm_free=${pf} in_perm=${in_perm} passes=${passes} before=${before} base=${after} first=${most} second=${after} perm_max=${pmax} dead_max=${dmax}')
+		}
+		return
+	}
 	rounds := if arm in ['B', 'C'] { 5 } else { 1 }
 	if arm != 'A2' {
 		vgc_set_permanent()
