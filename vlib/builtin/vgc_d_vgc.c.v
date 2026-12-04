@@ -1343,6 +1343,14 @@ __global vgc_headroom_thread_live_x = u64(8)
 // VGC_HEADROOM_FLOOR_LO_MB sets the low clamp (decimal MB, default 4).
 __global vgc_headroom_adaptive_floor = true
 __global vgc_headroom_floor_lo = u64(4) * 1024 * 1024
+// https://github.com/cx-home/cx-private/issues/2037 W1 (P7 vgc-pool, design-v107j): once a
+// second thread allocates, the several-thread floor clamp(2 x marked, 4 MB, 32 MB) gives a 4-5 MB
+// live set a fixed 8 MB of headroom (goal 12-13 MB; pp2037-p5xa 09:39: spans 617 -> 1,278,
+// footprint 13.0 -> 17.8 MB at the step). VGC_HEADROOM_SMALL_LIVE_X=<x> holds the floor (the
+// adaptive floor and vgc_headroom_min) at x times the marked set while the marked set is under
+// vgc_headroom_small_live_lim, never under the one-thread clamp lo1. 0 (the default): the head.
+__global vgc_headroom_small_live_x = u64(0)
+const vgc_headroom_small_live_lim = u64(16) * 1024 * 1024
 
 // vgc_several_floor_lo answers the low clamp of the several-thread adaptive floor
 // clamp(2 x marked, lo, live_floor) for a cycle that marked `marked` bytes with `threads`
@@ -3369,6 +3377,11 @@ pub fn vgc_init() {
 	// https://github.com/cx-home/cx-platform-fabric/issues/5: VGC_POOL_BATCH_BUDGET_DIV=0 lifts the
 	// headroom bound on a thread-scaled stash batch (vgc_tpool_batch_cap)
 	vgc_tpool_batch_budget_div = vgc_env_pct(c'VGC_POOL_BATCH_BUDGET_DIV', vgc_tpool_batch_budget_div)
+	// https://github.com/cx-home/cx-private/issues/2037 (P7 vgc-pool): VGC_POOL_CAP_PCT = the committed
+	// pool's cap as a percent of the marked set (vgc_pool_cap doc; 0: off, the head);
+	// VGC_HEADROOM_SMALL_LIVE_X = the small-live headroom floor's multiple (vgc_headroom_small_live_x doc)
+	vgc_pool_cap_pct = vgc_env_pct(c'VGC_POOL_CAP_PCT', vgc_pool_cap_pct)
+	vgc_headroom_small_live_x = vgc_env_pct(c'VGC_HEADROOM_SMALL_LIVE_X', vgc_headroom_small_live_x)
 	// https://github.com/cx-home/cx-examples/issues/249: VGC_COLD_SHARED_THREADS = the live mutators from which slow threads share every class span (0: off)
 	vgc_cold_shared_threads = vgc_env_pct(c'VGC_COLD_SHARED_THREADS', vgc_cold_shared_threads)
 	// https://github.com/cx-home/cx-examples/issues/249: VGC_BIG_LIVE_PCT = the big-live goal's percent (0: off), VGC_BIG_LIVE_MB its bound
@@ -6052,6 +6065,46 @@ fn vgc_pool_trim() {
 			// blocker itself ages past vgc_pool_trim_age (<= 2 cycles), so the
 			// walk converges without paying for the young majority.
 			break
+		}
+	}
+}
+
+// https://github.com/cx-home/cx-private/issues/2037 W2 (P7 vgc-pool, design-v107j): the aged trim
+// leaves every span younger than vgc_pool_trim_age committed, and a many-writer heap re-fills the
+// pool each cycle: ce2037-s3 read 38-60 MB of committed pool on 19-28 MB marked at 64 writers (the
+// collector's regions ~160 MB dirty; the row's budget ~90 MB). VGC_POOL_CAP_PCT=<p> caps the
+// committed pool at p % of the marked set after the aged trim: the oldest spans go first (each
+// hot chain from its tail, larger spans first, oversized before sized), with no age gate, at most
+// vgc_pool_cap_max_decommits a cycle. A trimmed span recommits on its next pop (one fault a
+// page). 0 (the default): no cap, the head.
+__global vgc_pool_cap_pct = u64(0)
+const vgc_pool_cap_max_decommits = 4096
+
+fn vgc_pool_cap() {
+	if vgc_pool_cap_pct == 0 || vgc_heap.pool_bytes == 0 {
+		return
+	}
+	cap := C.vgc_atomic_load_u64(&vgc_heap.heap_marked) * vgc_pool_cap_pct / 100
+	mut decommits := 0
+	mut o := vgc_heap.free_oversized
+	for o != unsafe { nil } && vgc_heap.pool_bytes > cap && decommits < vgc_pool_cap_max_decommits {
+		nxt := o.next // a decommit re-pushes o at the list head
+		if !o.decommitted {
+			vgc_pool_trim_decommit(mut o)
+			decommits++
+		}
+		o = unsafe { nxt }
+	}
+	for idx := vgc_max_pooled_pages; idx >= 1; idx-- {
+		if vgc_heap.pool_bytes <= cap || decommits >= vgc_pool_cap_max_decommits {
+			break
+		}
+		mut s := vgc_heap.free_spans_tail[idx]
+		for s != unsafe { nil } && vgc_heap.pool_bytes > cap && decommits < vgc_pool_cap_max_decommits {
+			prv := s.prev
+			vgc_pool_trim_decommit(mut s)
+			decommits++
+			s = unsafe { prv }
 		}
 	}
 }

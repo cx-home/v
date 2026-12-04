@@ -5320,6 +5320,8 @@ fn vgc_do_sweep() {
 		vgc_pool_trim_all()
 	} else {
 		vgc_pool_trim()
+		// https://github.com/cx-home/cx-private/issues/2037 W2: VGC_POOL_CAP_PCT (vgc_pool_cap doc)
+		vgc_pool_cap()
 	}
 	C.vgc_atomic_store_u32(&vgc_heap.sweep_done, 1)
 }
@@ -6441,6 +6443,20 @@ fn vgc_update_trigger() {
 		}
 		if hr_min > afloor {
 			hr_min = afloor
+		}
+	}
+	// https://github.com/cx-home/cx-private/issues/2037 W1: VGC_HEADROOM_SMALL_LIVE_X holds the floor
+	// at x times a small marked set (vgc_headroom_small_live_x doc, vgc_d_vgc.c.v)
+	if vgc_headroom_small_live_x > 0 && !vgc_headroom_pinned && marked < vgc_headroom_small_live_lim {
+		mut lim := marked * vgc_headroom_small_live_x
+		if lim < vgc_headroom_floor_lo1 {
+			lim = vgc_headroom_floor_lo1
+		}
+		if afloor > lim {
+			afloor = lim
+		}
+		if hr_min > lim {
+			hr_min = lim
 		}
 	}
 	if !vgc_headroom_pinned {
