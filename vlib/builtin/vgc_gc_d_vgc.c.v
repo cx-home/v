@@ -2148,6 +2148,13 @@ fn vgc_young_age_scan() {
 	// Y5: the births marked since the last cycle's end
 	nb := C.vgc_atomic_load_u64(&vgc_young_born_n)
 	vgc_young_born_last = nb
+	vgc_dg_born_n = 0
+	for i in 0 .. nb {
+		if i < vgc_young_born_cap && vgc_dg_born_n < 8192 && vgc_young_born_objs != unsafe { nil } {
+			vgc_dg_born[vgc_dg_born_n] = unsafe { vgc_young_born_objs[i] }
+			vgc_dg_born_n++
+		}
+	}
 	if nb > vgc_young_born_cap || (nb > 0 && vgc_young_born_objs == unsafe { nil }) {
 		vgc_young_born_overflow()
 		return
@@ -2337,6 +2344,7 @@ fn vgc_cm_verify(self_idx int) {
 			vgc_dg_report(side)
 		}
 		vgc_dg_prev_n = 0
+		vgc_dg_born_n = 0
 		C.vgc_os_free(side, usize(nsp) * 136)
 	}
 }
@@ -7514,6 +7522,17 @@ __global vgc_dg_h = [64]usize{}
 __global vgc_dg_hoff = [64]usize{}
 __global vgc_dg_hm = [64]int{}
 __global vgc_dg_hn = 0
+__global vgc_dg_born = [8192]usize{}
+__global vgc_dg_born_n = u64(0)
+
+fn vgc_dg_on_born(base usize) bool {
+	for i in 0 .. vgc_dg_born_n {
+		if vgc_dg_born[i] == base {
+			return true
+		}
+	}
+	return false
+}
 
 fn vgc_dg_born_black(base usize) bool {
 	n := if vgc_dg_ring_n > 65536 { u32(65536) } else { vgc_dg_ring_n }
@@ -7635,6 +7654,9 @@ fn vgc_dg_report(side &u8) {
 						}
 						if vgc_dg_born_black(olo) {
 							fl |= 64
+						}
+						if vgc_dg_on_born(olo) {
+							fl |= 128
 						}
 						vgc_dg_hm[vgc_dg_hn] = fl | (k << 8)
 						vgc_dg_hn++
