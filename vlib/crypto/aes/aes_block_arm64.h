@@ -104,52 +104,112 @@ V_AES_ARM64_TARGET static int v_aes_arm64_expand_key(const uint8_t *key, int key
 }
 
 // v_aes_arm64_encrypt_block encrypts the 16 bytes at src into dst (they may be
-// the same) with nr rounds of the schedule rk.
+// the same) with nr (10, 12, 14) rounds of the schedule rk. All round keys are
+// loaded before the rounds: the last 11 into v20-v30, the 2 or 4 leading ones of
+// AES-192 / AES-256 into v1-v2 first.
 V_AES_ARM64_TARGET static int v_aes_arm64_encrypt_block(const uint32_t *rk, int nr, uint8_t *dst,
 	const uint8_t *src) {
 	const uint32_t *k = rk;
 	__asm__ volatile(
 		"ld1 {v0.16b}, [%[s]]\n"
-		"ld1 {v1.16b}, [%[k]], #16\n"
-		"sub w9, %w[nr], #1\n"
-		"1:\n"
+		"cmp %w[nr], #10\n"
+		"b.eq 2f\n"
+		"cmp %w[nr], #12\n"
+		"b.eq 1f\n"
+		"ld1 {v1.16b, v2.16b}, [%[k]], #32\n"
 		"aese v0.16b, v1.16b\n"
 		"aesmc v0.16b, v0.16b\n"
-		"ld1 {v1.16b}, [%[k]], #16\n"
-		"subs w9, w9, #1\n"
-		"b.ne 1b\n"
+		"aese v0.16b, v2.16b\n"
+		"aesmc v0.16b, v0.16b\n"
+		"1:\n"
+		"ld1 {v1.16b, v2.16b}, [%[k]], #32\n"
 		"aese v0.16b, v1.16b\n"
-		"ld1 {v1.16b}, [%[k]]\n"
-		"eor v0.16b, v0.16b, v1.16b\n"
+		"aesmc v0.16b, v0.16b\n"
+		"aese v0.16b, v2.16b\n"
+		"aesmc v0.16b, v0.16b\n"
+		"2:\n"
+		"ld1 {v20.16b, v21.16b, v22.16b, v23.16b}, [%[k]], #64\n"
+		"ld1 {v24.16b, v25.16b, v26.16b, v27.16b}, [%[k]], #64\n"
+		"ld1 {v28.16b, v29.16b, v30.16b}, [%[k]]\n"
+		"aese v0.16b, v20.16b\n"
+		"aesmc v0.16b, v0.16b\n"
+		"aese v0.16b, v21.16b\n"
+		"aesmc v0.16b, v0.16b\n"
+		"aese v0.16b, v22.16b\n"
+		"aesmc v0.16b, v0.16b\n"
+		"aese v0.16b, v23.16b\n"
+		"aesmc v0.16b, v0.16b\n"
+		"aese v0.16b, v24.16b\n"
+		"aesmc v0.16b, v0.16b\n"
+		"aese v0.16b, v25.16b\n"
+		"aesmc v0.16b, v0.16b\n"
+		"aese v0.16b, v26.16b\n"
+		"aesmc v0.16b, v0.16b\n"
+		"aese v0.16b, v27.16b\n"
+		"aesmc v0.16b, v0.16b\n"
+		"aese v0.16b, v28.16b\n"
+		"aesmc v0.16b, v0.16b\n"
+		"aese v0.16b, v29.16b\n"
+		"eor v0.16b, v0.16b, v30.16b\n"
 		"st1 {v0.16b}, [%[d]]\n"
 		: [k] "+r"(k)
 		: [s] "r"(src), [d] "r"(dst), [nr] "r"(nr)
-		: "x9", "v0", "v1", "memory", "cc");
+		: "v0", "v1", "v2", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29",
+		  "v30", "memory", "cc");
 	return 1;
 }
 
 // v_aes_arm64_decrypt_block decrypts the 16 bytes at src into dst (they may be
-// the same) with the equivalent-inverse schedule dk.
+// the same) with the equivalent-inverse schedule dk, loaded as encrypt's.
 V_AES_ARM64_TARGET static int v_aes_arm64_decrypt_block(const uint32_t *dk, int nr, uint8_t *dst,
 	const uint8_t *src) {
 	const uint32_t *k = dk;
 	__asm__ volatile(
 		"ld1 {v0.16b}, [%[s]]\n"
-		"ld1 {v1.16b}, [%[k]], #16\n"
-		"sub w9, %w[nr], #1\n"
-		"1:\n"
+		"cmp %w[nr], #10\n"
+		"b.eq 2f\n"
+		"cmp %w[nr], #12\n"
+		"b.eq 1f\n"
+		"ld1 {v1.16b, v2.16b}, [%[k]], #32\n"
 		"aesd v0.16b, v1.16b\n"
 		"aesimc v0.16b, v0.16b\n"
-		"ld1 {v1.16b}, [%[k]], #16\n"
-		"subs w9, w9, #1\n"
-		"b.ne 1b\n"
+		"aesd v0.16b, v2.16b\n"
+		"aesimc v0.16b, v0.16b\n"
+		"1:\n"
+		"ld1 {v1.16b, v2.16b}, [%[k]], #32\n"
 		"aesd v0.16b, v1.16b\n"
-		"ld1 {v1.16b}, [%[k]]\n"
-		"eor v0.16b, v0.16b, v1.16b\n"
+		"aesimc v0.16b, v0.16b\n"
+		"aesd v0.16b, v2.16b\n"
+		"aesimc v0.16b, v0.16b\n"
+		"2:\n"
+		"ld1 {v20.16b, v21.16b, v22.16b, v23.16b}, [%[k]], #64\n"
+		"ld1 {v24.16b, v25.16b, v26.16b, v27.16b}, [%[k]], #64\n"
+		"ld1 {v28.16b, v29.16b, v30.16b}, [%[k]]\n"
+		"aesd v0.16b, v20.16b\n"
+		"aesimc v0.16b, v0.16b\n"
+		"aesd v0.16b, v21.16b\n"
+		"aesimc v0.16b, v0.16b\n"
+		"aesd v0.16b, v22.16b\n"
+		"aesimc v0.16b, v0.16b\n"
+		"aesd v0.16b, v23.16b\n"
+		"aesimc v0.16b, v0.16b\n"
+		"aesd v0.16b, v24.16b\n"
+		"aesimc v0.16b, v0.16b\n"
+		"aesd v0.16b, v25.16b\n"
+		"aesimc v0.16b, v0.16b\n"
+		"aesd v0.16b, v26.16b\n"
+		"aesimc v0.16b, v0.16b\n"
+		"aesd v0.16b, v27.16b\n"
+		"aesimc v0.16b, v0.16b\n"
+		"aesd v0.16b, v28.16b\n"
+		"aesimc v0.16b, v0.16b\n"
+		"aesd v0.16b, v29.16b\n"
+		"eor v0.16b, v0.16b, v30.16b\n"
 		"st1 {v0.16b}, [%[d]]\n"
 		: [k] "+r"(k)
 		: [s] "r"(src), [d] "r"(dst), [nr] "r"(nr)
-		: "x9", "v0", "v1", "memory", "cc");
+		: "v0", "v1", "v2", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29",
+		  "v30", "memory", "cc");
 	return 1;
 }
 #else

@@ -35,3 +35,15 @@ fn new_cipher_arm64(key []u8) ?AesCipher {
 	}
 	return c
 }
+
+// hw_inexact_overlap is subtle.inexact_overlap(dst[..block_size], src[..block_size])
+// on the two data pointers, without building the slices.
+@[inline]
+fn hw_inexact_overlap(dst []u8, src []u8) bool {
+	d := u64(dst.data)
+	s := u64(src.data)
+	if d == s {
+		return false
+	}
+	return if d > s { d - s < block_size } else { s - d < block_size }
+}
