@@ -1,7 +1,8 @@
 // pool_cap.v — vgc_pool_cap_test's fixture (https://github.com/cx-home/cx-private/issues/2037
 // P7 vgc-pool): THREADS threads keep a live set of LIVE_KB between them (a ring of small
 // records a thread, each op replaces the ring's oldest record: an append that drops the
-// oldest) and every BURST_EVERY ops allocate a burst of BURST_KB of short-lived garbage.
+// oldest) and every BURST_EVERY ops allocate a burst of BURST_KB of short-lived garbage,
+// sleeping PACE_US after each op (0: none).
 // The main thread samples the collector's committed bytes (vgc_committed_probe: carved
 // arena bytes less the trimmed pool) every 2 ms while the workers run and prints the
 // largest, then the full split once every worker has finished its ops and still holds its ring
@@ -10,7 +11,10 @@
 //     used_kb=<n> slack_kb=<n> cached_kb=<n> meta_kb=<n> marked_kb=<n> max_marked_kb=<n>
 //
 //   THREADS=64 LIVE_KB=25600 OPS=60000 ./pool_cap        (the W2 64-writer shape)
-//   THREADS=3 LIVE_KB=4608 OPS=3200 ./pool_cap           (the W1 1-writer shape)
+//   THREADS=3 LIVE_KB=4608 OPS=3200 BURST_EVERY=1 BURST_KB=256 PACE_US=2000 ./pool_cap
+//                                                        (the W1 1-writer shape: ~300 appends/s a
+//                                                        thread, ~256 KB of garbage an append, so the
+//                                                        cycles read cheap and the floor sets the headroom)
 module main
 
 import os
@@ -31,7 +35,7 @@ fn env_int(name string, dflt int) int {
 	return if s == '' { dflt } else { s.int() }
 }
 
-fn worker(id int, nrec int, ops int, burst_every int, burst_kb int, mut out []u64, fin chan bool, hold chan bool) {
+fn worker(id int, nrec int, ops int, burst_every int, burst_kb int, pace_us int, mut out []u64, fin chan bool, hold chan bool) {
 	mut ring := []&Rec{len: nrec, init: &Rec{
 		key:  u64(index)
 		data: []u8{len: rec_bytes - 48}
@@ -61,6 +65,9 @@ fn worker(id int, nrec int, ops int, burst_every int, burst_kb int, mut out []u6
 			}
 			acc += u64(tmp.len)
 		}
+		if pace_us > 0 {
+			time.sleep(pace_us * time.microsecond)
+		}
 	}
 	out[id] = acc
 	fin <- true
@@ -78,6 +85,7 @@ fn main() {
 	ops := env_int('OPS', 60000)
 	burst_every := env_int('BURST_EVERY', 64)
 	burst_kb := env_int('BURST_KB', 64)
+	pace_us := env_int('PACE_US', 0)
 	nrec := live_kb * 1024 / threads / (rec_bytes + 64)
 	mut out := []u64{len: threads}
 	mut hs := []thread{}
@@ -85,7 +93,7 @@ fn main() {
 	hold := chan bool{cap: threads}
 	t0 := time.now()
 	for id in 0 .. threads {
-		hs << spawn worker(id, nrec, ops, burst_every, burst_kb, mut out, fin, hold)
+		hs << spawn worker(id, nrec, ops, burst_every, burst_kb, pace_us, mut out, fin, hold)
 	}
 	mut max_committed := u64(0)
 	mut max_marked := u64(0)
