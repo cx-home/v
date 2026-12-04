@@ -7312,6 +7312,31 @@ fn vgc_update_trigger() {
 			goal = marked + share
 		}
 	}
+	// cx-home/cx-core-code#273 P9: after a load's epoch the marked set is near 0 and the
+	// goal falls to the headroom floor, so the statement that follows the load collects
+	// inside itself; the room sets this one trigger at marked + n MB at least (bounded by
+	// the pace cap), and the next trigger update is the pacer's own again
+	// The room arms on the permanent bytes, not on the path or the cycle that promoted
+	// them: the epoch's promotion, and the deferred pass that takes, a cycle or more
+	// later, what a frame named at the epoch (cx-home/v#115) — once the generation holds
+	// n MB more than when the epoch was taken (vgc_set_permanent), once per epoch.
+	if vgc_room_after_epoch != 0 && vgc_room_epoch_open
+		&& vgc_perm_bytes >= vgc_room_perm_seen + vgc_room_after_epoch {
+		vgc_room_once = vgc_room_after_epoch
+		vgc_room_epoch_open = false
+	}
+	if vgc_room_once != 0 {
+		mut room_goal := marked + vgc_room_once
+		room_cap := u64(vgc_max_arenas_eff) * u64(vgc_arena_size)
+		if room_cap > 0 && room_goal > room_cap - room_cap / 8 {
+			room_goal = room_cap - room_cap / 8
+		}
+		if goal < room_goal {
+			goal = room_goal
+		}
+		vgc_room_once = 0
+		vgc_room_fired++
+	}
 	C.vgc_atomic_store_u64(&vgc_heap.next_gc, goal)
 	// cx-home/v#56: the per-thread accounting flush follows the budget when
 	// more than one thread allocated 64 KB or more this cycle (vgc_acct_threads,
