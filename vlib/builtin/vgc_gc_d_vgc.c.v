@@ -2342,6 +2342,40 @@ fn vgc_cm_verify(self_idx int) {
 		}
 		if vgc_minor_this_cycle {
 			vgc_dg_report(side)
+			// DIAG6: ring births stamped this epoch vs the birth list
+			cyc := u64(vgc_heap.gc_cycle)
+			top := vgc_dg_ring_n
+			mut ep := u64(0)
+			mut miss := u64(0)
+			mut j := u32(0)
+			for j < 65535 && j < top {
+				k := (top - j) & 65535
+				m := vgc_dg_ring_meta[k]
+				if (m & 0xffffffff) != (cyc & 0xffffffff) {
+					break
+				}
+				ep++
+				b := vgc_dg_ring[k]
+				mut found := false
+				bn := C.vgc_atomic_load_u64(&vgc_young_born_n)
+				if vgc_young_born_objs != unsafe { nil } {
+					for q in 0 .. bn {
+						if q < vgc_young_born_cap && unsafe { vgc_young_born_objs[q] } == b {
+							found = true
+							break
+						}
+					}
+				}
+				if !found {
+					miss++
+					if miss <= 4 {
+						C.vgc_say(0x1941, m)
+						C.vgc_say(0x1942, u64(b))
+					}
+				}
+				j++
+			}
+			C.vgc_say(0x1940, ep | (miss << 32))
 		}
 		vgc_dg_prev_n = 0
 		vgc_dg_born_n = 0
