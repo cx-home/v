@@ -1994,6 +1994,15 @@ pub fn vgc_stw_last_pause_probe() u64 {
 	return vgc_stw_last_pause_ns
 }
 
+// vgc_last_full_probe reports the last FULL cycle's mark (ns: the stop-the-world
+// mark, or a concurrent cycle's middle), its marked set (bytes, the permanent
+// objects included) and the permanent generation's bytes as of its last
+// promotion — marked minus permanent is what the cycle had to trace
+// (cx-home/v#107 L3, a second epoch).
+pub fn vgc_last_full_probe() (u64, u64, u64) {
+	return vgc_mark_last_ns, vgc_full_marked, vgc_perm_bytes
+}
+
 // vgc_cm_verify_missed_count reports the objects -d vgc_cm_verify found
 // unmarked after a cycle, in all (0 under other builds).
 pub fn vgc_cm_verify_missed_count() u64 {
