@@ -1911,6 +1911,11 @@ pub fn vgc_wb_store_into(obj voidptr) {
 	if usize(obj) - vgc_young_lo < vgc_young_len {
 		return
 	}
+	// pv107-p8a TEETH (job-only, never committed): the young regime's card for
+	// the bulk mutators' stores is dropped outside a concurrent middle
+	if vgc_young_on != 0 && (C.vgc_atomic_load_u32(&vgc_wb_mode) & 1) == 0 {
+		return
+	}
 	vgc_wb_store(obj)
 }
 
