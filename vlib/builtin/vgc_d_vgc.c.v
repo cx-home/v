@@ -541,6 +541,13 @@ mut:
 	// refill statistics (cx-private#1910 evidence; slow path only)
 	pool_refills    u64 // vgc_get_free_span_cached calls
 	pool_lock_takes u64 // of which took free_spans_lock
+	// https://github.com/cx-home/v/issues/114 Y6: the last pointer-bearing
+	// object the alloc-black hook marked for this thread under the young
+	// regime, stored inverted (~address: the caches are scanned as roots, and
+	// the word must keep nothing alive). The hook writes it before it sets the
+	// mark bit; every cycle's end notes the object for the next minor
+	// (vgc_young_age_note). 0 = none. The slot stays inside nine 128-byte lines.
+	young_born_last usize
 	// cx-home/v#77: objects this thread has carved per class from the class's
 	// shared span (vgc_cold_alloc); at vgc_cold_warm the class is warm and takes
 	// a private span. A reused slot keeps its counts (its next thread starts warm).
@@ -3831,6 +3838,7 @@ fn vgc_register_thread_opt(wait bool) bool {
 		vgc_cache(idx).tiny = 0
 		vgc_cache(idx).tiny_offset = 0
 		vgc_cache(idx).tiny_allocs = 0
+		vgc_cache(idx).young_born_last = 0 // cx-home/v#114 Y6: a reused slot starts with no birth
 		// cx-private#1910: a fresh registration starts with an empty stash. The
 		// exit callback drained the previous owner's; after V's _vinit wipe
 		// (cx-home/v#27) a stash that survived in the C-side chunk would name
@@ -8091,6 +8099,27 @@ fn vgc_alloc_black_hook(span &VGC_Span, obj_idx u32) {
 			// torn mark byte here ERASES freshly-set neighbor marks => sweep
 			// frees live objects — worse than no hook at all.
 			mask := u8(1) << (obj_idx & 7)
+			// https://github.com/cx-home/v/issues/114 Y6: under the young regime
+			// the birth's address goes into this thread's slot BEFORE the mark
+			// bit is set. The allocation has not computed the address yet
+			// (vgc_span_alloc_obj returns it after this hook), so a thread a
+			// stop finds between here and that return holds only the span and
+			// the index: no stack, register or spill word names the object, the
+			// cycle's end empties the birth list, and the object — old, its
+			// initialising stores without a card — was on no list the next
+			// minor scans. The cycle's end reads this word (vgc_young_age_note).
+			// The guard is the mode, not vgc_young_on: a full cycle can arm the
+			// regime at the very stop the birth is in flight across. The regime
+			// off (VGC_YOUNG=0, the default): one compare.
+			if vgc_young_mode != 0 && !span.noscan {
+				yci := C.vgc_get_cache_idx()
+				if yci >= 0 {
+					unsafe {
+						vgc_cache(yci).young_born_last = ~(span.base +
+							usize(obj_idx) * usize(span.elem_size))
+					}
+				}
+			}
 			old := unsafe {
 				C.vgc_atomic_fetch_or_u8(&u8(voidptr(usize(span.mark_bits) + usize(obj_idx >> 3))), mask)
 			}
