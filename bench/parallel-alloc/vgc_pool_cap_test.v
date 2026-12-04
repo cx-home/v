@@ -55,6 +55,11 @@ fn run(exe string, env string, shape string) string {
 	return line[0]
 }
 
+fn test_the_small_live_floor_holds_x_times_the_marked_set() {
+	r := vgc_small_live_floor_selftest()
+	assert r == 0, 'vgc_small_live_floor_selftest case ${r}'
+}
+
 fn test_w2_pool_cap_bounds_the_committed_pool_at_a_stop() {
 	exe := build()
 	head := run(exe, 'VGC_POOL_CAP_PCT=0', w2_shape)
