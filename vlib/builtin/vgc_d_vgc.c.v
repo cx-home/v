@@ -8061,6 +8061,10 @@ fn vgc_cm_throttle() {
 	}
 }
 
+// pv107-p8a DIAG2 (job-only)
+__global vgc_dg_ring = [65536]usize{}
+__global vgc_dg_ring_n = u32(0)
+
 @[inline]
 fn vgc_alloc_black_hook(span &VGC_Span, obj_idx u32) {
 	// ALLOC-BLACK IS UNCONDITIONAL (was gated behind vgc_concurrent). Rationale

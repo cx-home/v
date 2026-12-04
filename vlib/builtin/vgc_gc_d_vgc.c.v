@@ -7514,8 +7514,6 @@ __global vgc_dg_h = [64]usize{}
 __global vgc_dg_hoff = [64]usize{}
 __global vgc_dg_hm = [64]int{}
 __global vgc_dg_hn = 0
-__global vgc_dg_ring = [65536]usize{}
-__global vgc_dg_ring_n = u32(0)
 
 fn vgc_dg_born_black(base usize) bool {
 	n := if vgc_dg_ring_n > 65536 { u32(65536) } else { vgc_dg_ring_n }
