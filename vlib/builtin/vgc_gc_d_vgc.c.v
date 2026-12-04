@@ -1755,6 +1755,27 @@ fn vgc_perm_promote() {
 				hi = end
 			}
 		}
+		// https://github.com/cx-home/v/issues/113: an object a thread's stack or
+		// registers hold may be in the middle of its initialisation — a struct
+		// literal's object whose next field's expression allocated (the stop
+		// landed there, or inside the object's own allocation, which claims its
+		// slot before the pacer's check), an init: loop's buffer — and its
+		// remaining initialising stores carry no barrier (rule (3) above). It is
+		// not promoted by this promotion: it stays young and is traced as any
+		// young object, until a later promotion or for good.
+		vgc_perm_excluded = vgc_perm_exclude_stack_refs()
+		if vgc_perm_excluded != 0 {
+			// rule (1) no longer holds for the excluded objects: a promoted
+			// object may point at one. Every promoted span is re-scanned at the
+			// next stop, which takes young_bits from its permanent objects (the
+			// epoch's way, above), so such a pointer is traced every cycle.
+			for i in 0 .. vgc_heap.nspans {
+				span := unsafe { vgc_heap.allspans[i] }
+				if span != unsafe { nil } && span.in_use && span.perm != 0 {
+					unsafe { C.vgc_atomic_store_u32(&(&VGC_Span(span)).dirty, 1) }
+				}
+			}
+		}
 		vgc_perm_lo = lo
 		vgc_perm_hi = hi
 		// the gate's range in the permanent regime alone (vgc_wb_set, at this
@@ -1796,6 +1817,84 @@ fn vgc_perm_promote() {
 		vgc_perm_on = 1
 		vgc_perm_cand_drop()
 	}
+}
+
+// https://github.com/cx-home/v/issues/113: the number of objects the last
+// promotion left young because a thread's stack or registers held them.
+__global vgc_perm_excluded = u64(0)
+
+// vgc_perm_exclude_one clears the permanent bit of the object a holds, if a
+// is a word into one this promotion just set (a word that names no object is
+// skipped, as the root scan skips it).
+fn vgc_perm_exclude_one(a usize) u64 {
+	if a < vgc_arena_lo || a >= vgc_arena_hi {
+		return 0
+	}
+	span := vgc_find_span(voidptr(a))
+	if span == unsafe { nil } || !span.in_use || span.perm_bits == unsafe { nil }
+		|| span.elem_size == 0 || a < span.base {
+		return 0
+	}
+	idx := u32((a - span.base) / usize(span.elem_size))
+	if idx >= span.nelems {
+		return 0
+	}
+	m := u8(1) << (idx & 7)
+	pp := unsafe { &u8(voidptr(usize(span.perm_bits) + usize(idx >> 3))) }
+	if (unsafe { *pp } & m) == 0 {
+		return 0
+	}
+	unsafe {
+		*pp = *pp & ~m
+	}
+	return 1
+}
+
+// vgc_perm_exclude_stack_refs (STW, the promotion's stop): every aligned word
+// of every registered thread's stack range (the ranges this stop's root scan
+// read: a cooperative parker's self-spilled range holds its registers, the
+// collector's own thread's range its spilled ones), a suspended thread's
+// registers and a safe-region thread's spill — the sources the root scan
+// shades directly. An object they name keeps its slot young. Over-exclusion
+// (a stale word) only leaves an object young.
+fn vgc_perm_exclude_stack_refs() u64 {
+	mut n := u64(0)
+	self_idx := C.vgc_get_cache_idx()
+	for i in 0 .. vgc_heap.ncaches {
+		c := unsafe { vgc_cache(i) }
+		if !c.registered || c.finished {
+			continue
+		}
+		if c.stack_lo > 0 && c.stack_hi > c.stack_lo {
+			mut a := (c.stack_lo + sizeof(usize) - 1) & ~(sizeof(usize) - 1)
+			for a + sizeof(usize) <= c.stack_hi {
+				n += vgc_perm_exclude_one(unsafe { *(&usize(voidptr(a))) })
+				a += sizeof(usize)
+			}
+		}
+		if i == self_idx || c.mach_port == 0 {
+			continue
+		}
+		if c.cov_safe {
+			for k in 0 .. vgc_safe_spill_words {
+				n += vgc_perm_exclude_one(unsafe { vgc_cache(i).safe_regs[k] })
+			}
+			continue
+		}
+		$if !vgc_legacy_stw ? {
+			if C.vgc_atomic_load_u32(&vgc_cache(i).stopped) != 0
+				&& c.park_seq == C.vgc_atomic_load_u32(&vgc_heap.gc_stop_seq) {
+				continue
+			}
+		}
+		mut sp := usize(0)
+		mut regs := [95]usize{}
+		nr := C.vgc_thread_regs(i, &sp, &regs[0], 95)
+		for k in 0 .. nr {
+			n += vgc_perm_exclude_one(regs[k])
+		}
+	}
+	return n
 }
 
 // -d vgc_cm_verify: under the termination stop, after the concurrent mark's
