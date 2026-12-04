@@ -40,6 +40,20 @@
 // + 4 MB are printed, not asserted (a stop-2 root in plain builds, a second
 // cause outside S3's class, keeps the list in some rounds).
 //
+// S4: at the termination re-scan a dirty (or born) PERMANENT span scans only
+// its permanent and marked objects (switch VGC_PERM_TERM_MARKED=1; 0, the
+// default until the graded read, scans every allocated object as before):
+// arm D (keepers promoted among dropped fillers, so the permanent spans have
+// free slots; a worker's forward list lands its first nodes there, is
+// dropped, and the keepers are stored into through every middle) — in 4 of 5
+// rounds no termination re-scan of the 24 collections scans more than 8
+// unmarked non-permanent objects of permanent spans, nor more than the
+// keepers + 8 objects of them, and the most live MB stays within the base +
+// 4 MB (red, switch off: the dead list's first nodes are scanned as roots and
+// the whole ~80 MB list is kept while the stores run). teeth.v TEETH=P under
+// -d vgc_cm_verify: a marked non-permanent Box in a permanent span, filled in
+// the middle with the only pointer to an old Item, keeps it: missed 0, x3.
+//
 // Run: ./v -gc e -cc cc test bench/parallel-alloc/vgc_stale_born_span_test.v
 module main
 
@@ -185,6 +199,78 @@ fn test_a_newborn_holding_the_only_pointer_keeps_its_referent() {
 	for k in 0 .. 3 {
 		r := os.execute('VGC_CM=1 ${os.quoted_path(exe)}')
 		eprintln('teeth run ${k}: ${r.output.trim_space()}')
+		assert r.exit_code == 0 && r.output.contains(' bad=0 missed=0'), r.output
+	}
+}
+
+struct RoundD {
+	n       u64
+	keep    u64
+	pspans  u64
+	pfree   u64
+	in_perm u64
+	base    u64
+	first   u64
+	pmax    u64
+	dmax    u64
+	line    string
+}
+
+fn test_a_dead_object_in_a_permanent_span_keeps_no_dead_graph() {
+	exe := build()
+	defer {
+		os.rm(exe) or {}
+	}
+	r := os.execute('ARM=D VGC_CM=1 VGC_PERM_TERM_MARKED=1 ${os.quoted_path(exe)}')
+	assert r.exit_code == 0, 'D: ${r.output}'
+	mut rs := []RoundD{}
+	for line in r.output.split_into_lines() {
+		if !line.starts_with('ROUND D ') {
+			continue
+		}
+		eprintln(line)
+		rs << RoundD{
+			n:       field(line, 'n')
+			keep:    field(line, 'keep')
+			pspans:  field(line, 'perm_spans')
+			pfree:   field(line, 'perm_free')
+			in_perm: field(line, 'in_perm')
+			base:    field(line, 'base')
+			first:   field(line, 'first')
+			pmax:    field(line, 'perm_max')
+			dmax:    field(line, 'dead_max')
+			line:    line
+		}
+	}
+	assert rs.len == 5, r.output
+	mut clean := 0
+	for d in rs {
+		assert d.n == 360000, d.line
+		// the arm proves something only when the permanent spans have free
+		// slots and the dropped list's first nodes sit in them
+		assert d.pspans > 0 && d.pfree > 0, 'D: no permanent span with free slots: ${d.line}'
+		assert d.in_perm > 0, 'D: no list node landed in a permanent span: ${d.line}'
+		if d.dmax <= 8 && d.pmax <= d.keep + 8 && d.first <= d.base + slack_mb {
+			clean++
+		} else {
+			eprintln('arm D: over the bar: ${d.line}')
+		}
+	}
+	assert clean >= rs.len - 1, 'arm D: ${rs.len - clean} of ${rs.len} rounds scanned dead objects of permanent spans or kept the list (dead_max ${rs.map(it.dmax)}, first-base ${rs.map(int(it.first) - int(it.base))} MB)'
+}
+
+fn test_a_marked_object_in_a_permanent_span_keeps_its_referent() {
+	src := os.join_path(@DIR, 'stale_born', 'teeth.v')
+	exe := os.join_path(os.vtmp_dir(), 'vgc_stale_born_teeth_p_${os.getpid()}')
+	b :=
+		os.execute('${os.quoted_path(@VEXE)} -gc e -cc cc -d vgc_cm_verify -o ${os.quoted_path(exe)} ${os.quoted_path(src)}')
+	assert b.exit_code == 0, b.output
+	defer {
+		os.rm(exe) or {}
+	}
+	for k in 0 .. 3 {
+		r := os.execute('TEETH=P VGC_CM=1 VGC_PERM_TERM_MARKED=1 ${os.quoted_path(exe)}')
+		eprintln('teeth P run ${k}: ${r.output.trim_space()}')
 		assert r.exit_code == 0 && r.output.contains(' bad=0 missed=0'), r.output
 	}
 }

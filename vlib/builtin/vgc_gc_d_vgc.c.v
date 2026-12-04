@@ -1074,6 +1074,48 @@ pub fn vgc_cm_term_rescan() (u64, u64) {
 	return vgc_cm_rescan_np_spans, vgc_cm_rescan_np_objs
 }
 
+// https://github.com/cx-home/v/issues/107 S4t: the last concurrent cycle's
+// termination re-scan of PERMANENT spans: the objects it scanned, and of
+// those the ones neither permanent nor marked at the scan (white: dead, or
+// reached by the drain after it) — test only.
+__global vgc_cm_rescan_perm_objs = u64(0)
+__global vgc_cm_rescan_perm_dead = u64(0)
+
+pub fn vgc_cm_term_rescan_perm() (u64, u64) {
+	return vgc_cm_rescan_perm_objs, vgc_cm_rescan_perm_dead
+}
+
+// vgc_test_in_perm_span answers whether p lies in a span that holds permanent
+// objects (test only: https://github.com/cx-home/v/issues/107 S4t).
+pub fn vgc_test_in_perm_span(p voidptr) bool {
+	span := vgc_find_span(p)
+	return span != unsafe { nil } && span.in_use && span.perm != 0
+		&& span.perm_bits != unsafe { nil }
+}
+
+// vgc_test_perm_spans answers the spans in use that hold permanent objects and
+// their free slots (test only: https://github.com/cx-home/v/issues/107 S4t).
+pub fn vgc_test_perm_spans() (u64, u64) {
+	mut spans := u64(0)
+	mut free := u64(0)
+	for i in 0 .. vgc_heap.nspans {
+		span := unsafe { vgc_heap.allspans[i] }
+		if span == unsafe { nil } || !span.in_use || span.perm == 0
+			|| span.perm_bits == unsafe { nil } || span.alloc_bits == unsafe { nil } {
+			continue
+		}
+		spans++
+		mut used := u32(0)
+		for b in 0 .. (span.nelems + 7) / 8 {
+			used += u32(C.vgc_popcount8(unsafe { span.alloc_bits[b] }))
+		}
+		if used < span.nelems {
+			free += u64(span.nelems - used)
+		}
+	}
+	return spans, free
+}
+
 // vgc_test_span_born sets the born flag of the span holding p, as the
 // alloc-black hook does for an allocation between a cycle's resume and its
 // phase-off store (test only: https://github.com/cx-home/v/issues/107).
@@ -1104,6 +1146,8 @@ fn vgc_rescan_dirty_spans(term bool) {
 		vgc_rescan_sum[w * 16 + 2] = 0
 		vgc_rescan_sum[w * 16 + 3] = 0
 		vgc_rescan_sum[w * 16 + 4] = 0
+		vgc_rescan_sum[w * 16 + 5] = 0
+		vgc_rescan_sum[w * 16 + 6] = 0
 	}
 	vgc_rescan_term = term
 	C.vgc_atomic_store_u32(&vgc_walk_cursor, 0)
@@ -1123,12 +1167,20 @@ fn vgc_rescan_dirty_spans(term bool) {
 	mut young := u64(0)
 	mut np_spans := u64(0)
 	mut np_objs := u64(0)
+	mut p_objs := u64(0)
+	mut p_dead := u64(0)
 	for w in 0 .. vgc_max_markers {
 		spans += vgc_rescan_sum[w * 16]
 		objs += vgc_rescan_sum[w * 16 + 1]
 		young += vgc_rescan_sum[w * 16 + 2]
 		np_spans += vgc_rescan_sum[w * 16 + 3]
 		np_objs += vgc_rescan_sum[w * 16 + 4]
+		p_objs += vgc_rescan_sum[w * 16 + 5]
+		p_dead += vgc_rescan_sum[w * 16 + 6]
+	}
+	if term {
+		vgc_cm_rescan_perm_objs = p_objs // cx-home/v#107 S4t
+		vgc_cm_rescan_perm_dead = p_dead
 	}
 	vgc_cm_rescan_np_spans = np_spans
 	vgc_cm_rescan_np_objs = np_objs
@@ -1572,6 +1624,8 @@ fn vgc_rescan_perm_span(span &VGC_Span, dirty bool, term bool, w int) (u64, u64,
 	yb := vgc_young_bits(span)
 	nbytes := (span.nelems + 7) / 8
 	mut counted := false
+	mut p_objs := u64(0)
+	mut p_dead := u64(0)
 	for b in 0 .. nbytes {
 		pbyte := unsafe { span.perm_bits[b] }
 		sel := if !dirty {
@@ -1597,6 +1651,16 @@ fn vgc_rescan_perm_span(span &VGC_Span, dirty bool, term bool, w int) (u64, u64,
 			spans++
 			counted = true
 		}
+		if term && dirty {
+			// cx-home/v#107 S4t: the termination's permanent-span objects, and
+			// the white ones among them (neither permanent nor marked)
+			mut white := sel & ~pbyte
+			if span.mark_bits != unsafe { nil } {
+				white &= ~unsafe { span.mark_bits[b] }
+			}
+			p_objs += u64(C.vgc_popcount8(sel))
+			p_dead += u64(C.vgc_popcount8(white))
+		}
 		mut nyb := u8(0)
 		for bit in 0 .. 8 {
 			idx := u32(b) * 8 + u32(bit)
@@ -1621,6 +1685,10 @@ fn vgc_rescan_perm_span(span &VGC_Span, dirty bool, term bool, w int) (u64, u64,
 				yb[b] = nyb
 			}
 		}
+	}
+	if p_objs != 0 {
+		vgc_rescan_sum[w * 16 + 5] += p_objs
+		vgc_rescan_sum[w * 16 + 6] += p_dead
 	}
 	return spans, objs, young
 }
