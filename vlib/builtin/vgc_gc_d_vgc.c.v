@@ -2056,6 +2056,13 @@ fn vgc_young_age_note() {
 // vgc_young_age_scan (STW, a minor's mark, beside vgc_minor_cards) scans
 // whole every object the last cycle's end noted that is still old.
 fn vgc_young_age_scan() {
+	vgc_dg_prev_n = 0
+	for i in 0 .. vgc_young_age_n {
+		if vgc_dg_prev_n < 8192 {
+			vgc_dg_prev[vgc_dg_prev_n] = unsafe { vgc_young_age_objs[i] }
+			vgc_dg_prev_n++
+		}
+	}
 	for i in 0 .. vgc_young_age_n {
 		base := unsafe { vgc_young_age_objs[i] }
 		span := vgc_find_span(voidptr(base))
@@ -2218,6 +2225,12 @@ fn vgc_cm_verify(self_idx int) {
 								C.vgc_say(0x1914, u64(vgc_cmv_watch_lo))
 								C.vgc_say(0x1913, u64(vgc_cmv_watch_hi))
 							}
+							if vgc_minor_this_cycle && vgc_dg_n < 32 {
+								mb := span.base + usize(u32(b) * 8 + u32(bit)) * usize(span.elem_size)
+								vgc_dg_m[vgc_dg_n] = mb
+								vgc_dg_me[vgc_dg_n] = mb + usize(span.elem_size)
+								vgc_dg_n++
+							}
 							missed++
 						}
 					}
@@ -2232,6 +2245,10 @@ fn vgc_cm_verify(self_idx int) {
 			C.vgc_say(0x1910, missed)
 			vgc_cm_verify_missed += missed
 		}
+		if vgc_minor_this_cycle {
+			vgc_dg_report(side)
+		}
+		vgc_dg_prev_n = 0
 		C.vgc_os_free(side, usize(nsp) * 136)
 	}
 }
@@ -7396,4 +7413,173 @@ fn vgc_owner_stash_hand(self_idx int) {
 			vgc_own_tally[o] = 0
 		}
 	}
+}
+
+// pv107-p8a DIAG (job-only, never merge; https://github.com/cx-home/v/issues/114):
+// at a minor's verify, every missed object (up to 32 a cycle) is classified.
+__global vgc_dg_m = [32]usize{}
+__global vgc_dg_me = [32]usize{}
+__global vgc_dg_n = 0
+__global vgc_dg_prev = [8192]usize{}
+__global vgc_dg_prev_n = 0
+__global vgc_dg_h = [64]usize{}
+__global vgc_dg_hoff = [64]usize{}
+__global vgc_dg_hm = [64]int{}
+__global vgc_dg_hn = 0
+
+fn vgc_dg_stack_names(lo usize, hi usize) bool {
+	self_idx := C.vgc_get_cache_idx()
+	for i in 0 .. vgc_heap.ncaches {
+		c := unsafe { vgc_cache(i) }
+		if !c.registered || c.finished {
+			continue
+		}
+		if c.stack_lo > 0 && c.stack_hi > c.stack_lo {
+			mut a := (c.stack_lo + sizeof(usize) - 1) & ~(sizeof(usize) - 1)
+			for a + sizeof(usize) <= c.stack_hi {
+				w := unsafe { *(&usize(voidptr(a))) }
+				if w >= lo && w < hi {
+					return true
+				}
+				a += sizeof(usize)
+			}
+		}
+		if i == self_idx || c.mach_port == 0 {
+			continue
+		}
+		if c.cov_safe {
+			for k in 0 .. vgc_safe_spill_words {
+				w := unsafe { vgc_cache(i).safe_regs[k] }
+				if w >= lo && w < hi {
+					return true
+				}
+			}
+			continue
+		}
+		mut sp := usize(0)
+		mut regs := [95]usize{}
+		nr := C.vgc_thread_regs(i, &sp, &regs[0], 95)
+		for k in 0 .. nr {
+			if regs[k] >= lo && regs[k] < hi {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn vgc_dg_on_prev(base usize) bool {
+	for i in 0 .. vgc_dg_prev_n {
+		if vgc_dg_prev[i] == base {
+			return true
+		}
+	}
+	return false
+}
+
+fn vgc_dg_is_missed(base usize) bool {
+	for i in 0 .. vgc_dg_n {
+		if vgc_dg_m[i] == base {
+			return true
+		}
+	}
+	return false
+}
+
+// after the union: holders = allocated, marked (reachable) objects of scanned
+// spans holding a word into a missed object
+fn vgc_dg_report(side &u8) {
+	if vgc_dg_n == 0 {
+		return
+	}
+	vgc_dg_hn = 0
+	for i in 0 .. vgc_heap.nspans {
+		span := unsafe { vgc_heap.allspans[i] }
+		if span == unsafe { nil } || !span.in_use || span.noscan || span.elem_size == 0
+			|| span.mark_bits == unsafe { nil } || span.alloc_bits == unsafe { nil } {
+			continue
+		}
+		elem := usize(span.elem_size)
+		for idx in 0 .. span.nelems {
+			b := idx >> 3
+			m := u8(1) << (idx & 7)
+			if unsafe { span.alloc_bits[b] & span.mark_bits[b] & m } == 0 {
+				continue
+			}
+			olo := span.base + usize(idx) * elem
+			mut a := olo
+			for a + sizeof(usize) <= olo + elem {
+				w := unsafe { *(&usize(voidptr(a))) }
+				for k in 0 .. vgc_dg_n {
+					if w >= vgc_dg_m[k] && w < vgc_dg_me[k] && vgc_dg_hn < 64 {
+						vgc_dg_h[vgc_dg_hn] = olo
+						vgc_dg_hoff[vgc_dg_hn] = (a - olo) | (usize(elem) << 32)
+						// old-at-minor: the minor's own mark (side copy) had the holder
+						oldb := unsafe { *(&u8(voidptr(usize(side) + usize(i) * 136 + usize(b)))) }
+						mut fl := 0
+						if (oldb & m) != 0 {
+							fl |= 1
+						}
+						if vgc_dg_on_prev(olo) {
+							fl |= 2
+						}
+						if vgc_dg_stack_names(olo, olo + elem) {
+							fl |= 4
+						}
+						if vgc_dg_is_missed(olo) {
+							fl |= 8
+						}
+						if usize(olo) - vgc_young_lo < vgc_young_len {
+							fl |= 16
+						}
+						if span.perm != 0 {
+							fl |= 32
+						}
+						vgc_dg_hm[vgc_dg_hn] = fl | (k << 8)
+						vgc_dg_hn++
+					}
+				}
+				a += sizeof(usize)
+			}
+		}
+	}
+	for k in 0 .. vgc_dg_n {
+		mb := vgc_dg_m[k]
+		sp := vgc_find_span(voidptr(mb))
+		mut fl := u64(0)
+		if sp != unsafe { nil } && sp.noscan {
+			fl |= 1
+		}
+		if vgc_dg_stack_names(mb, vgc_dg_me[k]) {
+			fl |= 2
+		}
+		if usize(mb) - vgc_young_lo < vgc_young_len {
+			fl |= 4
+		}
+		if vgc_dg_on_prev(mb) {
+			fl |= 8
+		}
+		C.vgc_say(0x1930, u64(mb))
+		C.vgc_say(0x1931, u64(vgc_dg_me[k] - mb) | (fl << 32))
+		C.vgc_say(0x1932, unsafe { *(&u64(voidptr(mb))) })
+		if vgc_dg_me[k] - mb >= 16 {
+			C.vgc_say(0x1933, unsafe { *(&u64(voidptr(mb + 8))) })
+		}
+		if vgc_dg_me[k] - mb >= 24 {
+			C.vgc_say(0x1934, unsafe { *(&u64(voidptr(mb + 16))) })
+		}
+		mut nh := 0
+		for j in 0 .. vgc_dg_hn {
+			if (vgc_dg_hm[j] >> 8) == k {
+				nh++
+				C.vgc_say(0x1935, u64(vgc_dg_h[j]))
+				C.vgc_say(0x1936, u64(vgc_dg_hoff[j]))
+				C.vgc_say(0x1937, u64(vgc_dg_hm[j] & 0xff))
+				hb := vgc_dg_h[j]
+				C.vgc_say(0x1938, unsafe { *(&u64(voidptr(hb))) })
+			}
+		}
+		C.vgc_say(0x1939, u64(nh))
+	}
+	vgc_dg_n = 0
 }
