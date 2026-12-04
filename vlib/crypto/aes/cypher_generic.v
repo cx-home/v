@@ -13,6 +13,9 @@ fn new_cipher_generic(key []u8) cipher.Block {
 		enc: []u32{len: n}
 		dec: []u32{len: n}
 	}
-	expand_key_generic(key, mut c.enc, mut c.dec)
+	// the AES-NI key schedule on x86-64 where the CPU has it, same words
+	if !expand_key_hw(key, mut c.enc, mut c.dec) {
+		expand_key_generic(key, mut c.enc, mut c.dec)
+	}
 	return c
 }

@@ -74,7 +74,10 @@ pub fn (c &AesCipher) encrypt(mut dst []u8, src []u8) {
 	if subtle.inexact_overlap(dst[..block_size], src[..block_size]) {
 		panic('crypto.aes: invalid buffer overlap')
 	}
-	// for now use generic version
+	// AES-NI on x86-64 where the CPU has it (block_amd64.c.v); generic elsewhere
+	if encrypt_block_hw(c.enc, mut dst, src) {
+		return
+	}
 	encrypt_block_generic(c.enc, mut dst, src)
 }
 
@@ -92,6 +95,9 @@ pub fn (c &AesCipher) decrypt(mut dst []u8, src []u8) {
 	if subtle.inexact_overlap(dst[..block_size], src[..block_size]) {
 		panic('crypto.aes: invalid buffer overlap')
 	}
-	// for now use generic version
+	// AES-NI on x86-64 where the CPU has it (block_amd64.c.v); generic elsewhere
+	if decrypt_block_hw(c.dec, mut dst, src) {
+		return
+	}
 	decrypt_block_generic(c.dec, mut dst, src)
 }
