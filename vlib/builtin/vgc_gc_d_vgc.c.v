@@ -2004,7 +2004,7 @@ fn vgc_young_age_note_one(a usize) u64 {
 	}
 	if vgc_young_age_n == vgc_young_age_cap {
 		ncap := if vgc_young_age_cap == 0 { u64(512) } else { vgc_young_age_cap * 2 }
-		nb := &usize(C.vgc_os_alloc(usize(ncap) * sizeof(usize)))
+		mut nb := unsafe { &usize(C.vgc_os_alloc(usize(ncap) * sizeof(usize))) }
 		if nb == unsafe { nil } {
 			return 0
 		}
