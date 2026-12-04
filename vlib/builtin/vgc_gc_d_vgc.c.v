@@ -2109,12 +2109,31 @@ fn vgc_young_age_note() {
 		return
 	}
 	vgc_young_age_noted = vgc_stack_refs_walk(true)
+	// Y6: each thread's last hook birth (VGC_Cache.young_born_last). Its
+	// allocation may not have returned at this stop — then no word the walk
+	// above read names it, and the birth list was just emptied. Noted here it
+	// is scanned whole by the next minor, and noted again at every cycle's end
+	// until the thread's next hook birth replaces it: by then its allocation
+	// has returned, and from that return on a stack or register word names the
+	// object until it is finished (the walk's case). One object a thread; a
+	// finished thread's is skipped (its allocations have all returned).
+	mut inflight := u64(0)
+	for i in 0 .. vgc_heap.ncaches {
+		c := unsafe { vgc_cache(i) }
+		if !c.registered || c.finished || c.young_born_last == 0 {
+			continue
+		}
+		inflight += vgc_young_age_note_one(~c.young_born_last)
+	}
+	vgc_young_age_noted += inflight
 	if vgc_gctrace >= 2 {
 		// VGC_GCTRACE=2: the list this cycle's end built (it is rebuilt from
-		// empty at every cycle's end) and the buffer's capacity
+		// empty at every cycle's end) and the buffer's capacity; 0x1923 = the
+		// threads' last hook births among them (Y6)
 		C.vgc_say(0x1920, vgc_young_age_n)
 		C.vgc_say(0x1921, vgc_young_age_cap)
 		C.vgc_say(0x1922, vgc_young_born_last)
+		C.vgc_say(0x1923, inflight)
 	}
 }
 
