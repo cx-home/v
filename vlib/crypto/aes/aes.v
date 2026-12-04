@@ -77,13 +77,17 @@ pub fn (c &AesCipher) encrypt(mut dst []u8, src []u8) {
 	if dst.len < block_size {
 		panic('crypto.aes: output not full block')
 	}
+	if c.hw {
+		// the instructions' path: the overlap check on the two pointers (no slices)
+		if hw_inexact_overlap(dst, src) {
+			panic('crypto.aes: invalid buffer overlap')
+		}
+		unsafe { C.v_aes_arm64_encrypt_block(&c.enc[0], c.enc.len / 4 - 1, &dst[0], &src[0]) }
+		return
+	}
 	// if subtle.inexact_overlap(dst[:block_size], src[:block_size]) {
 	if subtle.inexact_overlap(dst[..block_size], src[..block_size]) {
 		panic('crypto.aes: invalid buffer overlap')
-	}
-	if c.hw {
-		unsafe { C.v_aes_arm64_encrypt_block(&c.enc[0], c.enc.len / 4 - 1, &dst[0], &src[0]) }
-		return
 	}
 	encrypt_block_generic(c.enc, mut dst, src)
 }
@@ -99,12 +103,16 @@ pub fn (c &AesCipher) decrypt(mut dst []u8, src []u8) {
 	if dst.len < block_size {
 		panic('crypto.aes: output not full block')
 	}
-	if subtle.inexact_overlap(dst[..block_size], src[..block_size]) {
-		panic('crypto.aes: invalid buffer overlap')
-	}
 	if c.hw {
+		// the instructions' path: the overlap check on the two pointers (no slices)
+		if hw_inexact_overlap(dst, src) {
+			panic('crypto.aes: invalid buffer overlap')
+		}
 		unsafe { C.v_aes_arm64_decrypt_block(&c.dec[0], c.dec.len / 4 - 1, &dst[0], &src[0]) }
 		return
+	}
+	if subtle.inexact_overlap(dst[..block_size], src[..block_size]) {
+		panic('crypto.aes: invalid buffer overlap')
 	}
 	decrypt_block_generic(c.dec, mut dst, src)
 }
