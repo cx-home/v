@@ -8065,6 +8065,7 @@ fn vgc_cm_throttle() {
 __global vgc_dg_ring = [65536]usize{}
 __global vgc_dg_ring_n = u32(0)
 __global vgc_dg_ring_meta = [65536]u64{}
+__global vgc_dg_ring_k = [65536]u64{}
 
 @[inline]
 fn vgc_alloc_black_hook(span &VGC_Span, obj_idx u32) {
@@ -8119,14 +8120,16 @@ fn vgc_alloc_black_hook(span &VGC_Span, obj_idx u32) {
 			// this birth is old (marked) with no stop naming it and its
 			// initialising stores carry no card: it goes on the list the next
 			// minor scans whole (vgc_young_born_note). The regime off: one compare.
+			mut bk := u64(0xffffffff)
 			if vgc_young_on != 0 && (old & mask) == 0 {
-				vgc_young_born_note(span, obj_idx)
+				bk = vgc_young_born_note(span, obj_idx)
 			}
 			// pv107-p8a DIAG2 (job-only): every birth the hook marks under the
 			// young regime, by base, in a ring the verify diag reads
 			$if vgc_cm_verify ? {
 				if vgc_young_on != 0 && (old & mask) == 0 {
 					k := C.vgc_atomic_add_u32(&vgc_dg_ring_n, 1)
+					vgc_dg_ring_k[int(k & 65535)] = bk
 					vgc_dg_ring[int(k & 65535)] = span.base + usize(obj_idx) * usize(span.elem_size)
 					vgc_dg_ring_meta[int(k & 65535)] = u64(vgc_heap.gc_cycle) | (u64(C.vgc_atomic_load_u32(&vgc_heap.gc_phase)) << 32) | (u64(C.vgc_atomic_load_u32(&vgc_wb_mode)) << 40) | (u64(C.vgc_atomic_load_u32(&vgc_heap.gc_stop_flag)) << 48)
 				}
