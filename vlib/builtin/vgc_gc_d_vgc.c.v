@@ -7544,6 +7544,20 @@ fn vgc_dg_born_black(base usize) bool {
 	return false
 }
 
+// the newest ring entry's meta for base (0 if none)
+fn vgc_dg_born_meta(base usize) u64 {
+	top := vgc_dg_ring_n
+	mut j := u32(0)
+	for j < 65536 && j < top {
+		k := (top - j) & 65535
+		if vgc_dg_ring[k] == base {
+			return vgc_dg_ring_meta[k] | (u64(1) << 63)
+		}
+		j++
+	}
+	return 0
+}
+
 fn vgc_dg_stack_names(lo usize, hi usize) bool {
 	self_idx := C.vgc_get_cache_idx()
 	for i in 0 .. vgc_heap.ncaches {
@@ -7700,6 +7714,8 @@ fn vgc_dg_report(side &u8) {
 				C.vgc_say(0x1937, u64(vgc_dg_hm[j] & 0xff))
 				hb := vgc_dg_h[j]
 				C.vgc_say(0x1938, unsafe { *(&u64(voidptr(hb))) })
+				C.vgc_say(0x193a, vgc_dg_born_meta(hb))
+				C.vgc_say(0x193c, u64(vgc_heap.gc_cycle))
 			}
 		}
 		C.vgc_say(0x1939, u64(nh))
