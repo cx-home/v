@@ -51,3 +51,26 @@ fn test_every_pad_survives_without_the_verifier() {
 		assert o.output.contains(' bad=0 '), '${env}: ${o.output}'
 	}
 }
+
+// Y6: a birth in flight at a stop. Built with -d vgc_young_born_spin the
+// alloc-black hook spins after it has marked and listed a pointer-bearing
+// birth, before the allocation has the object's address, so the stops land
+// inside it: a thread stopped there holds only the span and the slot index.
+// The minors must still count no miss.
+fn test_a_birth_in_flight_at_the_stop_is_not_missed() {
+	exe := build('-d vgc_cm_verify -d vgc_young_born_spin')
+	defer {
+		os.rm(exe) or {}
+	}
+	for env in ['VGC_YOUNG=1 VGC_CM=0', 'VGC_YOUNG=1 VGC_CM=1'] {
+		o := os.execute('${env} VGC_GCTRACE=2 ${os.quoted_path(exe)}')
+		assert o.exit_code == 0, '${env}: rc=${o.exit_code}'
+		done := o.output.split_into_lines().filter(it.starts_with('born_window:'))
+		assert done.len == 1, '${env}: no result line'
+		assert done[0].all_after('minors=').all_before(' ').int() > 0, '${env}: no minor cycle ran: ${done[0]}'
+		ml := o.output.split_into_lines().filter(it.contains('] minor n='))
+		assert ml.len > 0, '${env}: no minor line'
+		assert ml.last().ends_with(' missed=0'), '${env}: a minor missed objects with the birth in flight: ${ml.last()}'
+		assert done[0].contains(' bad=0 '), '${env}: ${done[0]}'
+	}
+}
