@@ -4,10 +4,10 @@
 // oldest) and every BURST_EVERY ops allocate a burst of BURST_KB of short-lived garbage.
 // The main thread samples the collector's committed bytes (vgc_committed_probe: carved
 // arena bytes less the trimmed pool) every 2 ms while the workers run and prints the
-// largest, then the full split on the quiet heap after the workers joined
+// largest, then the full split once every worker has finished its ops and still holds its ring
 // (vgc_collector_split). One line:
 //   result threads=<n> ops_per_s=<n> max_committed_kb=<n> committed_kb=<n> pool_kb=<n>
-//     used_kb=<n> slack_kb=<n> cached_kb=<n> meta_kb=<n> marked_kb=<n>
+//     used_kb=<n> slack_kb=<n> cached_kb=<n> meta_kb=<n> marked_kb=<n> max_marked_kb=<n>
 //
 //   THREADS=64 LIVE_KB=25600 OPS=60000 ./pool_cap        (the W2 64-writer shape)
 //   THREADS=3 LIVE_KB=4608 OPS=3200 ./pool_cap           (the W1 1-writer shape)
@@ -31,7 +31,7 @@ fn env_int(name string, dflt int) int {
 	return if s == '' { dflt } else { s.int() }
 }
 
-fn worker(id int, nrec int, ops int, burst_every int, burst_kb int, mut out []u64, fin chan bool) {
+fn worker(id int, nrec int, ops int, burst_every int, burst_kb int, mut out []u64, fin chan bool, hold chan bool) {
 	mut ring := []&Rec{len: nrec, init: &Rec{
 		key:  u64(index)
 		data: []u8{len: rec_bytes - 48}
@@ -62,11 +62,14 @@ fn worker(id int, nrec int, ops int, burst_every int, burst_kb int, mut out []u6
 			acc += u64(tmp.len)
 		}
 	}
+	out[id] = acc
+	fin <- true
+	// hold the live set until the main thread has read the split
+	_ := <-hold
 	for r in ring {
 		acc += r.key
 	}
 	out[id] = acc
-	fin <- true
 }
 
 fn main() {
@@ -79,26 +82,36 @@ fn main() {
 	mut out := []u64{len: threads}
 	mut hs := []thread{}
 	fin := chan bool{cap: threads}
+	hold := chan bool{cap: threads}
 	t0 := time.now()
 	for id in 0 .. threads {
-		hs << spawn worker(id, nrec, ops, burst_every, burst_kb, mut out, fin)
+		hs << spawn worker(id, nrec, ops, burst_every, burst_kb, mut out, fin, hold)
 	}
 	mut max_committed := u64(0)
+	mut max_marked := u64(0)
 	for fin.len < threads {
 		c := vgc_committed_probe()
 		if c > max_committed {
 			max_committed = c
 		}
+		m := vgc_marked_probe()
+		if m > max_marked {
+			max_marked = m
+		}
 		time.sleep(2 * time.millisecond)
 	}
 	wall := time.since(t0)
-	hs.wait()
+	// every worker holds its ring now: the split is the steady state's, live set in place
 	committed, pool, used, slack, cached, meta := vgc_collector_split()
 	marked := vgc_marked_probe()
+	for _ in 0 .. threads {
+		hold <- true
+	}
+	hs.wait()
 	mut sum := u64(0)
 	for x in out {
 		sum += x
 	}
 	ops_per_s := f64(threads) * f64(ops) / wall.seconds()
-	println('result threads=${threads} ops_per_s=${ops_per_s:.0f} max_committed_kb=${max_committed / 1024} committed_kb=${committed / 1024} pool_kb=${pool / 1024} used_kb=${used / 1024} slack_kb=${slack / 1024} cached_kb=${cached / 1024} meta_kb=${meta / 1024} marked_kb=${marked / 1024} sum=${sum & 0xff}')
+	println('result threads=${threads} ops_per_s=${ops_per_s:.0f} max_committed_kb=${max_committed / 1024} committed_kb=${committed / 1024} pool_kb=${pool / 1024} used_kb=${used / 1024} slack_kb=${slack / 1024} cached_kb=${cached / 1024} meta_kb=${meta / 1024} marked_kb=${marked / 1024} max_marked_kb=${max_marked / 1024} sum=${sum & 0xff}')
 }
