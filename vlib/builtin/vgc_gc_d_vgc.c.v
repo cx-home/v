@@ -1962,14 +1962,14 @@ fn vgc_perm_stack_word(a usize) u64 {
 fn vgc_perm_defer_add(obj usize) {
 	if vgc_perm_defer_n == vgc_perm_defer_cap {
 		ncap := if vgc_perm_defer_cap == 0 { u64(512) } else { vgc_perm_defer_cap * 2 }
-		na := unsafe { &usize(C.vgc_os_alloc(usize(ncap) * sizeof(usize))) }
-		nf := unsafe { &u8(C.vgc_os_alloc(usize(ncap))) }
+		na := C.vgc_os_alloc(usize(ncap) * sizeof(usize))
+		nf := C.vgc_os_alloc(usize(ncap))
 		if na == unsafe { nil } || nf == unsafe { nil } {
 			if na != unsafe { nil } {
-				C.vgc_os_free(voidptr(na), usize(ncap) * sizeof(usize))
+				C.vgc_os_free(na, usize(ncap) * sizeof(usize))
 			}
 			if nf != unsafe { nil } {
-				C.vgc_os_free(voidptr(nf), usize(ncap))
+				C.vgc_os_free(nf, usize(ncap))
 			}
 			return
 		}
@@ -1978,8 +1978,8 @@ fn vgc_perm_defer_add(obj usize) {
 			C.vgc_os_free(voidptr(vgc_perm_defer), usize(vgc_perm_defer_cap) * sizeof(usize))
 			C.vgc_os_free(voidptr(vgc_perm_defer_named), usize(vgc_perm_defer_cap))
 		}
-		vgc_perm_defer = na
-		vgc_perm_defer_named = nf
+		vgc_perm_defer = unsafe { &usize(na) }
+		vgc_perm_defer_named = unsafe { &u8(nf) }
 		vgc_perm_defer_cap = ncap
 	}
 	unsafe {
