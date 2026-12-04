@@ -740,6 +740,23 @@ fn (mut g Gen) array_init_with_fields(node ast.ArrayInit, elem_type Type, is_amp
 		g.indent++
 		g.writeln('${ast.int_type_name} it = index;') // FIXME: Remove this line when it is fully forbidden
 		g.set_current_pos_as_last_stmt_pos()
+		// https://github.com/cx-home/v/issues/113: the init expression can
+		// allocate, so a collection can run inside the fill: the buffer, live
+		// from this frame, is then promoted (VGC_PERM_CYCLE) or aged (VGC_YOUNG)
+		// with the loop still storing into it, and an element stored after that
+		// stop is reached only through the barrier. The store is gated as an
+		// assignment's is (assign_stmt): the gate before the expression (a
+		// concurrent middle needs dirty-before-store) and again after the store
+		// when a stop ran between the two (that stop cleared the bit or card).
+		wb_epoch := if 'vgc_concurrent' in g.pref.compile_defines && g.contains_ptr(elem_type.typ) {
+			g.new_tmp_var()
+		} else {
+			''
+		}
+		if wb_epoch != '' {
+			g.writeln('size_t ${wb_epoch} = vgc_wb_epoch_now();')
+			g.writeln('vgc_wb_gate((voidptr)pelem);')
+		}
 		if elem_type.unaliased_sym.kind != .array_fixed {
 			g.write('*pelem = ')
 			g.expr_with_init(node)
@@ -748,6 +765,9 @@ fn (mut g Gen) array_init_with_fields(node ast.ArrayInit, elem_type Type, is_amp
 			g.write('memcpy(pelem, ')
 			g.expr_with_init(node)
 			g.writeln(', sizeof(${elem_styp}));')
+		}
+		if wb_epoch != '' {
+			g.writeln('if (vgc_wb_epoch_moved(${wb_epoch})) { vgc_wb_gate_again((voidptr)pelem); }')
 		}
 		g.indent--
 		g.writeln('}')
