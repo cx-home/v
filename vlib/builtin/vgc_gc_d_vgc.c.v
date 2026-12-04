@@ -5320,6 +5320,8 @@ fn vgc_do_sweep() {
 		vgc_pool_trim_all()
 	} else {
 		vgc_pool_trim()
+		// https://github.com/cx-home/cx-private/issues/2037 W2: VGC_POOL_CAP_PCT (vgc_pool_cap doc)
+		vgc_pool_cap()
 	}
 	C.vgc_atomic_store_u32(&vgc_heap.sweep_done, 1)
 }
@@ -6370,6 +6372,52 @@ pub fn vgc_acct_flush_slow_selftest() u32 {
 	return 0
 }
 
+// vgc_small_live_floor answers a headroom floor under VGC_HEADROOM_SMALL_LIVE_X
+// (https://github.com/cx-home/cx-private/issues/2037 W1; vgc_headroom_small_live_x doc, vgc_d_vgc.c.v):
+// x > 0 and a marked set under vgc_headroom_small_live_lim hold `floor` at x times the marked set,
+// never under lo1; otherwise `floor` as it is.
+fn vgc_small_live_floor(floor u64, marked u64, x u64, lo1 u64) u64 {
+	if x == 0 || marked >= vgc_headroom_small_live_lim {
+		return floor
+	}
+	mut lim := marked * x
+	if lim < lo1 {
+		lim = lo1
+	}
+	return if floor > lim { lim } else { floor }
+}
+
+// vgc_small_live_floor_selftest: 0, or the failing case (vgc_pool_cap_test)
+pub fn vgc_small_live_floor_selftest() u32 {
+	mb := u64(1024 * 1024)
+	kb := u64(1024)
+	// off: the floor as it is
+	if vgc_small_live_floor(8 * mb, 4 * mb, 0, 256 * kb) != 8 * mb {
+		return 1
+	}
+	// x = 1 on a 4.4 MB set: the 8 MB floor drops to the marked set
+	if vgc_small_live_floor(8 * mb, 4500 * kb, 1, 256 * kb) != 4500 * kb {
+		return 2
+	}
+	// a floor already under x times the set stays
+	if vgc_small_live_floor(2 * mb, 4 * mb, 1, 256 * kb) != 2 * mb {
+		return 3
+	}
+	// at or over the 16 MB bound: as it is
+	if vgc_small_live_floor(32 * mb, 16 * mb, 1, 256 * kb) != 32 * mb {
+		return 4
+	}
+	// never under lo1
+	if vgc_small_live_floor(8 * mb, 100 * kb, 1, 256 * kb) != 256 * kb {
+		return 5
+	}
+	// x = 2 on a 3 MB set: 6 MB
+	if vgc_small_live_floor(8 * mb, 3 * mb, 2, 256 * kb) != 6 * mb {
+		return 6
+	}
+	return 0
+}
+
 fn vgc_update_trigger() {
 	marked := C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
 	gc_percent := u64(vgc_heap.gc_percent)
@@ -6442,6 +6490,12 @@ fn vgc_update_trigger() {
 		if hr_min > afloor {
 			hr_min = afloor
 		}
+	}
+	// https://github.com/cx-home/cx-private/issues/2037 W1: VGC_HEADROOM_SMALL_LIVE_X holds the floor
+	// at x times a small marked set (vgc_headroom_small_live_x doc, vgc_d_vgc.c.v)
+	if !vgc_headroom_pinned {
+		afloor = vgc_small_live_floor(afloor, marked, vgc_headroom_small_live_x, vgc_headroom_floor_lo1)
+		hr_min = vgc_small_live_floor(hr_min, marked, vgc_headroom_small_live_x, vgc_headroom_floor_lo1)
 	}
 	if !vgc_headroom_pinned {
 		// Cycle cost vs mutator progress. pause = this cycle (t0 stamped at the
