@@ -8274,6 +8274,21 @@ fn vgc_central_get_span(span_class int) &VGC_Span {
 
 	// Try partial list first (spans with free objects)
 	mut span := central.partial
+	// https://github.com/cx-home/v/issues/107 L2: a permanent span under
+	// VGC_PERM_FILL=0 is never handed out (vgc_perm_detach unlinked it at the
+	// promotion; one found here leaves the list)
+	for span != unsafe { nil } && vgc_perm_nofill(span) {
+		unsafe {
+			vgc_heap.central[span_class].partial = span.next
+			if span.next != nil {
+				span.next.prev = nil
+			}
+			span.next = nil
+			span.prev = nil
+			span.on_central = 0
+		}
+		span = central.partial
+	}
 	if span != unsafe { nil } {
 		// Remove from partial list
 		unsafe {
@@ -8518,7 +8533,8 @@ fn vgc_cold_alloc(cache_idx int, span_class int) (voidptr, &VGC_Span) {
 	for {
 		C.vgc_mutex_lock(&central.lock)
 		span = central.shared
-		if span != unsafe { nil } && span.in_use && span.alloc_count < span.nelems {
+		if span != unsafe { nil } && span.in_use && span.alloc_count < span.nelems
+			&& !vgc_perm_nofill(span) {
 			break
 		}
 		if central.cold_refill == 0 {
@@ -8544,6 +8560,13 @@ fn vgc_cold_alloc(cache_idx int, span_class int) (voidptr, &VGC_Span) {
 			if fresh == unsafe { nil } {
 				C.vgc_mutex_unlock(&central.lock)
 				return unsafe { nil }, unsafe { nil }
+			}
+			if vgc_perm_nofill(fresh) {
+				// https://github.com/cx-home/v/issues/107 L2: promoted while in
+				// flight here — out of circulation; refill again
+				vgc_span_release_acquisition(fresh)
+				C.vgc_mutex_unlock(&central.lock)
+				continue
 			}
 			unsafe {
 				vgc_heap.central[span_class].shared = fresh
@@ -8614,6 +8637,17 @@ fn vgc_cache_get_span(cache_idx int, span_class int) &VGC_Span {
 	}
 	unsafe {
 		vgc_cache(cache_idx).alloc[span_class] = vgc_cache_span_id(new_span)
+	}
+	if new_span != unsafe { nil } && vgc_perm_nofill(new_span) {
+		// https://github.com/cx-home/v/issues/107 L2: promoted while in flight
+		// to this slot (popped before the stop, stored after it) — the slot is
+		// read after the store, so a promotion either cleared it
+		// (vgc_perm_detach) or is seen here; dropped, and the class refilled
+		unsafe {
+			vgc_cache(cache_idx).alloc[span_class] = 0
+		}
+		vgc_span_release_acquisition(new_span)
+		return vgc_cache_get_span(cache_idx, span_class)
 	}
 	if new_span != unsafe { nil } {
 		// The cache slot now protects the span (vgc_protect_cached_spans):
@@ -10489,7 +10523,8 @@ fn vgc_cache_spans_release(cache_idx int) {
 		C.vgc_mutex_lock(&central.lock)
 		mut s := vgc_cache_span(c, sc)
 		if s != unsafe { nil } {
-			if s.in_use && s.alloc_count < s.nelems && s.on_central == 0 && s.class_idx != 0 {
+			if s.in_use && s.alloc_count < s.nelems && s.on_central == 0 && s.class_idx != 0
+				&& !vgc_perm_nofill(s) {
 				unsafe {
 					s.next = central.partial
 					s.prev = nil

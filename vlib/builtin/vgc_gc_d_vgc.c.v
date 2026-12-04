@@ -1801,6 +1801,81 @@ fn vgc_perm_promote() {
 		vgc_perm_request = false
 		vgc_perm_on = 1
 		vgc_perm_cand_drop()
+		if vgc_perm_fill == 0 {
+			vgc_perm_detach()
+		}
+	}
+}
+
+// vgc_perm_nofill says whether span is out of circulation under
+// VGC_PERM_FILL=0 (https://github.com/cx-home/v/issues/107 L2): it holds
+// permanent objects and the switch is off, so no list, cache or cursor may
+// hand it out.
+@[inline]
+fn vgc_perm_nofill(span &VGC_Span) bool {
+	return vgc_perm_fill == 0 && span.perm != 0
+}
+
+// vgc_perm_detach (VGC_PERM_FILL=0, under the promotion's stop, every
+// central lock held — vgc_stw_stop): every span holding permanent objects
+// leaves its class's partial list and shared span, every thread's cache slot
+// and tiny cursor. A mutator suspended between reading its slot and its claim
+// still makes that one allocation (a young object, traced and swept as
+// before); a span in flight to a slot is dropped by its owner
+// (vgc_cache_get_span). From here on no path relinks or hands it out: the
+// sweep's relink and a thread's cache release skip it, so a slot free in it
+// (or freed later, vgc_free) stays free, and its objects are only ever the
+// permanent ones and what was young in it at the promotion. An empty one is
+// recycled as before (vgc_span_init clears perm).
+fn vgc_perm_detach() {
+	for i in 0 .. vgc_heap.nspans {
+		span := unsafe { vgc_heap.allspans[i] }
+		if span == unsafe { nil } || !span.in_use || span.perm == 0 {
+			continue
+		}
+		sc := int(span.class_idx) * 2 + if span.noscan { 1 } else { 0 }
+		if sc >= 136 {
+			continue
+		}
+		mut mspan := unsafe { &VGC_Span(span) }
+		if mspan.on_central == 1 {
+			unsafe {
+				if mspan.prev != nil {
+					mspan.prev.next = mspan.next
+				} else {
+					vgc_heap.central[sc].partial = mspan.next
+				}
+				if mspan.next != nil {
+					mspan.next.prev = mspan.prev
+				}
+				mspan.on_central = 0
+				mspan.next = nil
+				mspan.prev = nil
+			}
+		}
+		if unsafe { voidptr(vgc_heap.central[sc].shared) } == unsafe { voidptr(span) } {
+			unsafe {
+				vgc_heap.central[sc].shared = nil
+			}
+		}
+	}
+	for ci in 0 .. vgc_heap.ncaches {
+		mut c := unsafe { vgc_cache(ci) }
+		for sc in 0 .. 136 {
+			cs := vgc_cache_span(c, sc)
+			if cs != unsafe { nil } && cs.perm != 0 {
+				unsafe {
+					c.alloc[sc] = 0
+				}
+			}
+		}
+		if c.tiny != 0 {
+			ts := vgc_find_span(voidptr(c.tiny))
+			if ts != unsafe { nil } && ts.perm != 0 {
+				c.tiny = 0
+				c.tiny_offset = 0
+			}
+		}
 	}
 }
 
@@ -5354,7 +5429,7 @@ fn vgc_sweep_span_bits(span &VGC_Span) u8 {
 		return vgc_walk_tag_recycle
 	}
 	if span.alloc_count > 0 && span.alloc_count < span.nelems && span.on_central == 0
-		&& span.class_idx != 0 {
+		&& span.class_idx != 0 && !vgc_perm_nofill(span) {
 		return vgc_walk_tag_relink
 	}
 	return vgc_walk_tag_none
