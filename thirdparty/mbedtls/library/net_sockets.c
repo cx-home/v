@@ -634,7 +634,15 @@ int mbedtls_net_send(void *ctx, const unsigned char *buf, size_t len)
         return ret;
     }
 
+    /* cx-home/v#110: send() with MSG_NOSIGNAL where it exists (Linux, the BSDs),
+     * so a write to a peer-closed socket returns EPIPE (mapped below to
+     * MBEDTLS_ERR_NET_CONN_RESET) instead of raising SIGPIPE: a client made by
+     * new_ssl_conn + connect never passes net_prepare's signal(SIGPIPE, SIG_IGN). */
+#if defined(MSG_NOSIGNAL)
+    ret = (int) send(fd, buf, len, MSG_NOSIGNAL);
+#else
     ret = (int) write(fd, buf, len);
+#endif
 
     if (ret < 0) {
         if (net_would_block(ctx) != 0) {
