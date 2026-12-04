@@ -134,3 +134,57 @@ fn test_the_epoch_promotes_only_what_was_allocated_before_the_call() {
 	perm_kb := r.output.all_after('] perm spans=').all_after('KB=').int()
 	assert perm_kb > 512 && perm_kb < 4096, 'perm KB=${perm_kb}\n${r.output}'
 }
+
+// https://github.com/cx-home/v/issues/107 lever L2 (VGC_PERM_FILL): with 0, a
+// span holding permanent objects takes no further allocation — at the
+// promotion it leaves central.partial, the shared span and every thread's
+// cache, and no later path hands it out. permanent/perm_nofill.v leaves the
+// permanent spans half free, then four threads allocate the same size class
+// over 24 forced collections (VGC_CM=1: every one concurrent) and ask each new
+// record's span. The teeth: the default (VGC_PERM_FILL=1, as before) puts new
+// records into the permanent spans.
+fn perm_nofill_field(out string, key string) int {
+	return out.all_after('${key}=').int()
+}
+
+fn test_vgc_perm_fill_0_keeps_new_objects_out_of_permanent_spans() {
+	exe := build_src('perm_nofill.v', '')
+	defer {
+		os.rm(exe) or {}
+	}
+	d := os.execute('VGC_CM=1 VGC_GCTRACE=2 T=4 CYCLES=24 ${os.quoted_path(exe)}')
+	assert d.exit_code == 0, d.output
+	assert perm_nofill_field(d.output, 'perm_allocs') > 0, 'no teeth: the default filled no permanent span\n${d.output}'
+	println('default: ${d.output.split_into_lines().filter(it.starts_with('perm_allocs='))}')
+	for cm in ['1', '2'] {
+		for run in 0 .. 3 {
+			r := os.execute('VGC_PERM_FILL=0 VGC_CM=${cm} VGC_GCTRACE=2 T=4 CYCLES=24 ${os.quoted_path(exe)}')
+			assert r.exit_code == 0, 'VGC_CM=${cm} run ${run}: ${r.output}'
+			line := r.output.split_into_lines().filter(it.starts_with('perm_allocs='))
+			println('VGC_PERM_FILL=0 VGC_CM=${cm} run ${run}: ${line}')
+			assert perm_nofill_field(r.output, 'perm_allocs') == 0, 'VGC_CM=${cm} run ${run}: ${r.output}'
+			assert perm_nofill_field(r.output, 'born_perm_spans') == 0, 'VGC_CM=${cm} run ${run}: ${r.output}'
+			assert r.output.contains(' bad=0'), 'VGC_CM=${cm} run ${run}: ${r.output}'
+		}
+	}
+}
+
+// VGC_PERM_FILL=0's soundness: the verifier re-marks every cycle from zero
+// (perm_gen.v, every store path into a permanent object) and counts no miss,
+// under VGC_CM=1 and 2, three runs each.
+fn test_vgc_perm_fill_0_the_verifier_counts_no_miss() {
+	exe := build('-d vgc_cm_verify')
+	defer {
+		os.rm(exe) or {}
+	}
+	for cm in ['1', '2'] {
+		for run in 0 .. 3 {
+			r := os.execute('VGC_PERM_FILL=0 VGC_CM=${cm} VGC_GCTRACE=2 T=4 STEPS=20000 ${os.quoted_path(exe)}')
+			assert r.exit_code == 0, 'VGC_CM=${cm} run ${run}: ${r.output}'
+			assert r.output.contains(' bad=0'), 'VGC_CM=${cm} run ${run}: ${r.output}'
+			lines := r.output.split_into_lines().filter(it.contains('] perm spans='))
+			assert lines.len > 0, r.output
+			assert lines.last().contains(' missed=0 '), 'VGC_CM=${cm} run ${run}: ${lines.last()}'
+		}
+	}
+}

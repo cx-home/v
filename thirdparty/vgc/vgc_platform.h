@@ -3775,7 +3775,7 @@ static void vgc_gctrace_cm(uint64_t cycle, uint64_t stop1_us, uint64_t middle_us
 // promotion cycle.
 static void vgc_gctrace_perm(uint64_t cycle, uint64_t spans, uint64_t kb, uint64_t dirty_spans,
                              uint64_t dirty_objs, uint64_t young_objs, uint64_t rescan_us,
-                             uint64_t missed, uint64_t promoted) {
+                             uint64_t missed, uint64_t promoted, uint64_t free_kb) {
     vgc__ws("[gc "); vgc__wdec(cycle);
     vgc__ws("] perm spans="); vgc__wdec(spans);
     vgc__ws(" KB="); vgc__wdec(kb);
@@ -3785,6 +3785,7 @@ static void vgc_gctrace_perm(uint64_t cycle, uint64_t spans, uint64_t kb, uint64
     vgc__ws(" rescan="); vgc__wdec(rescan_us);
     vgc__ws("us missed="); vgc__wdec(missed);
     vgc__ws(" promoted="); vgc__wdec(promoted);
+    vgc__ws(" free_KB="); vgc__wdec(free_kb);
     vgc__ws("\n");
 }
 

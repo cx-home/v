@@ -1170,6 +1170,9 @@ fn vgc_rescan_walk(w int, n int) {
 				mut dirty := C.vgc_atomic_load_u32(&span.dirty) != 0
 					|| C.vgc_atomic_load_u32(&span.born) != 0
 				if span.perm != 0 && span.perm_bits != unsafe { nil } && !span.noscan {
+					if term && C.vgc_atomic_load_u32(&span.born) != 0 {
+						C.vgc_atomic_add_u64(&vgc_perm_born_spans, 1)
+					}
 					if vgc_cards_take(span) {
 						dirty = true
 					}
@@ -1677,6 +1680,7 @@ fn vgc_perm_promote() {
 	$if vgc_concurrent ? {
 		mut nsp := u64(0)
 		mut nbytes_total := u64(0)
+		mut nfree := u64(0) // the permanent spans' bytes not holding a permanent object
 		mut lo := vgc_perm_lo
 		mut hi := vgc_perm_hi
 		// vgc_set_permanent's epoch: only the marked candidates (allocated
@@ -1747,6 +1751,7 @@ fn vgc_perm_promote() {
 			}
 			nsp++
 			nbytes_total += u64(count) * u64(span.elem_size)
+			nfree += u64(span.nelems - count) * u64(span.elem_size)
 			if lo == 0 || span.base < lo {
 				lo = span.base
 			}
@@ -1791,6 +1796,7 @@ fn vgc_perm_promote() {
 		}
 		vgc_perm_spans = nsp
 		vgc_perm_bytes = nbytes_total
+		vgc_perm_free_bytes = nfree
 		vgc_perm_promoted_cycle = vgc_heap.gc_cycle
 		vgc_perm_request = false
 		vgc_perm_on = 1
@@ -2258,7 +2264,7 @@ fn vgc_gctrace_emit() {
 					1
 				} else {
 					0
-				}))
+				}), vgc_perm_free_bytes / 1024)
 			}
 			// cx-home/v#56 step 1: the young regime's cards at the cycle's end
 			if vgc_minor_this_cycle {

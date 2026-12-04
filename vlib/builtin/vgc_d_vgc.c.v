@@ -143,7 +143,7 @@ fn C.vgc_gctrace_gate(cycle u64, probe u64, marked u64, live u64, goal u64) // V
 fn C.vgc_gctrace_carve(cycle u64, npages u64, new_arena u64, arena_idx u64, pool_kb u64, trimmed_kb u64, hot_max u64, cold_max u64, over_max u64, phot u64, pcold u64, ptail u64, fhot u64, fcold u64, ftail u64) // VGC_GCTRACE=3 carve line (cx-home/v#58); the pool and the tails by arena kind at its end
 fn C.vgc_gctrace_split(cycle u64, npages u64, from_pages u64, cap u64, kind u64) // VGC_GCTRACE=3 split line (cx-home/v#58): kind 0 pooled, 1 oversized, 2 stash, 3 a kept run's tail, 4 a plain kept run's tail for a small request
 fn C.vgc_gctrace_cm(cycle u64, stop1_us u64, middle_us u64, stop2_us u64, rescan_us u64, rescan_spans u64, rescan_objs u64, missed u64, born_kb u64, cut u64, stop1_spans u64, stop1_objs u64) // VGC_GCTRACE=2 concurrent-cycle line (cx-private#1910; stop1_*: cx-home/v#107 S1t)
-fn C.vgc_gctrace_perm(cycle u64, spans u64, kb u64, dirty_spans u64, dirty_objs u64, young_objs u64, rescan_us u64, missed u64, promoted u64) // VGC_GCTRACE=2 permanent-generation line (cx-home/v#15)
+fn C.vgc_gctrace_perm(cycle u64, spans u64, kb u64, dirty_spans u64, dirty_objs u64, young_objs u64, rescan_us u64, missed u64, promoted u64, free_kb u64) // VGC_GCTRACE=2 permanent-generation line (cx-home/v#15)
 fn C.vgc_gctrace_young(cycle u64, cards u64) // VGC_GCTRACE=2 young-regime line (cx-home/v#56 step 1)
 fn C.vgc_gctrace_minor(cycle u64, n u64, spans u64, objs u64, missed u64) // VGC_GCTRACE=2 minor-cycle line (cx-home/v#56 step 2)
 fn C.vgc_gctrace_phases(cycle u64, stw_us u64, clear_us u64, susp_us u64, data_us u64, stacks_us u64, mark_us u64, count_us u64, sweep_us u64, tail_us u64, seg_kb u64, spans_in_use u64, markers u64, walkers u64, swalk_us u64, sapply_us u64, mshare u64) // VGC_GCTRACE=2 per-cycle phase line (cx-home/v#15, cx-home/v#16 markers, walkers, cx-home/v#56 the busiest marker's share)
@@ -1690,6 +1690,19 @@ __global vgc_perm_spans = u64(0)
 __global vgc_perm_bytes = u64(0)
 __global vgc_perm_rescan_ns = u64(0)
 __global vgc_perm_promoted_cycle = u64(0)
+// https://github.com/cx-home/v/issues/107 lever L2 (VGC_PERM_FILL): 1 (the
+// default, as before) — a span holding permanent objects stays in circulation
+// and its free slots are filled with young objects; 0 — at the promotion the
+// span leaves central.partial, the class's shared span, every thread's cache
+// slot and tiny cursor, and no later path hands it out (the sweep's relink,
+// a thread's cache release, a refill that was handed it in flight): a slot
+// free in it, or freed later, stays free. vgc_perm_free_bytes: the free slots'
+// bytes in the permanent spans at the last promotion (the no-fill cost).
+// vgc_perm_born_spans: permanent spans a concurrent cycle's termination
+// re-scan found flagged born (an object allocated into them in the middle).
+__global vgc_perm_fill = int(1)
+__global vgc_perm_free_bytes = u64(0)
+__global vgc_perm_born_spans = u64(0)
 // the epoch (vgc_set_permanent): the candidate bits of every span in use at
 // the call, one 136-byte row per span in one vgc_os_alloc'd block, released
 // by the promotion
@@ -3560,6 +3573,13 @@ pub fn vgc_init() {
 				vgc_perm_mode = int(pv)
 			}
 		}
+		pf_env := C.getenv(c'VGC_PERM_FILL')
+		if pf_env != unsafe { nil } {
+			pf := C.atoll(pf_env)
+			if pf >= 0 && pf <= 1 {
+				vgc_perm_fill = int(pf)
+			}
+		}
 		pc_env := C.getenv(c'VGC_PERM_CYCLE')
 		if pc_env != unsafe { nil } {
 			pc := C.atoll(pc_env)
@@ -5104,6 +5124,20 @@ __global vgc_large_seen_bits = [1025]u8{}
 // vgc_large_recurs_probe reports vgc_large_recurs_between to a test.
 pub fn vgc_large_recurs_probe(lo u32, hi u32) bool {
 	return vgc_large_recurs_between(lo, hi)
+}
+
+// vgc_perm_span_probe answers whether p lies in a span that holds permanent
+// objects (https://github.com/cx-home/v/issues/107 L2's test: an allocation
+// made after a promotion lands in one only while VGC_PERM_FILL=1).
+pub fn vgc_perm_span_probe(p voidptr) bool {
+	span := vgc_find_span(p)
+	return span != unsafe { nil } && span.perm != 0
+}
+
+// vgc_perm_fill_stats answers (vgc_perm_born_spans, vgc_perm_free_bytes,
+// vgc_perm_spans) to a test.
+pub fn vgc_perm_fill_stats() (u64, u64, u64) {
+	return C.vgc_atomic_load_u64(&vgc_perm_born_spans), vgc_perm_free_bytes, vgc_perm_spans
 }
 
 // vgc_span_probe reports the span holding p to a test: its pages, whether it
