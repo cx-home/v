@@ -3,6 +3,7 @@ module net
 import io
 import time
 import strings
+import sync.stdatomic
 
 pub const tcp_default_read_timeout = 30 * time.second
 pub const tcp_default_write_timeout = 30 * time.second
@@ -366,7 +367,18 @@ pub mut:
 	accept_timeout  time.Duration
 	accept_deadline time.Time
 	is_blocking     bool = true
+mut:
+	// cx-home/v#111: refs<<3 | released<<2 | closed. While an accept is inside
+	// (refs > 0), close() shuts the socket down but leaves its fd open; the last
+	// accept to leave closes it. So the fd number is never reused under a
+	// waiter: Linux select() polls again by fd number after a wake and, on a
+	// reused number, took the next listener's connection or slept forever.
+	state u64
 }
+
+const listener_closed = u64(1)
+const listener_released = u64(4)
+const listener_ref = u64(8)
 
 @[params]
 pub struct ListenOptions {
@@ -503,12 +515,22 @@ pub fn (mut l TcpListener) accept_only() !&TcpConn {
 	$if trace_tcp ? {
 		eprintln('    TcpListener.accept | l.sock.handle: ${l.sock.handle:6}')
 	}
+	if C.atomic_fetch_add_u64(&l.state, listener_ref) & listener_closed != 0 {
+		l.leave()
+		return error('accept failed: listener closed')
+	}
+	defer {
+		l.leave()
+	}
 
 	// The blocking mode `accept()` does not support a timeout option, so `select` is used instead.
 	$if !is_coroutine ? {
 		if l.is_blocking {
 			l.wait_for_accept()!
 		}
+	}
+	if stdatomic.load_u64(&l.state) & listener_closed != 0 {
+		return error('accept failed: listener closed')
 	}
 
 	mut new_handle := $if is_coroutine ? {
@@ -520,6 +542,9 @@ pub fn (mut l TcpListener) accept_only() !&TcpConn {
 	if !l.is_blocking && new_handle <= 0 {
 		if code in [int(error_einprogress), int(error_ewouldblock), int(error_eagain), C.EINTR] {
 			l.wait_for_accept()!
+			if stdatomic.load_u64(&l.state) & listener_closed != 0 {
+				return error('accept failed: listener closed')
+			}
 			new_handle = $if is_coroutine ? {
 				C.photon_accept(l.sock.handle, 0, 0, tcp_default_read_timeout)
 			} $else {
@@ -563,7 +588,45 @@ pub fn (mut c TcpListener) wait_for_accept() ! {
 }
 
 pub fn (mut c TcpListener) close() ! {
-	c.sock.close()!
+	mut s := stdatomic.load_u64(&c.state)
+	for {
+		if s & listener_closed != 0 {
+			return error('listener already closed')
+		}
+		if C.atomic_compare_exchange_strong_u64(&c.state, &s, s | listener_closed) {
+			break
+		}
+	}
+	// the shutdown wakes every accept waiting on the socket; it ends on the flag
+	shutdown(c.sock.handle)
+	$if linux {
+		// Linux: the shutdown is the wake, and select() polls again by fd
+		// number after it, so the fd stays open until the last accept leaves.
+		if s / listener_ref != 0 {
+			return
+		}
+	}
+	// elsewhere (macOS) the shutdown of a listening socket wakes no select;
+	// the close does, and select there showed neither the stale accept nor the hang
+	c.release_fd()!
+}
+
+// leave drops an accept's reference; the last one out after close() closes the fd.
+fn (mut c TcpListener) leave() {
+	if C.atomic_fetch_sub_u64(&c.state, listener_ref) - listener_ref == listener_closed {
+		c.release_fd() or {}
+	}
+}
+
+// release_fd closes the listener's fd exactly once.
+fn (mut c TcpListener) release_fd() ! {
+	mut s := stdatomic.load_u64(&c.state)
+	for s & listener_released == 0 {
+		if C.atomic_compare_exchange_strong_u64(&c.state, &s, s | listener_released) {
+			close(c.sock.handle)!
+			return
+		}
+	}
 }
 
 pub fn (c &TcpListener) addr() !Addr {
