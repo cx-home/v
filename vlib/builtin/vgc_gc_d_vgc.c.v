@@ -401,6 +401,8 @@ fn vgc_gc_start() {
 			&& ((vgc_perm_on == 0 && vgc_perm_cycle != 0 && vgc_heap.gc_cycle + 1 >= vgc_perm_cycle)
 			|| vgc_perm_request) {
 			vgc_perm_promote()
+		} else if vgc_perm_on != 0 && !vgc_minor_this_cycle && vgc_perm_defer_n != 0 {
+			vgc_perm_deferred_pass() // cx-home/v#115
 		}
 		if vgc_perm_on != 0 || vgc_minor_this_cycle {
 			vgc_cm_verify(self_idx)
@@ -1865,44 +1867,7 @@ fn vgc_perm_promote() {
 				}
 			}
 		}
-		vgc_perm_lo = lo
-		vgc_perm_hi = hi
-		// the gate's range in the permanent regime alone (vgc_wb_set, at this
-		// stop's end); the cards are the chunk tables' (vgc_chunk_cards, lever 10)
-		vgc_perm_len = hi - lo
-		// the page bitmap over the range (a promotion that widened the range
-		// takes a fresh one and frees the old: nothing reads the bitmap outside
-		// this stop since the barrier's gate moved to the chunk cards (lever 10),
-		// so no mutator holds it — cx-home/v#107 L3, a later epoch per load)
-		if hi > lo {
-			npg := (hi - lo + vgc_page_size - 1) / vgc_page_size
-			nwords := (npg + 63) / 64
-			if nwords > vgc_perm_pages_n || vgc_perm_pages == unsafe { nil } {
-				if vgc_perm_pages != unsafe { nil } {
-					C.vgc_os_free(voidptr(vgc_perm_pages), vgc_perm_pages_n * 8)
-				}
-				vgc_perm_pages = unsafe { &u64(C.vgc_os_alloc(nwords * 8)) }
-				vgc_perm_pages_n = if vgc_perm_pages != unsafe { nil } { nwords } else { 0 }
-			}
-			if vgc_perm_pages != unsafe { nil } {
-				unsafe { C.memset(vgc_perm_pages, 0, nwords * 8) }
-				for i in 0 .. vgc_heap.nspans {
-					span := unsafe { vgc_heap.allspans[i] }
-					if span == unsafe { nil } || !span.in_use || span.perm == 0 {
-						continue
-					}
-					p0 := (span.base - lo) / vgc_page_size
-					for k in 0 .. usize(span.npages) {
-						pg := p0 + k
-						if pg < npg {
-							unsafe {
-								vgc_perm_pages[pg / 64] |= u64(1) << (pg % 64)
-							}
-						}
-					}
-				}
-			}
-		}
+		vgc_perm_range_set(lo, hi)
 		vgc_perm_spans = nsp
 		vgc_perm_bytes = nbytes_total
 		vgc_perm_promoted_cycle = vgc_heap.gc_cycle
@@ -1912,9 +1877,286 @@ fn vgc_perm_promote() {
 	}
 }
 
+// vgc_perm_range_set (STW): the permanent range [lo, hi) — the barrier gate's
+// length in the permanent regime alone, and the page bitmap over the range.
+// The promotion and the deferred promotion (cx-home/v#115) both widen it.
+fn vgc_perm_range_set(lo usize, hi usize) {
+	vgc_perm_lo = lo
+	vgc_perm_hi = hi
+	// the gate's range in the permanent regime alone (vgc_wb_set, at this
+	// stop's end); the cards are the chunk tables' (vgc_chunk_cards, lever 10)
+	vgc_perm_len = hi - lo
+	// the page bitmap over the range (a promotion that widened the range
+	// takes a fresh one and frees the old: nothing reads the bitmap outside
+	// this stop since the barrier's gate moved to the chunk cards (lever 10),
+	// so no mutator holds it — cx-home/v#107 L3, a later epoch per load)
+	if hi > lo {
+		npg := (hi - lo + vgc_page_size - 1) / vgc_page_size
+		nwords := (npg + 63) / 64
+		if nwords > vgc_perm_pages_n || vgc_perm_pages == unsafe { nil } {
+			if vgc_perm_pages != unsafe { nil } {
+				C.vgc_os_free(voidptr(vgc_perm_pages), vgc_perm_pages_n * 8)
+			}
+			vgc_perm_pages = unsafe { &u64(C.vgc_os_alloc(nwords * 8)) }
+			vgc_perm_pages_n = if vgc_perm_pages != unsafe { nil } { nwords } else { 0 }
+		}
+		if vgc_perm_pages != unsafe { nil } {
+			unsafe { C.memset(vgc_perm_pages, 0, nwords * 8) }
+			for i in 0 .. vgc_heap.nspans {
+				span := unsafe { vgc_heap.allspans[i] }
+				if span == unsafe { nil } || !span.in_use || span.perm == 0 {
+					continue
+				}
+				p0 := (span.base - lo) / vgc_page_size
+				for k in 0 .. usize(span.npages) {
+					pg := p0 + k
+					if pg < npg {
+						unsafe {
+							vgc_perm_pages[pg / 64] |= u64(1) << (pg % 64)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 // https://github.com/cx-home/v/issues/113: the number of objects the last
 // promotion left young because a thread's stack or registers held them.
 __global vgc_perm_excluded = u64(0)
+
+// https://github.com/cx-home/v/issues/115: the deferred promotion. A promotion
+// leaves young every object a stack, register or spill word names (v#113: it
+// may still take initialising stores, which carry no barrier). Left there for
+// good, a loaded root a frame named at the promotion (cx's table, an array's
+// buffer of millions of pointers) is marked and scanned whole at every later
+// full, its referents permanent. So the promotion remembers what it leaves
+// out, by address, in a list outside the heap (vgc_os_alloc: no malloc under a
+// stop), sorted; at each later full's mark end (a stop-the-world full, a
+// concurrent termination) a remembered object still allocated and marked that
+// no such word names is promoted, and its span dirtied once, so the next stop
+// takes its young bits as an epoch's promotion does. Sound by v#113's premise:
+// an object still being initialised is named by its builder's stack or
+// registers at every stop until it is finished; one no word names is
+// finished, and every later store into it goes through the barrier. An entry
+// leaves when promoted, unmarked (dead: swept at this cycle's end) or no
+// longer allocated; an object a frame names for the rest of the run stays
+// young (vgc_set_permanent's doc).
+__global vgc_perm_defer = &usize(unsafe { nil })
+__global vgc_perm_defer_named = &u8(unsafe { nil })
+__global vgc_perm_defer_n = u64(0)
+__global vgc_perm_defer_cap = u64(0)
+__global vgc_perm_defer_promoted = u64(0)
+__global vgc_perm_stack_mode = 0
+
+fn vgc_perm_stack_word(a usize) u64 {
+	if vgc_perm_stack_mode == 0 {
+		return vgc_perm_exclude_one(a)
+	}
+	return vgc_perm_defer_flag(a)
+}
+
+// vgc_perm_defer_add (STW) appends an object's address; vgc_perm_defer_sort
+// orders the list and drops repeats (an object a later promotion leaves out
+// again)
+fn vgc_perm_defer_add(obj usize) {
+	if vgc_perm_defer_n == vgc_perm_defer_cap {
+		ncap := if vgc_perm_defer_cap == 0 { u64(512) } else { vgc_perm_defer_cap * 2 }
+		na := unsafe { &usize(C.vgc_os_alloc(usize(ncap) * sizeof(usize))) }
+		nf := unsafe { &u8(C.vgc_os_alloc(usize(ncap))) }
+		if na == unsafe { nil } || nf == unsafe { nil } {
+			if na != unsafe { nil } {
+				C.vgc_os_free(voidptr(na), usize(ncap) * sizeof(usize))
+			}
+			if nf != unsafe { nil } {
+				C.vgc_os_free(voidptr(nf), usize(ncap))
+			}
+			return
+		}
+		if vgc_perm_defer != unsafe { nil } {
+			unsafe { C.memcpy(na, vgc_perm_defer, usize(vgc_perm_defer_n) * sizeof(usize)) }
+			C.vgc_os_free(voidptr(vgc_perm_defer), usize(vgc_perm_defer_cap) * sizeof(usize))
+			C.vgc_os_free(voidptr(vgc_perm_defer_named), usize(vgc_perm_defer_cap))
+		}
+		vgc_perm_defer = na
+		vgc_perm_defer_named = nf
+		vgc_perm_defer_cap = ncap
+	}
+	unsafe {
+		vgc_perm_defer[vgc_perm_defer_n] = obj
+	}
+	vgc_perm_defer_n++
+}
+
+fn vgc_perm_defer_sort() {
+	n := int(vgc_perm_defer_n)
+	if n < 2 {
+		return
+	}
+	// shell sort (gaps 3k+1): a few thousand entries at most, under the stop
+	mut gap := 1
+	for gap < n / 3 {
+		gap = gap * 3 + 1
+	}
+	for gap >= 1 {
+		for i in gap .. n {
+			v := unsafe { vgc_perm_defer[i] }
+			mut j := i
+			for j >= gap && unsafe { vgc_perm_defer[j - gap] } > v {
+				unsafe {
+					vgc_perm_defer[j] = vgc_perm_defer[j - gap]
+				}
+				j -= gap
+			}
+			unsafe {
+				vgc_perm_defer[j] = v
+			}
+		}
+		gap /= 3
+	}
+	mut k := 1
+	for i in 1 .. n {
+		if unsafe { vgc_perm_defer[i] != vgc_perm_defer[k - 1] } {
+			unsafe {
+				vgc_perm_defer[k] = vgc_perm_defer[i]
+			}
+			k++
+		}
+	}
+	vgc_perm_defer_n = u64(k)
+}
+
+// vgc_perm_defer_flag (mode 1): the remembered object a word names, if any,
+// is flagged named (binary search on the sorted list)
+fn vgc_perm_defer_flag(a usize) u64 {
+	if a < vgc_arena_lo || a >= vgc_arena_hi {
+		return 0
+	}
+	span := vgc_find_span(voidptr(a))
+	if span == unsafe { nil } || !span.in_use || span.elem_size == 0 || a < span.base {
+		return 0
+	}
+	idx := u32((a - span.base) / usize(span.elem_size))
+	if idx >= span.nelems {
+		return 0
+	}
+	obj := span.base + usize(idx) * usize(span.elem_size)
+	mut lo := 0
+	mut hi := int(vgc_perm_defer_n)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		v := unsafe { vgc_perm_defer[mid] }
+		if v == obj {
+			unsafe {
+				vgc_perm_defer_named[mid] = 1
+			}
+			return 1
+		}
+		if v < obj {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return 0
+}
+
+// vgc_perm_deferred_pass (STW, a full cycle's mark closed): promote the
+// remembered objects no stack, register or spill word names now
+fn vgc_perm_deferred_pass() {
+	$if vgc_concurrent ? {
+		n := int(vgc_perm_defer_n)
+		if n == 0 {
+			return
+		}
+		unsafe { C.memset(vgc_perm_defer_named, 0, usize(n)) }
+		vgc_perm_stack_mode = 1
+		vgc_perm_stack_walk()
+		vgc_perm_stack_mode = 0
+		mut lo := vgc_perm_lo
+		mut hi := vgc_perm_hi
+		mut widened := false
+		mut keep := 0
+		for i in 0 .. n {
+			obj := unsafe { vgc_perm_defer[i] }
+			span := vgc_find_span(voidptr(obj))
+			if span == unsafe { nil } || !span.in_use || span.elem_size == 0 || obj < span.base
+				|| span.alloc_bits == unsafe { nil } || span.mark_bits == unsafe { nil } {
+				continue // its span is gone or recycled: the entry leaves
+			}
+			idx := u32((obj - span.base) / usize(span.elem_size))
+			if idx >= span.nelems || span.base + usize(idx) * usize(span.elem_size) != obj {
+				continue
+			}
+			m := u8(1) << (idx & 7)
+			if (unsafe { span.alloc_bits[idx >> 3] } & m) == 0
+				|| (unsafe { span.mark_bits[idx >> 3] } & m) == 0 {
+				continue // freed, or dead at this cycle (swept at its end)
+			}
+			if span.perm_bits != unsafe { nil } && (unsafe { span.perm_bits[idx >> 3] } & m) != 0 {
+				continue // a later promotion took it
+			}
+			if unsafe { vgc_perm_defer_named[i] } != 0 {
+				unsafe {
+					vgc_perm_defer[keep] = obj
+				}
+				keep++
+				continue
+			}
+			if span.perm_bits == unsafe { nil } {
+				pb := vgc_perm_bits_alloc()
+				if pb == unsafe { nil } {
+					unsafe {
+						vgc_perm_defer[keep] = obj
+					}
+					keep++
+					continue
+				}
+				unsafe {
+					(&VGC_Span(span)).perm_bits = pb
+				}
+			}
+			unsafe {
+				pp := &u8(voidptr(usize(span.perm_bits) + usize(idx >> 3)))
+				*pp = *pp | m
+				if span.perm == 0 {
+					C.memset(vgc_young_bits(span), 0, 136)
+					(&VGC_Span(span)).perm = 1
+					vgc_perm_spans++
+				}
+				// the object's referents may be young: the next stop re-scans the
+				// span's permanent objects and takes young_bits from them
+				C.vgc_atomic_store_u32(&(&VGC_Span(span)).dirty, 1)
+			}
+			vgc_perm_bytes += u64(span.elem_size)
+			vgc_perm_defer_promoted++
+			end := span.base + usize(span.npages) * vgc_page_size
+			if lo == 0 || span.base < lo {
+				lo = span.base
+				widened = true
+			}
+			if end > hi {
+				hi = end
+				widened = true
+			}
+		}
+		vgc_perm_defer_n = u64(keep)
+		if widened {
+			vgc_perm_range_set(lo, hi)
+		}
+	}
+}
+
+// vgc_perm_deferred_len / vgc_perm_deferred_promoted report the list's length
+// after the last pass and the objects the deferred passes promoted in all
+// (cx-home/v#115)
+pub fn vgc_perm_deferred_len() u64 {
+	return vgc_perm_defer_n
+}
+
+pub fn vgc_perm_deferred_promoted() u64 {
+	return vgc_perm_defer_promoted
+}
 
 // vgc_perm_exclude_one clears the permanent bit of the object a holds, if a
 // is a word into one this promotion just set (a word that names no object is
@@ -1940,6 +2182,7 @@ fn vgc_perm_exclude_one(a usize) u64 {
 	unsafe {
 		*pp = *pp & ~m
 	}
+	vgc_perm_defer_add(span.base + usize(idx) * usize(span.elem_size))
 	return 1
 }
 
@@ -1951,6 +2194,16 @@ fn vgc_perm_exclude_one(a usize) u64 {
 // shades directly. An object they name keeps its slot young. Over-exclusion
 // (a stale word) only leaves an object young.
 fn vgc_perm_exclude_stack_refs() u64 {
+	vgc_perm_stack_mode = 0
+	n := vgc_perm_stack_walk()
+	vgc_perm_defer_sort()
+	return n
+}
+
+// vgc_perm_stack_walk (STW) hands every word vgc_perm_exclude_stack_refs
+// names to vgc_perm_stack_word: the promotion's exclusion (mode 0) and the
+// deferred promotion's check (mode 1, cx-home/v#115) read the same sources.
+fn vgc_perm_stack_walk() u64 {
 	mut n := u64(0)
 	self_idx := C.vgc_get_cache_idx()
 	for i in 0 .. vgc_heap.ncaches {
@@ -1961,7 +2214,7 @@ fn vgc_perm_exclude_stack_refs() u64 {
 		if c.stack_lo > 0 && c.stack_hi > c.stack_lo {
 			mut a := (c.stack_lo + sizeof(usize) - 1) & ~(sizeof(usize) - 1)
 			for a + sizeof(usize) <= c.stack_hi {
-				n += vgc_perm_exclude_one(unsafe { *(&usize(voidptr(a))) })
+				n += vgc_perm_stack_word(unsafe { *(&usize(voidptr(a))) })
 				a += sizeof(usize)
 			}
 		}
@@ -1970,7 +2223,7 @@ fn vgc_perm_exclude_stack_refs() u64 {
 		}
 		if c.cov_safe {
 			for k in 0 .. vgc_safe_spill_words {
-				n += vgc_perm_exclude_one(unsafe { vgc_cache(i).safe_regs[k] })
+				n += vgc_perm_stack_word(unsafe { vgc_cache(i).safe_regs[k] })
 			}
 			continue
 		}
@@ -1984,7 +2237,7 @@ fn vgc_perm_exclude_stack_refs() u64 {
 		mut regs := [95]usize{}
 		nr := C.vgc_thread_regs(i, &sp, &regs[0], 95)
 		for k in 0 .. nr {
-			n += vgc_perm_exclude_one(regs[k])
+			n += vgc_perm_stack_word(regs[k])
 		}
 	}
 	return n
@@ -2243,6 +2496,9 @@ fn vgc_gc_start_concurrent() {
 		}
 	}
 	vgc_cm_drain()
+	if vgc_perm_on != 0 && vgc_perm_defer_n != 0 {
+		vgc_perm_deferred_pass() // cx-home/v#115: the mark is closed, under stop 2
+	}
 	vgc_cm_verify(self_idx)
 	vgc_ph[5] = C.vgc_now_ns()
 	// the next cycle's marker plan sees the middle's wall as the mark (the

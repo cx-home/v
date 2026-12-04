@@ -20,7 +20,9 @@
 //   next_mark_us=<the measured full: the second after the promotion (local, heap),
 //   the third (returned)> next_traced_kb=<marked - perm>
 //   perm_kb=<generation> boot_bitmap_b / load_bitmap_b=<the permanent range's page
-//   bitmap after each promotion: the second replaces the first> bad=<records not intact>
+//   bitmap after each promotion: the second replaces the first>
+//   deferred=<objects left young and still remembered (cx-home/v#115)>
+//   deferred_promoted=<objects the deferred passes promoted> bad=<records not intact>
 module main
 
 import os
@@ -144,7 +146,7 @@ fn main() {
 	}
 	bad := check(h, boot)
 	_, _, perm := vgc_last_full_probe()
-	println('arm=${arm} first_mark_us=${first_mark} first_traced_kb=${first_traced} a1_mark_us=${a1} a2_mark_us=${a2} next_mark_us=${next_mark} next_traced_kb=${next_traced} perm_kb=${perm / 1024} boot_bitmap_b=${boot_pages} load_bitmap_b=${vgc_perm_pages_bytes()} bad=${bad} missed=${vgc_cm_verify_missed_count()}')
+	println('arm=${arm} first_mark_us=${first_mark} first_traced_kb=${first_traced} a1_mark_us=${a1} a2_mark_us=${a2} next_mark_us=${next_mark} next_traced_kb=${next_traced} perm_kb=${perm / 1024} boot_bitmap_b=${boot_pages} load_bitmap_b=${vgc_perm_pages_bytes()} deferred=${vgc_perm_deferred_len()} deferred_promoted=${vgc_perm_deferred_promoted()} bad=${bad} missed=${vgc_cm_verify_missed_count()}')
 }
 
 // soundness: the only reference to each young record is stored into a
