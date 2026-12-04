@@ -2045,6 +2045,12 @@ fn vgc_young_age_note() {
 		return
 	}
 	vgc_young_age_noted = vgc_stack_refs_walk(true)
+	if vgc_gctrace >= 2 {
+		// VGC_GCTRACE=2: the list this cycle's end built (it is rebuilt from
+		// empty at every cycle's end) and the buffer's capacity
+		C.vgc_say(0x1920, vgc_young_age_n)
+		C.vgc_say(0x1921, vgc_young_age_cap)
+	}
 }
 
 // vgc_young_age_scan (STW, a minor's mark, beside vgc_minor_cards) scans
