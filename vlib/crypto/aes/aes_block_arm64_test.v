@@ -84,7 +84,14 @@ fn test_bench_cbc_35008_and_key_schedule() {
 	mut ct := []u8{len: data.len}
 	mut pt := []u8{len: data.len}
 	block := new_cipher(key)
-	for _ in 0 .. 5 {
+	// the generic code (no instructions): one round is enough to print
+	mut rounds := 1
+	$if arm64 && !tinyc {
+		if aes_arm64_available() {
+			rounds = 5
+		}
+	}
+	for _ in 0 .. rounds {
 		mut sw := time.new_stopwatch()
 		for _ in 0 .. n_ks {
 			_ := new_cipher(key)
@@ -95,20 +102,16 @@ fn test_bench_cbc_35008_and_key_schedule() {
 			mut cbc := cipher.new_cbc(block, iv)
 			cbc.encrypt_blocks(mut ct, data)
 		}
-		enc_rate = f64_max(enc_rate, f64(data.len) * f64(n) / 1024.0 / (f64(sw.elapsed().microseconds()) / 1000000.0))
+		enc_rate = f64_max(enc_rate,
+			f64(data.len) * f64(n) / 1024.0 / (f64(sw.elapsed().microseconds()) / 1000000.0))
 		sw = time.new_stopwatch()
 		for _ in 0 .. n {
 			mut cbc := cipher.new_cbc(block, iv)
 			cbc.decrypt_blocks(mut pt, ct)
 		}
-		dec_rate = f64_max(dec_rate, f64(data.len) * f64(n) / 1024.0 / (f64(sw.elapsed().microseconds()) / 1000000.0))
+		dec_rate = f64_max(dec_rate,
+			f64(data.len) * f64(n) / 1024.0 / (f64(sw.elapsed().microseconds()) / 1000000.0))
 		assert pt == data
-		$if !(arm64 && !tinyc) {
-			break // the generic code: one round is enough to print
-		}
-		if !aes_arm64_available() {
-			break
-		}
 	}
 	println('[s135 bench] aes-256 key schedule: ${ks_us:.2f} us a call (n ${n_ks}, best of 5)')
 	println('[s135 bench] aes-cbc encrypt ${data.len} B: ${enc_rate:.0f} KB/s (n ${n}, best of 5)')
