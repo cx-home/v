@@ -2,6 +2,7 @@ module aes
 
 import crypto.cipher
 import encoding.hex
+import os
 import rand
 import time
 
@@ -91,6 +92,11 @@ fn test_bench_cbc_35008_and_key_schedule() {
 			rounds = 5
 		}
 	}
+	$if amd64 && !tinyc {
+		if aes_amd64_available() {
+			rounds = 5
+		}
+	}
 	for _ in 0 .. rounds {
 		mut sw := time.new_stopwatch()
 		for _ in 0 .. n_ks {
@@ -118,6 +124,15 @@ fn test_bench_cbc_35008_and_key_schedule() {
 	println('[s135 bench] aes-cbc decrypt ${data.len} B: ${dec_rate:.0f} KB/s (n ${n}, best of 5)')
 	$if arm64 && !tinyc {
 		if aes_arm64_available() {
+			assert enc_rate >= 20000.0, 'aes-cbc encrypt ${enc_rate:.0f} KB/s (bar 20,000)'
+			assert dec_rate >= 20000.0, 'aes-cbc decrypt ${dec_rate:.0f} KB/s (bar 20,000)'
+			assert ks_us <= 5.0, 'aes-256 key schedule ${ks_us:.2f} us (bar 5)'
+		}
+	}
+	// x86-64 AES-NI (S2): the rates are asserted only when asked, never in the
+	// default suite.
+	$if amd64 && !tinyc {
+		if aes_amd64_available() && os.getenv('S135_BENCH_ASSERT') == '1' {
 			assert enc_rate >= 20000.0, 'aes-cbc encrypt ${enc_rate:.0f} KB/s (bar 20,000)'
 			assert dec_rate >= 20000.0, 'aes-cbc decrypt ${dec_rate:.0f} KB/s (bar 20,000)'
 			assert ks_us <= 5.0, 'aes-256 key schedule ${ks_us:.2f} us (bar 5)'
