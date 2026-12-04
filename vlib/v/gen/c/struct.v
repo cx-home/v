@@ -584,6 +584,24 @@ fn (mut g Gen) direct_heap_struct_init(node ast.StructInit, styp string, info as
 	stmt_str := g.cut_stmt_to(g.stmt_path_pos[stmt_pos_idx]).trim_space()
 	g.empty_line = true
 	tmp_var := g.new_tmp_var()
+	// https://github.com/cx-home/v/issues/113: the fields are stored one by one
+	// after the allocation, and a field's expression can allocate, so a
+	// collection can run between the allocation and the last store — or inside
+	// the allocation itself, which claims its slot before the pacer's check
+	// (vgc_malloc_typed_opts): the object, live from this frame, is then
+	// promoted (VGC_PERM_CYCLE) or aged (VGC_YOUNG) with stores still to land.
+	// The stop count is read before the allocation, and after the last store
+	// the object is gated again when a stop ran in between (assign_stmt's
+	// second gate), so the next stop re-scans it.
+	wb_epoch := if 'vgc_concurrent' in g.pref.compile_defines && !info.is_empty_struct()
+		&& info.fields.any(g.contains_ptr(it.typ)) {
+		g.new_tmp_var()
+	} else {
+		''
+	}
+	if wb_epoch != '' {
+		g.writeln('size_t ${wb_epoch} = vgc_wb_epoch_now();')
+	}
 	if info.is_empty_struct() {
 		g.writeln('${styp}* ${tmp_var} = HEAP(${styp}, ((${styp}){E_STRUCT}));')
 	} else {
@@ -628,6 +646,9 @@ fn (mut g Gen) direct_heap_struct_init(node ast.StructInit, styp string, info as
 		}
 		g.struct_init_ptr_field(tmp_var, resolved_field, language)
 		g.writeln(';')
+	}
+	if wb_epoch != '' {
+		g.writeln('if (vgc_wb_epoch_moved(${wb_epoch})) { vgc_wb_gate_again((voidptr)${tmp_var}); }')
 	}
 	// Keep the cut position current without leaving stale entries for later hoists.
 	g.stmt_path_pos[stmt_pos_idx] = g.out.len
