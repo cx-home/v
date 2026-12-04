@@ -9716,6 +9716,18 @@ fn vgc_free(ptr voidptr) {
 					usize(obj_idx >> 3))), ~mask)
 			}
 		}
+		// https://github.com/cx-home/v/issues/114 Y5: under the young regime a
+		// mark bit is the object's age, and a freed old object's stale bit made
+		// the slot's next occupant old at birth with the phase off — no stop
+		// names it, the hook never sees it, its initialising stores carry no
+		// card. The bit goes with the free (as the permanent bit above): the next
+		// occupant is born young. The regime off: one compare.
+		if vgc_young_on != 0 && span.mark_bits != unsafe { nil } {
+			unsafe {
+				_ = C.vgc_atomic_fetch_and_u8(&u8(voidptr(usize(span.mark_bits) +
+					usize(obj_idx >> 3))), ~mask)
+			}
+		}
 		// a freed candidate leaves the epoch: the slot's next occupant is born after it
 		if span.perm_cand != unsafe { nil } {
 			unsafe {
