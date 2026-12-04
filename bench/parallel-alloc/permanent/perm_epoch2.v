@@ -117,6 +117,12 @@ fn main() {
 	if arm == 'returned' {
 		mut b := Before{}
 		h = load_then_epoch(n, mut b)
+		// the loader's frame is dead, but the next call's frame lies over it and
+		// its slots left unwritten still hold the buffer's address: the stack
+		// scan is conservative, so such a stale word names the buffer and the
+		// deferred promotion waits for it to be overwritten (it retries at every
+		// full). Zero the dead frames once, as a program's later calls would.
+		scrub_stack()
 		first_mark, first_traced = b.mark, b.traced
 		a1, _ = full()
 		a2, _ = full()
