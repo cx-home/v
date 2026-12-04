@@ -26,9 +26,9 @@ fn new_cipher_arm64(key []u8) ?AesCipher {
 	}
 	n := key.len + 28
 	mut c := AesCipher{
-		enc:  []u32{len: n}
-		dec:  []u32{len: n}
-		hw:   true
+		enc: []u32{len: n}
+		dec: []u32{len: n}
+		hw:  true
 	}
 	if unsafe { C.v_aes_arm64_expand_key(&key[0], key.len, &c.enc[0], &c.dec[0]) } != 1 {
 		return none
