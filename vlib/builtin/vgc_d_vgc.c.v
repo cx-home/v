@@ -2021,6 +2021,64 @@ pub fn vgc_carved_probe() u64 {
 	return carved
 }
 
+// vgc_collector_split splits the collector's committed bytes by class
+// (https://github.com/cx-home/cx-private/issues/2037 P7 vgc-pool step 1): the carved
+// arena bytes less the pooled spans the trim decommitted (committed — the upper bound
+// of the collector's dirty pages), the pooled spans still committed (pool), the
+// in-use spans' allocated slots (used) and free slots (slack), the part of the in-use
+// spans that are some thread's current span for a class (cached; inside used + slack)
+// and the spans' metadata (descriptors + alloc/mark bitmaps). A racy read, exact on a
+// quiet heap: (committed, pool, used, slack, cached, meta). vgc_committed_probe is the
+// first alone, cheap enough to sample while the mutators run.
+pub fn vgc_marked_probe() u64 {
+	return C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
+}
+
+pub fn vgc_committed_probe() u64 {
+	carved := vgc_carved_probe()
+	cold := C.vgc_atomic_load_u64(&vgc_heap.pool_trimmed_bytes)
+	return if carved > cold { carved - cold } else { u64(0) }
+}
+
+pub fn vgc_collector_split() (u64, u64, u64, u64, u64, u64) {
+	carved := vgc_carved_probe()
+	cold := C.vgc_atomic_load_u64(&vgc_heap.pool_trimmed_bytes)
+	committed := if carved > cold { carved - cold } else { u64(0) }
+	pool := C.vgc_atomic_load_u64(&vgc_heap.pool_bytes)
+	mut used := u64(0)
+	mut slack := u64(0)
+	mut meta := u64(0)
+	n := vgc_heap.nspans
+	for i in 0 .. n {
+		span := unsafe { vgc_heap.allspans[i] }
+		if span == unsafe { nil } {
+			continue
+		}
+		meta += u64(sizeof(VGC_Span)) + u64(span.nelems + 7) / 8 * 2
+		if !span.in_use {
+			continue
+		}
+		bytes := u64(span.npages) * u64(vgc_page_size)
+		mut u := u64(span.alloc_count) * u64(span.elem_size)
+		if span.class_idx == 0 || u > bytes {
+			u = bytes
+		}
+		used += u
+		slack += bytes - u
+	}
+	mut cached := u64(0)
+	for ci in 0 .. vgc_heap.ncaches {
+		c := unsafe { vgc_cache(ci) }
+		for sc in 0 .. vgc_num_span_classes {
+			s := vgc_cache_span(c, sc)
+			if s != unsafe { nil } && s.in_use {
+				cached += u64(s.npages) * u64(vgc_page_size)
+			}
+		}
+	}
+	return committed, pool, used, slack, cached, meta
+}
+
 pub fn vgc_card_dirty(p voidptr) bool {
 	mut dirty := false
 	$if vgc_concurrent ? {
