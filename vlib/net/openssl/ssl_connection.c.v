@@ -252,7 +252,9 @@ pub fn (mut s SSLConn) connect(mut tcp_conn net.TcpConn, hostname string) ! {
 	if res != 1 {
 		return error('net.openssl SSLConn.connect, could not set host name')
 	}
-	if C.SSL_set_fd(voidptr(s.ssl), tcp_conn.sock.handle) != 1 {
+	// v_net_openssl_set_fd: SSL_set_fd with a socket BIO that writes with
+	// MSG_NOSIGNAL where the platform has it (https://github.com/cx-home/v/issues/112).
+	if C.v_net_openssl_set_fd(voidptr(s.ssl), tcp_conn.sock.handle) != 1 {
 		return error('net.openssl SSLConn.connect, could not assign ssl to socket.')
 	}
 	s.complete_connect()!

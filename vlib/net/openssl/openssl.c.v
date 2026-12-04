@@ -143,6 +143,8 @@ fn C.SSL_set_tlsext_host_name(s &C.SSL, name &char) i32
 // underlying SSL_set_alpn_protos) and non-zero when ALPN is unavailable.
 // `data` is `const unsigned char **`; declared as voidptr so V emits a clean
 // `(void*)` cast and avoids -cstrict nested-pointer const warnings.
+fn C.v_net_openssl_set_fd(ssl &C.SSL, fd i32) i32
+
 fn C.v_net_openssl_set_alpn_protos(ssl &C.SSL, protos &u8, protos_len u32) i32
 
 fn C.v_net_openssl_get0_alpn_selected(ssl &C.SSL, data voidptr, len &u32)
