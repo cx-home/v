@@ -8110,6 +8110,13 @@ fn vgc_alloc_black_hook(span &VGC_Span, obj_idx u32) {
 					vgc_cm_born_add(u64(span.elem_size))
 				}
 			}
+			// https://github.com/cx-home/v/issues/114 Y5: under the young regime
+			// this birth is old (marked) with no stop naming it and its
+			// initialising stores carry no card: it goes on the list the next
+			// minor scans whole (vgc_young_born_note). The regime off: one compare.
+			if vgc_young_on != 0 && (old & mask) == 0 {
+				vgc_young_born_note(span, obj_idx)
+			}
 		}
 	}
 }

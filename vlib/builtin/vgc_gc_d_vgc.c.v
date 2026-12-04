@@ -342,8 +342,8 @@ fn vgc_gc_start() {
 		}
 		if vgc_minor_this_cycle {
 			vgc_minor_cards()
-			if vgc_young_age_n != 0 {
-				vgc_young_age_scan() // cx-home/v#114
+			if vgc_young_age_n != 0 || C.vgc_atomic_load_u64(&vgc_young_born_n) != 0 {
+				vgc_young_age_scan() // cx-home/v#114 (Y2 list, Y5 births)
 			}
 		}
 	}
@@ -2024,6 +2024,65 @@ fn vgc_young_age_note_one(a usize) u64 {
 	return 1
 }
 
+// https://github.com/cx-home/v/issues/114 Y5: the objects the alloc-black
+// hook marked at birth under the young regime outside a concurrent middle —
+// born between a cycle's phase CAS and its stop, or between its resume and
+// the phase's end — old at birth, named by no stop, their initialising stores
+// without a card. The birth takes an index with one atomic add (no lock) and
+// stores its base; the next minor scans each one whole (vgc_young_age_scan),
+// and every cycle's end empties the list (vgc_young_age_note, STW, before the
+// resume). More births than the buffer holds: that minor scans every old
+// object instead (vgc_young_born_overflow), as a full cycle would trace them.
+// The buffer is allocated at the first cycle's end that arms the regime.
+const vgc_young_born_cap = u64(65536)
+__global vgc_young_born_objs = &usize(unsafe { nil })
+__global vgc_young_born_n = u64(0)
+// the births the last minor read (VGC_GCTRACE=2: tag 0x1922)
+__global vgc_young_born_last = u64(0)
+__global vgc_young_born_overflows = u64(0)
+
+// vgc_young_born_note (mutator context, the alloc-black hook): a pointer-free
+// birth needs nothing (it holds no pointer); in a concurrent middle the born
+// span is re-scanned at the termination (alloc-gray). A birth before the
+// buffer exists counts as an overflow.
+@[noinline]
+fn vgc_young_born_note(span &VGC_Span, obj_idx u32) {
+	if span.noscan {
+		return
+	}
+	if (C.vgc_atomic_load_u32(&vgc_wb_mode) & 1) != 0 {
+		return
+	}
+	k := C.vgc_atomic_add_u64(&vgc_young_born_n, 1) - 1
+	if k < vgc_young_born_cap && vgc_young_born_objs != unsafe { nil } {
+		unsafe {
+			vgc_young_born_objs[k] = span.base + usize(obj_idx) * usize(span.elem_size)
+		}
+	}
+}
+
+// vgc_young_born_overflow (STW, a minor's mark): more births than the buffer
+// held — every allocated and marked (old) object of every scanned span is
+// scanned whole, the born ones among them.
+fn vgc_young_born_overflow() {
+	vgc_young_born_overflows++
+	for i in 0 .. vgc_heap.nspans {
+		span := unsafe { vgc_heap.allspans[i] }
+		if span == unsafe { nil } || !span.in_use || span.noscan || span.elem_size == 0
+			|| span.alloc_bits == unsafe { nil } || span.mark_bits == unsafe { nil } {
+			continue
+		}
+		elem := usize(span.elem_size)
+		for idx in 0 .. span.nelems {
+			if unsafe { span.alloc_bits[idx >> 3] & span.mark_bits[idx >> 3] & (u8(1) << (idx & 7)) } == 0 {
+				continue
+			}
+			olo := span.base + usize(idx) * elem
+			vgc_scan_range(olo, olo + elem, 0)
+		}
+	}
+}
+
 // vgc_young_age_note (STW, at the end of every cycle — full or minor — under
 // the armed young regime; https://github.com/cx-home/v/issues/114): an object
 // a thread's stack, registers or safe-region spill names may be in the middle
@@ -2040,6 +2099,11 @@ fn vgc_young_age_note_one(a usize) u64 {
 // is noted.
 fn vgc_young_age_note() {
 	vgc_young_age_n = 0
+	// Y5: the births before this stop were traced by this cycle
+	C.vgc_atomic_store_u64(&vgc_young_born_n, 0)
+	if vgc_young_on != 0 && vgc_young_born_objs == unsafe { nil } {
+		vgc_young_born_objs = &usize(C.vgc_os_alloc(usize(vgc_young_born_cap) * sizeof(usize)))
+	}
 	if vgc_young_on == 0 {
 		vgc_young_age_noted = 0
 		return
@@ -2050,6 +2114,7 @@ fn vgc_young_age_note() {
 		// empty at every cycle's end) and the buffer's capacity
 		C.vgc_say(0x1920, vgc_young_age_n)
 		C.vgc_say(0x1921, vgc_young_age_cap)
+		C.vgc_say(0x1922, vgc_young_born_last)
 	}
 }
 
@@ -2073,6 +2138,29 @@ fn vgc_young_age_scan() {
 		vgc_scan_range(base, base + usize(span.elem_size), 0)
 	}
 	vgc_young_age_n = 0
+	// Y5: the births marked since the last cycle's end
+	nb := C.vgc_atomic_load_u64(&vgc_young_born_n)
+	vgc_young_born_last = nb
+	if nb > vgc_young_born_cap || (nb > 0 && vgc_young_born_objs == unsafe { nil }) {
+		vgc_young_born_overflow()
+		return
+	}
+	for i in 0 .. nb {
+		base := unsafe { vgc_young_born_objs[i] }
+		span := vgc_find_span(voidptr(base))
+		if span == unsafe { nil } || !span.in_use || span.elem_size == 0 || base < span.base
+			|| span.alloc_bits == unsafe { nil } || span.mark_bits == unsafe { nil } {
+			continue
+		}
+		idx := u32((base - span.base) / usize(span.elem_size))
+		if idx >= span.nelems {
+			continue
+		}
+		if unsafe { span.alloc_bits[idx >> 3] & span.mark_bits[idx >> 3] & (u8(1) << (idx & 7)) } == 0 {
+			continue
+		}
+		vgc_scan_range(base, base + usize(span.elem_size), 0)
+	}
 }
 
 // vgc_stack_refs_walk visits every aligned word of every registered thread's
