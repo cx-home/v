@@ -20,6 +20,9 @@ struct AesCipher {
 mut:
 	enc []u32
 	dec []u32
+	// hw: enc / dec hold the round keys of the processor's AES instructions
+	// (aes_block_arm64.h), not the generic schedule.
+	hw bool
 }
 
 // free the resources taken by the AesCipher `c`
@@ -50,7 +53,11 @@ pub fn new_cipher(key []u8) cipher.Block {
 		}
 	}
 
-	// for now use generic version
+	$if !tinyc {
+		if c := new_cipher_arm64(key) {
+			return c
+		}
+	}
 	return new_cipher_generic(key)
 }
 
@@ -74,7 +81,10 @@ pub fn (c &AesCipher) encrypt(mut dst []u8, src []u8) {
 	if subtle.inexact_overlap(dst[..block_size], src[..block_size]) {
 		panic('crypto.aes: invalid buffer overlap')
 	}
-	// for now use generic version
+	if c.hw {
+		unsafe { C.v_aes_arm64_encrypt_block(&c.enc[0], c.enc.len / 4 - 1, &dst[0], &src[0]) }
+		return
+	}
 	encrypt_block_generic(c.enc, mut dst, src)
 }
 
@@ -92,6 +102,9 @@ pub fn (c &AesCipher) decrypt(mut dst []u8, src []u8) {
 	if subtle.inexact_overlap(dst[..block_size], src[..block_size]) {
 		panic('crypto.aes: invalid buffer overlap')
 	}
-	// for now use generic version
+	if c.hw {
+		unsafe { C.v_aes_arm64_decrypt_block(&c.dec[0], c.dec.len / 4 - 1, &dst[0], &src[0]) }
+		return
+	}
 	decrypt_block_generic(c.dec, mut dst, src)
 }
