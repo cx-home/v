@@ -26,6 +26,15 @@ mut:
 	b &Leaf = unsafe { nil }
 }
 
+// ARM=two: the literal stays half-built across two cycles — the second
+// field's expression forces a full cycle, the third's waits for a minor
+struct Triple {
+mut:
+	a &Leaf = unsafe { nil }
+	b &Leaf = unsafe { nil }
+	c &Leaf = unsafe { nil }
+}
+
 fn leaf(id u64) &Leaf {
 	return &Leaf{
 		id:  id
@@ -63,6 +72,21 @@ fn churn_until_minors(n u64) int {
 }
 
 @[noinline]
+fn minor_then_leaf(id u64) &Leaf {
+	churn_until_minors(1)
+	return leaf(id)
+}
+
+@[noinline]
+fn one_round_two(mut triples []&Triple, r int) {
+	triples << &Triple{
+		a: leaf(u64(3 * r))
+		b: full_then_leaf(u64(3 * r + 1))
+		c: minor_then_leaf(u64(3 * r + 2))
+	}
+}
+
+@[noinline]
 fn one_round(mut pairs []&Pair, r int) {
 	pairs << &Pair{
 		a: leaf(u64(2 * r))
@@ -72,6 +96,10 @@ fn one_round(mut pairs []&Pair, r int) {
 
 fn main() {
 	rounds := os.getenv_opt('ROUNDS') or { '200' }.int()
+	if os.getenv('ARM') == 'two' {
+		main_two(rounds)
+		return
+	}
 	mut pairs := []&Pair{cap: rounds}
 	mut bad := 0
 	mut no_minor := 0
@@ -89,4 +117,25 @@ fn main() {
 		}
 	}
 	println('age_struct: rounds=${rounds} junk=${junk} minors=${vgc_minor_cycles_count()} no_minor=${no_minor} bad=${bad}')
+}
+
+fn main_two(rounds int) {
+	mut triples := []&Triple{cap: rounds}
+	mut bad := 0
+	mut no_minor := 0
+	mut junk := 0
+	for r in 0 .. rounds {
+		m0 := vgc_minor_cycles_count()
+		one_round_two(mut triples, r)
+		// the literal's own wait saw one minor; two more follow its last store
+		junk += churn_until_minors(2)
+		if vgc_minor_cycles_count() < m0 + 3 {
+			no_minor++
+		}
+		t := triples[r]
+		if !ok(t.a, u64(3 * r)) || !ok(t.b, u64(3 * r + 1)) || !ok(t.c, u64(3 * r + 2)) {
+			bad++
+		}
+	}
+	println('age_struct two: rounds=${rounds} junk=${junk} minors=${vgc_minor_cycles_count()} no_minor=${no_minor} bad=${bad}')
 }

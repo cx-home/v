@@ -30,4 +30,14 @@ fn test_a_struct_literal_aged_mid_init_keeps_its_later_field() {
 			assert o.output.contains(' no_minor=0 '), '${env}: a round ran no minor cycle: ${o.output}'
 		}
 	}
+	// ARM=two: half-built across two cycles (a full, then a minor, inside the
+	// literal): the end of each notes the object again, so the third field's
+	// store, after the minor, is scanned by the next minor
+	for env in ['VGC_YOUNG=1 VGC_CM=0', 'VGC_YOUNG=1 VGC_CM=1', 'VGC_YOUNG=1 VGC_CM=2'] {
+		o := os.execute('ARM=two ${env} ${os.quoted_path(exe)}')
+		assert o.exit_code == 0, 'two ${env}: rc=${o.exit_code} ${o.output}'
+		assert o.output.contains('age_struct two:'), 'two ${env}: ${o.output}'
+		assert o.output.contains(' bad=0'), 'two ${env}: ${o.output}'
+		assert o.output.contains(' no_minor=0 '), 'two ${env}: a round ran no minor cycle: ${o.output}'
+	}
 }
