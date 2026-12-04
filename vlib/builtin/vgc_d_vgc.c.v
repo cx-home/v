@@ -8117,6 +8117,21 @@ fn vgc_alloc_black_hook(span &VGC_Span, obj_idx u32) {
 			if vgc_young_on != 0 && (old & mask) == 0 {
 				vgc_young_born_note(span, obj_idx)
 			}
+			$if vgc_young_born_spin ? {
+				// TEETH KNOB (testing only; https://github.com/cx-home/v/issues/114
+				// Y6): the birth stays in flight — marked and listed, its address
+				// not yet computed by the allocation — long enough for a stop to
+				// land here, which is the case vgc_young_born_test's spin arm reads
+				if vgc_young_on != 0 && !span.noscan {
+					mut spin := u64(0)
+					for _ in 0 .. 20000 {
+						spin += C.vgc_atomic_load_u64(&vgc_young_born_n)
+					}
+					if spin == 0xffffffffffffffff {
+						C.vgc_say(0x1924, spin)
+					}
+				}
+			}
 		}
 	}
 }
