@@ -569,6 +569,11 @@ static inline void vgc_alloc_exit(void) { _vgc_alloc_held = 0; }
       __asm__ __volatile__("lock; cmpxchgl %2, %1" : "=a"(prev), "+m"(*p) : "r"(desired), "0"(expected) : "memory");
       return prev == expected;
   }
+  static inline int vgc__tcc_cas_u64(volatile uint64_t* p, uint64_t expected, uint64_t desired) {
+      uint64_t prev;
+      __asm__ __volatile__("lock; cmpxchgq %2, %1" : "=a"(prev), "+m"(*p) : "r"(desired), "0"(expected) : "memory");
+      return prev == expected;
+  }
   static inline uint32_t vgc__tcc_xchg_u32(volatile uint32_t* p, uint32_t v) {
       __asm__ __volatile__("xchgl %0, %1" : "+r"(v), "+m"(*p) : : "memory");
       return v;
@@ -596,6 +601,7 @@ static inline void vgc_alloc_exit(void) { _vgc_alloc_held = 0; }
   #define vgc_atomic_load_u16(ptr) (*(volatile uint16_t*)(ptr))
   #define vgc_atomic_store_u16(ptr, val) do { *(volatile uint16_t*)(ptr) = (val); vgc__tcc_fence(); } while(0)
   #define vgc_atomic_cas_u32(ptr, expected, desired) vgc__tcc_cas_u32((volatile uint32_t*)(ptr), *(expected), (uint32_t)(desired))
+  #define vgc_atomic_cas_u64(ptr, expected, desired) vgc__tcc_cas_u64((volatile uint64_t*)(ptr), *(expected), (uint64_t)(desired))
   #define vgc_atomic_exchange_u32(ptr, val) vgc__tcc_xchg_u32((volatile uint32_t*)(ptr), (uint32_t)(val))
   #define vgc_atomic_fence() vgc__tcc_fence()
 #elif defined(__TINYC__)
@@ -613,11 +619,12 @@ static inline void vgc_alloc_exit(void) { _vgc_alloc_held = 0; }
   #define vgc_atomic_load_u16(ptr) (*(volatile uint16_t*)(ptr))
   #define vgc_atomic_store_u16(ptr, val) do { *(volatile uint16_t*)(ptr) = (val); __sync_synchronize(); } while(0)
   #define vgc_atomic_cas_u32(ptr, expected, desired) __sync_bool_compare_and_swap((volatile uint32_t*)(ptr), *(expected), (desired))
+  #define vgc_atomic_cas_u64(ptr, expected, desired) __sync_bool_compare_and_swap((volatile uint64_t*)(ptr), *(expected), (uint64_t)(desired))
   #define vgc_atomic_exchange_u32(ptr, val) __sync_lock_test_and_set((volatile uint32_t*)(ptr), (val))
   #define vgc_atomic_fence() __sync_synchronize()
 #elif defined(_MSC_VER)
   #include <intrin.h>
-  #pragma intrinsic(_InterlockedCompareExchange, _InterlockedExchange, _InterlockedExchangeAdd64)
+  #pragma intrinsic(_InterlockedCompareExchange, _InterlockedCompareExchange64, _InterlockedExchange, _InterlockedExchangeAdd64)
   static inline uint32_t vgc_atomic_load_u32_fn(volatile uint32_t* p) { uint32_t v = *p; _ReadBarrier(); return v; }
   static inline void vgc_atomic_store_u32_fn(volatile uint32_t* p, uint32_t v) { _WriteBarrier(); *p = v; }
   static inline uint64_t vgc_atomic_load_u64_fn(volatile uint64_t* p) { uint64_t v = *p; _ReadBarrier(); return v; }
@@ -640,6 +647,7 @@ static inline void vgc_alloc_exit(void) { _vgc_alloc_held = 0; }
   #define vgc_atomic_load_u16(ptr) vgc_atomic_load_u16_fn((volatile uint16_t*)(ptr))
   #define vgc_atomic_store_u16(ptr, val) vgc_atomic_store_u16_fn((volatile uint16_t*)(ptr), (uint16_t)(val))
   #define vgc_atomic_cas_u32(ptr, expected, desired) (_InterlockedCompareExchange((volatile long*)(ptr), (long)(desired), (long)*(expected)) == (long)*(expected))
+  #define vgc_atomic_cas_u64(ptr, expected, desired) (_InterlockedCompareExchange64((volatile __int64*)(ptr), (__int64)(desired), (__int64)*(expected)) == (__int64)*(expected))
   #define vgc_atomic_exchange_u32(ptr, val) (uint32_t)_InterlockedExchange((volatile long*)(ptr), (long)(val))
   // cx-home/v#22: a full fence, as __atomic_thread_fence(__ATOMIC_SEQ_CST) is —
   // _ReadWriteBarrier only stops the compiler, and the safepoint handshakes
@@ -664,6 +672,7 @@ static inline void vgc_alloc_exit(void) { _vgc_alloc_held = 0; }
   #define vgc_atomic_load_u16(ptr) __atomic_load_n((volatile uint16_t*)(ptr), __ATOMIC_ACQUIRE)
   #define vgc_atomic_store_u16(ptr, val) __atomic_store_n((volatile uint16_t*)(ptr), (uint16_t)(val), __ATOMIC_RELEASE)
   #define vgc_atomic_cas_u32(ptr, expected, desired) __atomic_compare_exchange_n((volatile uint32_t*)(ptr), (uint32_t*)(expected), (uint32_t)(desired), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
+  #define vgc_atomic_cas_u64(ptr, expected, desired) __atomic_compare_exchange_n((volatile uint64_t*)(ptr), (uint64_t*)(expected), (uint64_t)(desired), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)
   #define vgc_atomic_exchange_u32(ptr, val) __atomic_exchange_n((volatile uint32_t*)(ptr), (uint32_t)(val), __ATOMIC_ACQ_REL)
   #define vgc_atomic_fence() __atomic_thread_fence(__ATOMIC_SEQ_CST)
 #endif

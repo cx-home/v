@@ -751,6 +751,66 @@ pub fn gc_set_goal_floor_mb(mb int) int {
 	}
 }
 
+// GcTriggerHold is a held collection trigger, as gc_hold_trigger_mb answers it: the cycle it was
+// held in, the trigger before (old), the one set (held) and the live heap then (live). held 0:
+// nothing is held (the trigger was already higher, or no collector that paces).
+pub struct GcTriggerHold {
+pub:
+	cycle u64
+	old   u64
+	held  u64
+	live  u64
+}
+
+// gc_hold_trigger_mb floors the collector's trigger at the live heap plus `mb` MB NOW — not at the
+// next collection, as gc_pin_headroom_mb and gc_set_goal_floor_mb do — so no collection starts
+// until the program has allocated that much more. A trigger already higher is left (held 0). The
+// trigger moves by compare-and-swap: a collection's own trigger update, made under its stop, wins.
+// A caller about to run a short burst of parallel work whose garbage would start a collection that
+// stops every thread holds it for the burst and gives it back with gc_release_trigger (cx's [par]
+// bytes calls: a collection inside the call stopped its 12-20 workers 0.3-0.6 ms at 2,000
+// mandelbrot rows, https://github.com/cx-home/cx-private/issues/2119). 0 or a negative `mb`
+// holds nothing.
+pub fn gc_hold_trigger_mb(mb int) GcTriggerHold {
+	$if vgc ? {
+		if mb <= 0 {
+			return GcTriggerHold{}
+		}
+		cyc := C.vgc_atomic_load_u64(&vgc_heap.gc_cycle)
+		mut old := C.vgc_atomic_load_u64(&vgc_heap.next_gc)
+		live := C.vgc_atomic_load_u64(&vgc_heap.heap_live)
+		want := live + u64(mb) * 1024 * 1024
+		if old < want && C.vgc_atomic_cas_u64(&vgc_heap.next_gc, &old, want) {
+			return GcTriggerHold{
+				cycle: cyc
+				old:   old
+				held:  want
+				live:  live
+			}
+		}
+	}
+	return GcTriggerHold{}
+}
+
+// gc_release_trigger gives back a trigger gc_hold_trigger_mb held. When no collection ran since
+// (the cycle and the held trigger unchanged), the trigger becomes the live heap now plus the
+// headroom it had over the live heap before the hold: the burst's allocation is not charged to the
+// next collection. A collection that ran meanwhile set its own trigger; that one stays.
+pub fn gc_release_trigger(h GcTriggerHold) {
+	$if vgc ? {
+		if h.held == 0 {
+			return
+		}
+		if C.vgc_atomic_load_u64(&vgc_heap.gc_cycle) != h.cycle {
+			return
+		}
+		live := C.vgc_atomic_load_u64(&vgc_heap.heap_live)
+		head := if h.old > h.live { h.old - h.live } else { u64(0) }
+		mut cur := h.held
+		_ = C.vgc_atomic_cas_u64(&vgc_heap.next_gc, &cur, live + head)
+	}
+}
+
 // gc_goal_floor_mb answers the floor gc_set_goal_floor_mb set, in MB (0: none, or with no
 // collector that paces).
 pub fn gc_goal_floor_mb() int {

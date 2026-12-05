@@ -39,6 +39,7 @@ fn C.vgc_atomic_fetch_or_u8(ptr &u8, val u8) u8
 fn C.vgc_atomic_fetch_and_u8(ptr &u8, val u8) u8
 fn C.vgc_atomic_add_u32(ptr &u32, val u32) u32
 fn C.vgc_atomic_cas_u32(ptr &u32, expected &u32, desired u32) bool
+fn C.vgc_atomic_cas_u64(ptr &u64, expected &u64, desired u64) bool
 fn C.vgc_atomic_exchange_u32(ptr &u32, val u32) u32
 fn C.vgc_atomic_fence()
 fn C.vgc_cpu_pause()
