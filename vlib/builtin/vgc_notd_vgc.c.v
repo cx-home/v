@@ -65,6 +65,8 @@ mut:
 	total_alloc u64
 	gc_cycle    u64
 	gc_percent  int
+	next_gc     u64
+	heap_live   u64
 }
 
 struct VGC_Span {
@@ -90,6 +92,7 @@ fn C.vgc_atomic_load_u64(ptr &u64) u64
 fn C.vgc_atomic_store_u64(ptr &u64, val u64)
 fn C.vgc_atomic_store_u32(ptr &u32, val u32)
 fn C.vgc_atomic_cas_u32(ptr &u32, expected &u32, desired u32) bool
+fn C.vgc_atomic_cas_u64(ptr &u64, expected &u64, desired u64) bool
 fn C.vgc_say(tag u64, v u64)
 fn C.vgc_get_cache_idx() int
 fn C.vgc_clear_dead_stack(limit_lo usize, limit_hi usize)

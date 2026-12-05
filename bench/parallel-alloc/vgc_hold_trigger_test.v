@@ -16,13 +16,17 @@ module main
 
 const mb = 1024 * 1024
 
-// churn allocates `n` MB of 4 KB buffers, each written and dropped at once
+// churn allocates `n` MB of 4 KB buffers, each written and kept in a 16-slot ring until 16 more
+// replace it: a buffer that never escapes is freed by -gc e's front at once and never reaches
+// the pacer (the control then reads 0 collections on a self-built compiler)
 @[noinline]
 fn churn(n int) int {
+	mut ring := [][]u8{len: 16}
 	mut s := 0
 	for _ in 0 .. n * 256 {
 		mut b := []u8{len: 4096}
 		b[0] = 1
+		ring[s % 16] = b
 		s += b[0]
 	}
 	return s
