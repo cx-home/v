@@ -162,6 +162,12 @@ pub mut:
 	// flushed a record to the peer (TLS cannot prove zero). On full success it
 	// equals the bytes written.
 	last_write_sent int
+	// TLS session resumption (session.c.v): the client's kept session
+	// (keep_session), the server's per-connection hook on its
+	// SSLSessionStore, and whether the server handshake resumed.
+	kept_session &SSLSession = unsafe { nil }
+	session_hook voidptr
+	was_resumed  bool
 }
 
 // SSLIdentityGen is one rotated server-identity generation (rotate_certs).
@@ -665,6 +671,15 @@ pub:
 	// SSLListener does not cover, because a listener owns the socket it bound
 	// and an upgrade happens on a socket that was already accepted.
 	is_server bool
+	// TLS session resumption (session.c.v). Client: keep_session keeps this
+	// connection's session for SSLConn.session() (TLS 1.3: the newest ticket);
+	// resume offers a saved session before the handshake (connect / dial) —
+	// the same SSLSession may be offered on any number of connections.
+	// Server: session_store shares one session cache and ticket key between
+	// server-role connections, and SSLConn.resumed() reads the result.
+	keep_session  bool
+	resume        &SSLSession      = unsafe { nil }
+	session_store &SSLSessionStore = unsafe { nil }
 }
 
 fn ssl_read_timeout_ms(timeout time.Duration) u32 {
@@ -800,6 +815,7 @@ pub fn (mut s SSLConn) accept_conn(mut tcp_conn net.TcpConn) ! {
 		return error_with_code('net.mbedtls SSLConn.accept_conn, mbedtls_ssl_handshake failed; ret: ${ret}',
 			ret)
 	}
+	s.session_handshake_done()
 	s.opened = true
 }
 
@@ -847,6 +863,7 @@ pub fn (mut s SSLConn) shutdown() ! {
 	C.mbedtls_ssl_free(&s.ssl)
 	C.mbedtls_ssl_config_free(&s.conf)
 	free_rng(mut s.ctr_drbg, mut s.entropy)
+	s.session_free()
 	if s.alpn_list != unsafe { nil } {
 		unsafe {
 			C.free(s.alpn_list)
@@ -1005,6 +1022,8 @@ fn (mut s SSLConn) init() ! {
 		C.mbedtls_ssl_conf_authmode(&s.conf, C.MBEDTLS_SSL_VERIFY_OPTIONAL)
 	}
 
+	s.session_conf_init()!
+
 	ret = C.mbedtls_ssl_setup(&s.ssl, &s.conf)
 	if ret != 0 {
 		return error_with_code('net.mbedtls SSLConn.init, mbedtls_ssl_setup failed to setup SSL connection ret: ${ret}',
@@ -1027,6 +1046,7 @@ pub fn (mut s SSLConn) connect(mut tcp_conn net.TcpConn, hostname string) ! {
 		return error_with_code('net.mbedtls SSLConn.connect, mbedtls_ssl_set_hostname failed to set hostname',
 			ret)
 	}
+	s.session_offer()!
 	s.server_fd.fd = s.handle
 	C.mbedtls_ssl_set_bio(&s.ssl, &s.server_fd, C.mbedtls_net_send, C.mbedtls_net_recv,
 		C.v_mbedtls_net_recv_timeout)
@@ -1077,6 +1097,7 @@ pub fn (mut s SSLConn) dial(hostname string, port int) ! {
 	if ret != 0 {
 		return error_with_code('net.mbedtls SSLConn.dial, failed to set hostname', ret)
 	}
+	s.session_offer()!
 
 	port_str := port.str()
 	ret = C.mbedtls_net_connect(&s.server_fd, &char(hostname.str), &char(port_str.str),
@@ -1153,7 +1174,9 @@ pub fn (mut s SSLConn) socket_read_into_ptr(buf_ptr &u8, len int) !int {
 				}
 				C.MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET {
 					// TLS 1.3 servers can deliver tickets asynchronously while the
-					// connection is otherwise healthy. Keep reading application data.
+					// connection is otherwise healthy. Keep reading application data
+					// (after keeping the ticket, when keep_session asked for it).
+					s.session_keep_ticket()
 					continue
 				}
 				C.MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY {
