@@ -1498,7 +1498,11 @@ static inline int vgc_addr_to_arena2(uintptr_t addr) {
 // published) and never freed; the list of registered chunks is the stop's
 // walk (vgc_minor_cards, vgc_cards_count, vgc_cards_clear). Both tables are
 // static tables the data-segment root scan leaves out (vgc_static_tables).
-#define VGC_CHUNK_CARD_SHIFT 13
+// cx-core-code#392 K1: a card byte is 512 B (8 bits, one for each 64 B
+// granule: the gate's VGC_WB_GRAN_SHIFT), so a chunk's table is 128 KB of
+// address space, resident only where stores land; the stop's walks read the
+// arenas' carved extent, never a whole table (vgc_cards_piece).
+#define VGC_CHUNK_CARD_SHIFT 9
 #define VGC_CHUNK_CARDS (1u << (VGC_ADDR_SHIFT - VGC_CHUNK_CARD_SHIFT))
 // the registered chunks, in order (65536 chunks = 4 TB of arenas, past any
 // heap the arena ceiling allows)

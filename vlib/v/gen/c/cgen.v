@@ -1361,9 +1361,16 @@ pub fn (mut g Gen) init() {
 			// vgc_page_shift and VGC_ADDR_SHIFT (vgc_wb_card_test.v holds them).
 			g.cheaders.writeln('extern void* vgc_wb_cards;')
 			g.cheaders.writeln('#define VGC_WB_PAGE_SHIFT 13')
+			// cx-core-code#392 K1: the dirty mark is a bit for 64 B
+			// (VGC_WB_GRAN_SHIFT, builtin's vgc_wb_gran_shift), eight a card
+			// byte of 512 B (VGC_WB_CARD_SHIFT): the gate tests the bit of the
+			// address it is given, and the stop re-scans only the permanent
+			// objects overlapping a set bit (vgc_cards_take_sel)
+			g.cheaders.writeln('#define VGC_WB_GRAN_SHIFT 6')
+			g.cheaders.writeln('#define VGC_WB_CARD_SHIFT 9')
 			g.cheaders.writeln('#define VGC_WB_CHUNK_SHIFT 26')
 			g.cheaders.writeln('#define VGC_WB_CHUNKS 4194304')
-			g.cheaders.writeln('#define VGC_WB_CHUNK_MASK 8191')
+			g.cheaders.writeln('#define VGC_WB_CHUNK_MASK 131071')
 			// cx-home/v#56 lever 14: the card read runs out of line, in
 			// vgc_wb_gate_card, and the gate every store site carries inline is the
 			// two range tests and one call. A store reaches the card read only when
@@ -1371,7 +1378,7 @@ pub fn (mut g Gen) init() {
 			// regime); inline at every site the read grew cx's text by ~0.6 MB
 			// (vgc_wb_gate_size_test.v). VGC_WB_NOINLINE keeps one copy per unit.
 			g.cheaders.writeln('#ifndef VGC_WB_NOINLINE\n#if defined(_MSC_VER) && !defined(__clang__)\n#define VGC_WB_NOINLINE __declspec(noinline)\n#else\n#define VGC_WB_NOINLINE __attribute__((noinline, unused))\n#endif\n#endif')
-			g.cheaders.writeln('static VGC_WB_NOINLINE void vgc_wb_gate_card(void* p) { unsigned char** t = (unsigned char**)vgc_wb_cards; size_t ci = (size_t)(uintptr_t)p >> VGC_WB_CHUNK_SHIFT; if (t != 0 && ci < VGC_WB_CHUNKS && t[ci] != 0 && t[ci][((size_t)(uintptr_t)p >> VGC_WB_PAGE_SHIFT) & VGC_WB_CHUNK_MASK] != 0) return; vgc_wb_store(p); }')
+			g.cheaders.writeln('static VGC_WB_NOINLINE void vgc_wb_gate_card(void* p) { unsigned char** t = (unsigned char**)vgc_wb_cards; size_t ci = (size_t)(uintptr_t)p >> VGC_WB_CHUNK_SHIFT; if (t != 0 && ci < VGC_WB_CHUNKS && t[ci] != 0 && (t[ci][((size_t)(uintptr_t)p >> VGC_WB_CARD_SHIFT) & VGC_WB_CHUNK_MASK] & (1u << (((size_t)(uintptr_t)p >> VGC_WB_GRAN_SHIFT) & 7))) != 0) return; vgc_wb_store(p); }')
 			g.cheaders.writeln('static inline void vgc_wb_gate(void* p) { if ((size_t)(uintptr_t)p - vgc_young_lo < vgc_young_len) return; if (VGC_WB_UNLIKELY((size_t)(uintptr_t)p - vgc_wb_lo < vgc_wb_len)) vgc_wb_gate_card(p); }')
 			// lever 14: the second gate (assign_stmt, after a stop) is a call
 			g.cheaders.writeln('static VGC_WB_NOINLINE void vgc_wb_gate_again(void* p) { vgc_wb_gate(p); }')

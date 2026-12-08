@@ -94,9 +94,13 @@ extern size_t vgc_young_len;
 // read inline for any arena; the page shift is the runtime's vgc_page_shift.
 extern void* vgc_wb_cards;
 #define VGC_WB_PAGE_SHIFT 13
+// cx-core-code#392 K1: a bit for 64 B (VGC_WB_GRAN_SHIFT), a card byte for
+// 512 B (VGC_WB_CARD_SHIFT), the runtime's vgc_wb_gran_shift / vgc_wb_card_shift
+#define VGC_WB_GRAN_SHIFT 6
+#define VGC_WB_CARD_SHIFT 9
 #define VGC_WB_CHUNK_SHIFT 26
 #define VGC_WB_CHUNKS 4194304
-#define VGC_WB_CHUNK_MASK 8191
+#define VGC_WB_CHUNK_MASK 131071
 void vgc_wb_store(void* obj);
 #ifndef VGC_WB_UNLIKELY
   #if defined(_MSC_VER) && !defined(__clang__)
@@ -115,7 +119,7 @@ void vgc_wb_store(void* obj);
     #define VGC_WB_NOINLINE __attribute__((noinline, unused))
   #endif
 #endif
-static VGC_WB_NOINLINE void vgc_wb_gate_card(void* p) { unsigned char** t = (unsigned char**)vgc_wb_cards; size_t ci = (size_t)(uintptr_t)p >> VGC_WB_CHUNK_SHIFT; if (t != 0 && ci < VGC_WB_CHUNKS && t[ci] != 0 && t[ci][((size_t)(uintptr_t)p >> VGC_WB_PAGE_SHIFT) & VGC_WB_CHUNK_MASK] != 0) return; vgc_wb_store(p); }
+static VGC_WB_NOINLINE void vgc_wb_gate_card(void* p) { unsigned char** t = (unsigned char**)vgc_wb_cards; size_t ci = (size_t)(uintptr_t)p >> VGC_WB_CHUNK_SHIFT; if (t != 0 && ci < VGC_WB_CHUNKS && t[ci] != 0 && (t[ci][((size_t)(uintptr_t)p >> VGC_WB_CARD_SHIFT) & VGC_WB_CHUNK_MASK] & (1u << (((size_t)(uintptr_t)p >> VGC_WB_GRAN_SHIFT) & 7))) != 0) return; vgc_wb_store(p); }
 static inline void vgc_native_wb_gate(void* p) { if ((size_t)(uintptr_t)p - vgc_young_lo < vgc_young_len) return; if (VGC_WB_UNLIKELY((size_t)(uintptr_t)p - vgc_wb_lo < vgc_wb_len)) vgc_wb_gate_card(p); }
 
 // 4. blocking regions: gc_safe_region_enter/exit under fixed exported names (a
