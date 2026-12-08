@@ -152,3 +152,16 @@ fn test_e_no_verifier_miss() {
 		}
 	}
 }
+
+// (f) the survivor epoch is one of the quiet epochs (RULING (DISPATCHER,
+// DECIDE-1) 14:21 ET 12-08: the second of the two a process): with the cap at
+// 0 (VGC_QUIET_EPOCH=0) none is taken
+fn test_f_the_survivor_epoch_counts_against_the_quiet_cap() {
+	exe := build('')
+	defer {
+		os.rm(exe) or {}
+	}
+	r := run(exe, 'VGC_CM=0 VGC_QUIET_EPOCH=0 STEPS=60')
+	assert field(r.done, 'epochs') == 0, r.done
+	assert span_min(r.traced, 40, 60) >= 1400, r.done
+}

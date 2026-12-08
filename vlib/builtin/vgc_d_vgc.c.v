@@ -1595,7 +1595,9 @@ pub fn vgc_quiet_epochs() u32 {
 // epoch and stood still for vgc_quiet_epoch_cycles collections, no epoch is pending, and the
 // process has epochs left.
 fn vgc_quiet_epoch_due() bool {
-	if vgc_quiet_epochs_n >= vgc_quiet_epoch_max || vgc_perm_mode == 0 || vgc_perm_request {
+	// a survivor epoch that promoted takes one of the vgc_quiet_epoch_max (cx-core-code#392 K3)
+	if vgc_quiet_epochs_n + vgc_survivor_taken() >= vgc_quiet_epoch_max || vgc_perm_mode == 0
+		|| vgc_perm_request {
 		return false
 	}
 	n := C.vgc_atomic_load_u64(&vgc_ll_count)
@@ -1630,8 +1632,10 @@ fn vgc_quiet_epoch_due() bool {
 // still marked lived 16 collections; when their bytes are at most a quarter of the permanent
 // set's, the next stop promotes them (vgc_perm_request: the promotion cycle, stop-the-world, its
 // full mark traces every pointer the promoted objects hold), otherwise the snapshot is dropped.
-// At most vgc_survivor_epoch_max (1) a process, its own slot beside the quiet epochs (neither
-// takes the other's). One that promoted counts for the quiet lift (vgc_one_lift_pct_at). A vgc_set_permanent
+// At most vgc_survivor_epoch_max (1) a process, and it is one of the quiet epochs: RULING
+// (DISPATCHER, DECIDE-1) 14:21 ET 12-08 accepted it as the second of the two a process
+// (vgc_quiet_epoch_max, VGC_QUIET_EPOCH=<n>; a snapshot is taken only while one is left, and one
+// that promoted counts against the cap; a dropped snapshot takes none). One that promoted counts for the quiet lift (vgc_one_lift_pct_at). A vgc_set_permanent
 // call or a quiet epoch inside the window replaces the snapshot and ends the window (their epoch
 // promotes at the next stop, as before). VGC_SURVIVOR_EPOCH=0: none. The window's values are
 // byte counts in static storage, never in a collector frame.
@@ -1658,10 +1662,16 @@ pub fn vgc_survivor_promoted_kb() u64 {
 	return vgc_survivor_last_kb
 }
 
+// vgc_survivor_taken: 1 once a survivor epoch has promoted (it is then one of the quiet epochs)
+@[inline]
+fn vgc_survivor_taken() u32 {
+	return if vgc_survivor_last_kb > 0 { u32(1) } else { u32(0) }
+}
+
 // vgc_survivor_due (a full's mark termination, the world stopped): the snapshot's rule above
 fn vgc_survivor_due() bool {
 	if vgc_survivor_on == 0 || vgc_survivor_epochs_n >= vgc_survivor_epoch_max
-		|| vgc_perm_mode == 0 || vgc_perm_on == 0 || vgc_perm_request || vgc_perm_epoch
+		|| vgc_quiet_epochs_n + vgc_survivor_taken() >= vgc_quiet_epoch_max || vgc_perm_mode == 0 || vgc_perm_on == 0 || vgc_perm_request || vgc_perm_epoch
 		|| vgc_survivor_at != 0 {
 		return false
 	}
