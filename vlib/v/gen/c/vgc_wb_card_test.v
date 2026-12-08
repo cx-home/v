@@ -5,7 +5,11 @@
 // the chunk shift and count as the address map's (VGC_ADDR_SHIFT,
 // VGC_ADDR_MAP_SIZE), and the gate reads the card before it calls
 // vgc_wb_store. The program of
-// vgc_wb_epoch_test.v builds and runs as before.
+// vgc_wb_epoch_test.v builds and runs as before. cx-core-code#392 K1: the
+// card byte holds a bit for each 64 B granule — the gate tests the bit of
+// its address (VGC_WB_GRAN_SHIFT, builtin's vgc_wb_gran_shift; the byte at
+// VGC_WB_CARD_SHIFT = the granule shift + 3), and the chunk's table, the
+// platform's VGC_CHUNK_CARDS and builtin's vgc_chunk_cards_n agree.
 import os
 
 const vexe = @VEXE
@@ -32,7 +36,7 @@ fn test_the_gate_reads_the_card_before_the_call() {
 	card_fn := c.split_into_lines().filter(it.starts_with('static VGC_WB_NOINLINE void vgc_wb_gate_card(void* p)'))
 	assert card_fn.len == 1, 'vgc_wb_gate_card is not emitted once'
 	g := card_fn[0]
-	card := g.index('t[ci][((size_t)(uintptr_t)p >> VGC_WB_PAGE_SHIFT) & VGC_WB_CHUNK_MASK] != 0) return;') or {
+	card := g.index('(t[ci][((size_t)(uintptr_t)p >> VGC_WB_CARD_SHIFT) & VGC_WB_CHUNK_MASK] & (1u << (((size_t)(uintptr_t)p >> VGC_WB_GRAN_SHIFT) & 7))) != 0) return;') or {
 		-1
 	}
 	call := g.index('vgc_wb_store(p);') or { -1 }
@@ -45,7 +49,18 @@ fn test_the_gate_reads_the_card_before_the_call() {
 	assert c.contains('#define VGC_WB_CHUNK_SHIFT 26\n'), "the gate's chunk shift is not VGC_ADDR_SHIFT"
 	assert plat.contains('#define VGC_ADDR_MAP_SIZE 4194304 '), 'VGC_ADDR_MAP_SIZE in vgc_platform.h'
 	assert c.contains('#define VGC_WB_CHUNKS 4194304\n'), "the gate's chunk count is not VGC_ADDR_MAP_SIZE"
-	assert c.contains('#define VGC_WB_CHUNK_MASK ${(1 << (26 - n)) - 1}\n'), "the gate's card mask is not a chunk's cards less one"
+	// cx-core-code#392 K1: the granule and the card byte
+	gc := os.read_file(os.join_path(os.dir(vexe), 'vlib', 'builtin', 'vgc_gc_d_vgc.c.v'))!
+	gl := gc.split_into_lines().filter(it.starts_with('const vgc_wb_gran_shift = '))
+	assert gl.len == 1, 'vgc_wb_gran_shift in vlib/builtin/vgc_gc_d_vgc.c.v'
+	gs := gl[0].all_after('= ').all_before(' ').int()
+	assert gs >= 4 && gs < n, 'the granule is not inside a page: ${gs}'
+	assert gc.contains('const vgc_wb_card_shift = vgc_wb_gran_shift + 3\n'), 'the card byte is not eight granules'
+	assert c.contains('#define VGC_WB_GRAN_SHIFT ${gs}\n'), "the gate's granule shift is not vgc_wb_gran_shift (${gs})"
+	assert c.contains('#define VGC_WB_CARD_SHIFT ${gs + 3}\n'), "the gate's card shift is not the granule's + 3"
+	assert plat.contains('#define VGC_CHUNK_CARD_SHIFT ${gs + 3}\n'), "the chunk tables' card shift is not the gate's"
+	assert c.contains('#define VGC_WB_CHUNK_MASK ${(1 << (26 - gs - 3)) - 1}\n'), "the gate's card mask is not a chunk's card bytes less one"
+	assert builtin.contains('const vgc_chunk_cards_n = usize(1) << (26 - ${gs} - 3)\n'), "builtin's vgc_chunk_cards_n is not a chunk's card bytes"
 	built :=
 		os.execute('${os.quoted_path(vexe)} -gc e -o ${os.quoted_path(out)} ${os.quoted_path(src)}')
 	assert built.exit_code == 0, built.output
