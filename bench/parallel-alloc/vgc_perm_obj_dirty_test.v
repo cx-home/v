@@ -13,7 +13,8 @@
 // stores of a fresh young node into permanent ones (the only reference), and
 // interior stores (an element slot past a permanent buffer's first 64 B, a
 // field at offset 96 of a permanent record); every held young node is read
-// back by its tag at the end. The counts read are the `dirty_objs=` of the
+// back by its tag at the end, and the churned nodes the ring holds after
+// every cycle. The counts read are the `dirty_objs=` of the
 // VGC_GCTRACE=2 perm line (the permanent objects re-scanned because of a
 // dirty mark), the maximum over the second half of the run's collections.
 // VGC_PERM_OBJ_DIRTY=0 keeps the whole-span selection on the same bit table:
@@ -151,4 +152,16 @@ fn test_the_verifier_counts_no_miss() {
 	}
 	r := run(exe128, 'CYC=24 HOLE=5 STORES=500')
 	assert !r.missed, 'obj128: the verifier counted a miss: ${r.out#[-3000..]}'
+}
+
+// (e) the teeth: built with -d vgc_cm_nobarrier (the re-scan skipped) the
+// same program loses the young nodes only permanent objects hold — the
+// read-back is what the green arms pass
+fn test_without_the_rescan_the_stored_referents_are_lost() {
+	exe := build('-d obj128 -d vgc_cm_nobarrier')
+	defer {
+		os.rm(exe) or {}
+	}
+	r := os.execute('STORES=500 ${os.quoted_path(exe)}')
+	assert r.exit_code != 0 || !r.output.contains(' bad=0 '), 'no teeth: ${r.output#[-500..]}'
 }
