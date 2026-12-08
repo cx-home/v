@@ -3,18 +3,24 @@
 // marked set while marked is under 32 MB, rising linearly to RULING 94-CARVE (b)'s 200 % at 64 MB.
 // A connector walk (~14 MB marked, one allocating thread, every collection over a tenth of its
 // time) rested at 2 x marked = 28 MB of headroom — 68 MB peak against Python's whole job on the
-// same row — and with 1 x marked read ~14 MB less.
+// same row — and with 1 x marked read ~14 MB less. RULING (DISPATCHER, DECIDE-1) 14:45 ET 12-08 (1),
+// cx-core-code#368 / #392: the base under 32 MB is 50 % of marked, before and after an epoch
+// (pcore368-w3's policy read, issuecomment-7528669440: with K1 the 50 % base puts the walker rows
+// at Python's peak; 100 % read +1.1-3 MB). VGC_ONE_LIFT_BASE_PCT=100 is the base before the ruling.
 //
 // Shape (vgc_one_thread_cost_test's child): one thread holds LIVE bytes of 48-byte linked nodes and
 // allocates CHURN MB of 48-byte transients with no work between them (its collections cost far
 // over a tenth of its time, so the lift engages). Its collections come from VGC_GCTRACE=1.
 // Bars:
-//   (g) 14 MB live (under the ramp): no collection paces past 1 x the live set + 15 %, and the
-//       goal stays <= 2 x marked + 15 % — where the 200 % lift paced 2 x live (28 MB).
+//   (g) 14 MB live (under the ramp): no collection paces past 0.5 x the live set + 15 %, and the
+//       goal stays <= 1.5 x marked + 15 % — where the 200 % lift paced 2 x live (28 MB) and the
+//       100 % base 1 x live (14 MB).
 //   (h) 14 MB live: the program still leaves the quarter (the lift engages): at most
-//       churn / (1 x live) x 1.25 + 8 collections.
+//       churn / (0.5 x live) x 1.25 + 8 collections.
 //   (i) VGC_ONE_LIFT_PCT=200 in the environment keeps the flat 200 % (the A/B arm): the same run
 //       paces past 1.5 x the live set.
+//   (j) VGC_ONE_LIFT_BASE_PCT=100 (the base before RULING 14:45 (1); the A/B arm) paces past
+//       0.75 x the live set and at most 1 x + 15 %.
 //
 // Run: ./v test bench/parallel-alloc/vgc_small_heap_pace_test.v
 module main
@@ -119,12 +125,12 @@ fn test_a_small_one_thread_heap_paces_to_its_live_set() {
 	}
 	r := run(churn_mb, live_bytes, '')
 	live_kb := u64(live_bytes / 1024)
-	bound_g := u64(f64(live_kb) * 1.15)
-	bound_goal := u64(f64(2 * live_bytes / (1024 * 1024)) * 1.15)
-	bound_h := f64(churn_mb) / f64(live_bytes / (1024 * 1024)) * 1.25 + 8
+	bound_g := u64(f64(live_kb) * 0.5 * 1.15)
+	bound_goal := u64(f64(live_bytes / (1024 * 1024)) * 1.5 * 1.15)
+	bound_h := f64(churn_mb) / (0.5 * f64(live_bytes / (1024 * 1024))) * 1.25 + 8
 	println('vgc_small_heap_pace: ${live_kb} KB live, ${churn_mb} MB churn: ${r.cycles} cycles, steady max headroom ${r.max_kb} KB, last quarter max ${r.tail_kb} KB, max goal ${r.max_goal} MB, marked ${r.marked_m} MB (bars: (g) <= ${bound_g} KB, goal <= ${bound_goal} MB; (h) <= ${bound_h:.0f} cycles)')
-	assert r.max_kb <= bound_g, '(g) a one-thread program over ${live_kb} KB live paced ${r.max_kb} KB of headroom (bar 1 x live + 15 %: ${bound_g} KB)'
-	assert r.max_goal <= bound_goal, '(g) its goal reached ${r.max_goal} MB (bar 2 x marked + 15 %: ${bound_goal} MB)'
+	assert r.max_kb <= bound_g, '(g) a one-thread program over ${live_kb} KB live paced ${r.max_kb} KB of headroom (bar 0.5 x live + 15 %: ${bound_g} KB)'
+	assert r.max_goal <= bound_goal, '(g) its goal reached ${r.max_goal} MB (bar 1.5 x marked + 15 %: ${bound_goal} MB)'
 	assert f64(r.cycles) <= bound_h, '(h) it stayed at the quarter: ${r.cycles} cycles (bar ${bound_h:.0f})'
 }
 
@@ -136,4 +142,15 @@ fn test_the_flat_lift_knob_keeps_200() {
 	live_kb := u64(live_bytes / 1024)
 	println('vgc_small_heap_pace (i): VGC_ONE_LIFT_PCT=200: steady max headroom ${r.max_kb} KB over ${live_kb} KB live')
 	assert r.max_kb > live_kb * 3 / 2, '(i) VGC_ONE_LIFT_PCT=200 did not keep the flat 200 % lift: ${r.max_kb} KB over ${live_kb} KB live'
+}
+
+fn test_the_base_knob_keeps_100() {
+	if os.getenv('VGC_SHP_CHILD') != '' {
+		return
+	}
+	r := run(churn_mb / 2, live_bytes, 'VGC_ONE_LIFT_BASE_PCT=100')
+	live_kb := u64(live_bytes / 1024)
+	println('vgc_small_heap_pace (j): VGC_ONE_LIFT_BASE_PCT=100: steady max headroom ${r.max_kb} KB over ${live_kb} KB live')
+	assert r.max_kb > live_kb * 3 / 4, '(j) VGC_ONE_LIFT_BASE_PCT=100 did not keep the 100 % base: ${r.max_kb} KB over ${live_kb} KB live'
+	assert r.max_kb <= u64(f64(live_kb) * 1.15), '(j) VGC_ONE_LIFT_BASE_PCT=100 paced past 1 x live + 15 %: ${r.max_kb} KB over ${live_kb} KB live'
 }
