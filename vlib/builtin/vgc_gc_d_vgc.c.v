@@ -3121,11 +3121,88 @@ pub fn vgc_cm_verify_watch(p voidptr) {
 fn vgc_quiet_epoch_tick() {
 	if vgc_quiet_epoch_due() && vgc_perm_snapshot() {
 		vgc_perm_request = true
+		vgc_survivor_at = 0 // cx-core-code#392 K3: a quiet epoch replaces a survivor window
 		if vgc_gctrace >= 1 {
 			C.fprintf(C.stderr, c'[gc %llu] quiet epoch %u at %llu noted\n', vgc_heap.gc_cycle,
 				vgc_quiet_epochs_n, vgc_ll_at_epoch)
 		}
+		return
 	}
+	if vgc_minor_this_cycle {
+		return
+	}
+	// cx-core-code#392 K3: the survivor epoch (vgc_survivor_due's doc, vgc_d_vgc.c.v)
+	if vgc_survivor_at != 0 {
+		if vgc_heap.gc_cycle >= vgc_survivor_at {
+			vgc_survivor_at = 0
+			if !vgc_perm_epoch || vgc_perm_request {
+				return
+			}
+			kb := vgc_survivor_cand_bytes() / 1024
+			if kb != 0 && kb * 1024 <= vgc_perm_bytes / 4 {
+				vgc_perm_request = true
+				vgc_survivor_last_kb = kb
+				if vgc_gctrace >= 1 {
+					C.fprintf(C.stderr, c'[gc %llu] survivor epoch promote %llu KB of %llu KB permanent\n',
+						vgc_heap.gc_cycle, kb, vgc_perm_bytes / 1024)
+				}
+			} else {
+				vgc_perm_cand_drop()
+				if vgc_gctrace >= 1 {
+					C.fprintf(C.stderr, c'[gc %llu] survivor epoch dropped (%llu KB over budget of %llu KB permanent)\n',
+						vgc_heap.gc_cycle, kb, vgc_perm_bytes / 1024)
+				}
+			}
+		}
+		return
+	}
+	if vgc_survivor_due() && vgc_perm_snapshot() {
+		vgc_survivor_at = vgc_heap.gc_cycle + vgc_survivor_delay
+		vgc_survivor_epochs_n++
+		if vgc_gctrace >= 1 {
+			C.fprintf(C.stderr, c'[gc %llu] survivor epoch snapshot np=%llu KB rows=%llu KB\n',
+				vgc_heap.gc_cycle, (vgc_full_marked - vgc_perm_bytes) / 1024, vgc_survivor_rows_kb())
+		}
+	}
+}
+
+// vgc_survivor_cand_bytes (a full's mark closed): the bytes of the objects still marked, allocated
+// and candidates of the epoch, not yet permanent (cx-core-code#392 K3)
+fn vgc_survivor_cand_bytes() u64 {
+	mut total := u64(0)
+	for i in 0 .. vgc_heap.nspans {
+		span := unsafe { vgc_heap.allspans[i] }
+		if span == unsafe { nil } || !span.in_use || span.perm_cand == unsafe { nil }
+			|| span.mark_bits == unsafe { nil } || span.alloc_bits == unsafe { nil } {
+			continue
+		}
+		nb := (span.nelems + 7) / 8
+		mut c := u64(0)
+		for b in 0 .. nb {
+			mut v := unsafe { span.mark_bits[b] & span.perm_cand[b] & span.alloc_bits[b] }
+			if span.perm_bits != unsafe { nil } {
+				v &= ~unsafe { span.perm_bits[b] } // already permanent
+			}
+			for v != 0 {
+				c++
+				v &= v - 1
+			}
+		}
+		total += c * u64(span.elem_size)
+	}
+	return total
+}
+
+// vgc_survivor_rows_kb: the candidate rows' resident bytes (the spans that took a row)
+fn vgc_survivor_rows_kb() u64 {
+	mut total := u64(0)
+	for i in 0 .. vgc_heap.nspans {
+		span := unsafe { vgc_heap.allspans[i] }
+		if span != unsafe { nil } && span.perm_cand != unsafe { nil } {
+			total += ((u64(span.nelems) + 7) / 8 + 7) & ~u64(7)
+		}
+	}
+	return total / 1024
 }
 
 fn vgc_cm_verify(self_idx int) {

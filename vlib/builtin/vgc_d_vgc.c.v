@@ -1541,7 +1541,9 @@ fn vgc_one_lift_pct_at(marked u64) u64 {
 		return vgc_one_lift_pct
 	}
 	// cx-core-code#368 P7 (C5): under a load-quiet epoch the ramp starts at vgc_one_lift_quiet_pct
-	base := if vgc_quiet_epochs_n > 0 && vgc_one_lift_quiet_pct < vgc_one_lift_pct {
+	// (cx-core-code#392 K3: or a survivor epoch that promoted)
+	base := if (vgc_quiet_epochs_n > 0 || vgc_survivor_last_kb > 0)
+		&& vgc_one_lift_quiet_pct < vgc_one_lift_pct {
 		vgc_one_lift_quiet_pct
 	} else {
 		u64(100)
@@ -1612,6 +1614,85 @@ fn vgc_quiet_epoch_due() bool {
 	vgc_ll_at_epoch = n
 	vgc_ll_still = 0
 	vgc_quiet_epochs_n++
+	return true
+}
+
+// https://github.com/cx-home/cx-core-code/issues/392 K3, the SURVIVOR epoch. After the start-up
+// epoch a small heap can hold a stable set born after it (the kit walker row: ~1.8 MB of the
+// 1.96 MB its drain traces every collection, the same with in-flight page data four times larger):
+// no noted count moves for it, so no quiet epoch takes it. When the non-permanent marked bytes
+// (the previous full's marked - the permanent set) have stood within 10 % for
+// vgc_survivor_window (16) fulls, at least vgc_survivor_min (1 MB), with marked under
+// vgc_survivor_max_marked (32 MB), the collector takes the epoch's snapshot at a full's mark
+// termination (the world stopped, as the quiet epoch) and decides vgc_survivor_delay (16)
+// collections LATER, at a full's mark termination: a candidate that died in between has left the
+// epoch (the sweep clears a swept candidate's bit, vgc_free a freed one's), so the candidates
+// still marked lived 16 collections; when their bytes are at most a quarter of the permanent
+// set's, the next stop promotes them (vgc_perm_request: the promotion cycle, stop-the-world, its
+// full mark traces every pointer the promoted objects hold), otherwise the snapshot is dropped.
+// At most vgc_survivor_epoch_max (1) a process, its own slot beside the quiet epochs (neither
+// takes the other's). One that promoted counts for the quiet lift (vgc_one_lift_pct_at). A vgc_set_permanent
+// call or a quiet epoch inside the window replaces the snapshot and ends the window (their epoch
+// promotes at the next stop, as before). VGC_SURVIVOR_EPOCH=0: none. The window's values are
+// byte counts in static storage, never in a collector frame.
+__global vgc_survivor_on = 1
+__global vgc_survivor_epochs_n = u32(0)
+__global vgc_survivor_epoch_max = u32(1)
+__global vgc_survivor_at = u64(0)
+__global vgc_survivor_np = [16]u64{}
+__global vgc_survivor_np_n = u32(0)
+__global vgc_survivor_np_i = u32(0)
+__global vgc_survivor_last_kb = u64(0)
+const vgc_survivor_window = u32(16)
+const vgc_survivor_delay = u64(16)
+const vgc_survivor_min = u64(1) << 20
+const vgc_survivor_max_marked = u64(32) << 20
+
+// vgc_survivor_epochs answers the survivor epochs taken (a snapshot taken counts); 
+// vgc_survivor_promoted_kb the bytes the last decision promoted (0: dropped or none yet).
+pub fn vgc_survivor_epochs() u32 {
+	return vgc_survivor_epochs_n
+}
+
+pub fn vgc_survivor_promoted_kb() u64 {
+	return vgc_survivor_last_kb
+}
+
+// vgc_survivor_due (a full's mark termination, the world stopped): the snapshot's rule above
+fn vgc_survivor_due() bool {
+	if vgc_survivor_on == 0 || vgc_survivor_epochs_n >= vgc_survivor_epoch_max
+		|| vgc_perm_mode == 0 || vgc_perm_on == 0 || vgc_perm_request || vgc_perm_epoch
+		|| vgc_survivor_at != 0 {
+		return false
+	}
+	marked := vgc_full_marked
+	if marked == 0 || marked >= vgc_survivor_max_marked {
+		vgc_survivor_np_n = 0
+		return false
+	}
+	np := if marked > vgc_perm_bytes { marked - vgc_perm_bytes } else { u64(0) }
+	vgc_survivor_np[vgc_survivor_np_i] = np
+	vgc_survivor_np_i = (vgc_survivor_np_i + 1) % vgc_survivor_window
+	if vgc_survivor_np_n < vgc_survivor_window {
+		vgc_survivor_np_n++
+		return false
+	}
+	mut lo := u64(1) << 62
+	mut hi := u64(0)
+	for k in 0 .. int(vgc_survivor_window) {
+		v := vgc_survivor_np[k]
+		if v < lo {
+			lo = v
+		}
+		if v > hi {
+			hi = v
+		}
+	}
+	// (and the set could pass the decision's budget: a snapshot that cannot spends the slot)
+	if lo < vgc_survivor_min || hi * 10 > lo * 11 || lo > vgc_perm_bytes / 4 {
+		return false
+	}
+	vgc_survivor_np_n = 0
 	return true
 }
 
@@ -2215,6 +2296,7 @@ pub fn vgc_set_permanent() {
 	$if vgc_concurrent ? {
 		if vgc_perm_mode != 0 && vgc_perm_snapshot() {
 			vgc_perm_request = true
+			vgc_survivor_at = 0 // cx-core-code#392 K3: the caller's epoch replaces a survivor window
 		}
 	}
 }
@@ -2245,7 +2327,10 @@ fn vgc_perm_snapshot() bool {
 				continue
 			}
 			dst := unsafe { &u8(voidptr(usize(p) + off)) }
-			off += 136
+			// cx-core-code#392 K3: a row is the span's own bitmap length (8-byte
+			// aligned), not 136 B flat: a survivor epoch keeps the rows 16
+			// collections, and only the bytes written are resident
+			off += ((usize(span.nelems) + 7) / 8 + 7) & ~usize(7)
 			unsafe {
 				C.memcpy(dst, span.alloc_bits, (span.nelems + 7) / 8)
 				(&VGC_Span(span)).perm_cand = dst
@@ -3540,6 +3625,11 @@ pub fn vgc_init() {
 			vgc_one_lift_pct = u64(olp)
 			vgc_one_lift_flat = true
 		}
+	}
+	// cx-core-code#392 K3: VGC_SURVIVOR_EPOCH=0 takes no survivor epoch
+	se_env := C.getenv(c'VGC_SURVIVOR_EPOCH')
+	if se_env != unsafe { nil } && unsafe { se_env[0] } == `0` {
+		vgc_survivor_on = 0
 	}
 	qe_env := C.getenv(c'VGC_QUIET_EPOCH')
 	if qe_env != unsafe { nil } {
@@ -9885,6 +9975,17 @@ fn vgc_free(ptr voidptr) {
 		// initializing stores no barrier covers. The clear walk takes the bit
 		// away at the next cycle; the stale mark bit until then only keeps the
 		// slot out of that cycle's garbage, which the free already accounted.
+		// cx-core-code#392 K3: a freed candidate leaves the epoch (as a swept one
+		// does): its slot's next occupant, born after the snapshot, is never
+		// promoted (a survivor epoch's window is 16 collections, a freed slot
+		// may be handed out again inside it)
+		cand := span.perm_cand
+		if cand != unsafe { nil } {
+			unsafe {
+				_ = C.vgc_atomic_fetch_and_u8(&u8(voidptr(usize(cand) + usize(obj_idx >> 3))),
+					~mask)
+			}
+		}
 		if span.perm != 0 && span.perm_bits != unsafe { nil } {
 			unsafe {
 				_ = C.vgc_atomic_fetch_and_u8(&u8(voidptr(usize(span.perm_bits) +
