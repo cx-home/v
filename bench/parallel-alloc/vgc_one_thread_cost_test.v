@@ -159,14 +159,18 @@ fn test_a_costly_one_thread_mutator_is_not_held_to_the_quarter() {
 	bound_a := 2 * churn_mb / (live_bytes / (1024 * 1024)) + 8
 	bound_b := f64(parent.cycles) * 1.10 + 2
 	term_kb := u64(live_bytes / 4 / 1024)
-	bound_d := f64(churn_mb) / f64(2 * live_bytes / (1024 * 1024)) * 1.25 + 8
-	bound_e := u64(f64(2 * live_bytes / 1024) * 1.15)
+	// RULING (DISPATCHER, DECIDE-1) 08:12 ET 12-08 (1), cx-core-code#368 C2: under 32 MB marked the
+	// allowance is 1 x marked (GOGC=100), rising to 94-CARVE (b)'s 2 x at 64 MB; this 4 MB live set
+	// is under the ramp. VGC_ONE_LIFT_PCT=200 in VGC_ONE_COST_ENV reads the flat 2 x as before.
+	lift := if env.contains('VGC_ONE_LIFT_PCT=200') { 2 } else { 1 }
+	bound_d := f64(churn_mb) / f64(lift * live_bytes / (1024 * 1024)) * 1.25 + 8
+	bound_e := u64(f64(lift * live_bytes / 1024) * 1.15)
 	println('vgc_one_thread_cost: work 0 ${cheap.cycles} cycles (mean headroom ${cheap.mean_kb} KB, last quarter max ${cheap.tail_kb} KB, marked ${cheap.marked_m} MB); work ${parent_work} ${parent.cycles} cycles (mean ${parent.mean_kb} KB); work ${heavy_work} ${heavy.cycles} cycles (last quarter max ${heavy.tail_kb} KB) (bars: (a) work 0 <= ${bound_a} cycles; (b) work 0 <= ${bound_b:.1f}; (c) work ${heavy_work} last quarter <= ${2 * term_kb} KB; (d) work 0 <= ${bound_d:.1f} cycles; (e) work 0 max headroom ${cheap.max_kb} KB <= ${bound_e} KB)')
 	assert cheap.cycles <= bound_a, '(a) a mutator whose collections cost over a tenth of its time stayed at the quarter: ${cheap.cycles} cycles, mean headroom ${cheap.mean_kb} KB over a ${live_bytes / 1024} KB live set (bar ${bound_a})'
 	assert f64(cheap.cycles) <= bound_b, '(b) the cheaper mutator ran ${cheap.cycles} collections against its parent\'s ${parent.cycles} on the same live set'
 	assert heavy.tail_kb <= 2 * term_kb, '(c) a mutator whose collections are cheap left the quarter: ${heavy.tail_kb} KB (term ${term_kb} KB)'
-	assert f64(cheap.cycles) <= bound_d, '(d) an expensive one-thread mutator did not take the bounded carve allowance (GOGC=200, 2 x marked; RULING 94-CARVE (b)): ${cheap.cycles} cycles, mean headroom ${cheap.mean_kb} KB over a ${live_bytes / 1024} KB live set (bar ${bound_d:.1f})'
-	assert cheap.max_kb <= bound_e, '(e) the carve allowance is not bounded: a collection paced ${cheap.max_kb} KB of headroom over a ${live_bytes / 1024} KB live set (bar 2 x live + 15 %: ${bound_e} KB)'
+	assert f64(cheap.cycles) <= bound_d, '(d) an expensive one-thread mutator did not take the bounded carve allowance (${lift} x marked under 32 MB: RULING 94-CARVE (b) as amended 12-08 (1)): ${cheap.cycles} cycles, mean headroom ${cheap.mean_kb} KB over a ${live_bytes / 1024} KB live set (bar ${bound_d:.1f})'
+	assert cheap.max_kb <= bound_e, '(e) the carve allowance is not bounded: a collection paced ${cheap.max_kb} KB of headroom over a ${live_bytes / 1024} KB live set (bar ${lift} x live + 15 %: ${bound_e} KB)'
 }
 
 // (f): a lifted one-thread program over a small live set (under the small-live bound) paces
@@ -177,11 +181,13 @@ fn test_a_costly_one_thread_mutator_over_a_small_live_set_paces_to_twice_it() {
 	}
 	env := os.getenv('VGC_ONE_COST_ENV')
 	small := run_live(0, small_churn_mb, small_live_bytes, env)
-	bound_cycles := f64(small_churn_mb) / f64(2 * small_live_bytes / (1024 * 1024)) * 1.25 + 8
-	bound_kb := u64(f64(2 * small_live_bytes / 1024) * 1.15)
+	// 12-08 (1): 1 x marked under 32 MB (the flat 2 x with VGC_ONE_LIFT_PCT=200)
+	lift := if env.contains('VGC_ONE_LIFT_PCT=200') { 2 } else { 1 }
+	bound_cycles := f64(small_churn_mb) / f64(lift * small_live_bytes / (1024 * 1024)) * 1.25 + 8
+	bound_kb := u64(f64(lift * small_live_bytes / 1024) * 1.15)
 	println('vgc_one_thread_cost (f): work 0 over a ${small_live_bytes / 1024} KB live set ${small.cycles} cycles (mean headroom ${small.mean_kb} KB, max ${small.max_kb} KB, marked ${small.marked_m} MB); bars ${bound_cycles:.0f} cycles, ${bound_kb} KB')
 	assert small.marked_m < 2, 'the shape is not under the small-live bound: ${small.marked_m} MB marked'
-	assert small.max_kb <= bound_kb, '(f) a lifted one-thread mutator over a ${small_live_bytes / 1024} KB live set paced ${small.max_kb} KB of headroom (bar 2 x live + 15 %: ${bound_kb} KB)'
+	assert small.max_kb <= bound_kb, '(f) a lifted one-thread mutator over a ${small_live_bytes / 1024} KB live set paced ${small.max_kb} KB of headroom (bar ${lift} x live + 15 %: ${bound_kb} KB)'
 	assert f64(small.cycles) <= bound_cycles, '(f) a costly one-thread mutator over a small live set stayed at the quarter: ${small.cycles} cycles, mean headroom ${small.mean_kb} KB (bar ${bound_cycles:.0f})'
 }
 
