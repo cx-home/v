@@ -18,7 +18,11 @@
 // VGC_GCTRACE=2 perm line (the permanent objects re-scanned because of a
 // dirty mark), the maximum over the second half of the run's collections.
 // VGC_PERM_OBJ_DIRTY=0 keeps the whole-span selection on the same bit table:
-// the RED numbers below are read from it.
+// the RED numbers below are read from it. The counting arms run VGC_CM=0:
+// K1 narrows the stop-the-world cycle only, and the adaptive collector
+// (VGC_CM=2) sometimes runs every cycle of this program concurrently (85 of
+// 87 in one run), where both rules read nothing. The verifier arm runs the
+// adaptive collector and VGC_CM=1 as well.
 //
 // Run: ./v -gc e -cc cc test bench/parallel-alloc/vgc_perm_obj_dirty_test.v
 module main
@@ -91,10 +95,10 @@ fn test_free_slots_of_a_128_byte_class_select_no_permanent_object() {
 	defer {
 		os.rm(exe) or {}
 	}
-	k1 := run_slots(exe, 'HOLE=5')
+	k1 := run_slots(exe, 'VGC_CM=0 HOLE=5')
 	assert k1.out.contains('done size=128 '), k1.out#[-500..]
 	assert k1.steady <= 800, 'K1 re-scanned ${k1.steady} permanent objects a cycle (<= 800)'
-	old := run_slots(exe, 'HOLE=5 VGC_PERM_OBJ_DIRTY=0')
+	old := run_slots(exe, 'VGC_CM=0 HOLE=5 VGC_PERM_OBJ_DIRTY=0')
 	assert old.steady >= 60000, 'the whole-span rule read ${old.steady} (>= 60,000: the RED)'
 	println('128 B free slots: K1 ${k1.steady} / whole span ${old.steady}')
 }
@@ -107,10 +111,10 @@ fn test_free_slots_of_a_96_byte_class_select_at_most_a_neighbour() {
 	defer {
 		os.rm(exe) or {}
 	}
-	k1 := run_slots(exe, 'HOLE=5')
+	k1 := run_slots(exe, 'VGC_CM=0 HOLE=5')
 	assert k1.out.contains('done size=96 '), k1.out#[-500..]
 	assert k1.steady <= 9000, 'K1 re-scanned ${k1.steady} permanent objects a cycle (<= 9,000)'
-	old := run_slots(exe, 'HOLE=5 VGC_PERM_OBJ_DIRTY=0')
+	old := run_slots(exe, 'VGC_CM=0 HOLE=5 VGC_PERM_OBJ_DIRTY=0')
 	assert old.steady >= 28455, 'the whole-span rule read ${old.steady} (>= 28,455: the RED)'
 	println('96 B free slots: K1 ${k1.steady} / whole span ${old.steady}')
 }
@@ -124,11 +128,11 @@ fn test_500_stores_rescan_the_stored_objects_and_keep_their_referents() {
 	defer {
 		os.rm(exe) or {}
 	}
-	k1 := run(exe, 'STORES=500')
+	k1 := run(exe, 'VGC_CM=0 STORES=500')
 	assert k1.steady <= 1100, 'K1 re-scanned ${k1.steady} permanent objects a cycle (<= 1,100)'
 	held := k1.out.all_after(' held=').all_before(' ').int()
 	assert held >= 15000, 'the stored referents were not held: ${held}'
-	old := run(exe, 'STORES=500 VGC_PERM_OBJ_DIRTY=0')
+	old := run(exe, 'VGC_CM=0 STORES=500 VGC_PERM_OBJ_DIRTY=0')
 	assert old.steady >= 15000, 'the whole-span rule read ${old.steady} (>= 15,000: the RED)'
 	println('500 stores: K1 ${k1.steady} / whole span ${old.steady}, ${held} referents read back')
 }
