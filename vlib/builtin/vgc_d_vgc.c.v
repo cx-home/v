@@ -1531,6 +1531,12 @@ __global vgc_one_lift_pct = u64(200)
 // reads ~14 MB less (pcore368-w1's curve, issuecomment-7517447697). VGC_ONE_LIFT_PCT=<n> set in the
 // environment keeps the flat n % at every marked size (vgc_one_lift_flat: the A/B arm).
 __global vgc_one_lift_flat = false
+// RULING (DISPATCHER, DECIDE-1) 14:45 ET 12-08 (1), cx-core-code#368 / #392: the ramp's base under
+// vgc_one_lift_ramp_lo is 50 % of marked, before an epoch as after one (vgc_one_lift_quiet_pct):
+// with K1 (#392) the 50 % base puts the walker rows at Python's peak — kit 40.1 MB, trunk 42.3 MB
+// against Python's 41.3-41.9 (pcore368-w3, one binary x3, issuecomment-7528669440); 100 % read
+// trunk's pre-epoch peak 44.5. VGC_ONE_LIFT_BASE_PCT=<n> (100: the base before the ruling).
+__global vgc_one_lift_base_pct = u64(50)
 const vgc_one_lift_ramp_lo = u64(32) << 20
 const vgc_one_lift_ramp_hi = u64(64) << 20
 
@@ -1541,12 +1547,15 @@ fn vgc_one_lift_pct_at(marked u64) u64 {
 		return vgc_one_lift_pct
 	}
 	// cx-core-code#368 P7 (C5): under a load-quiet epoch the ramp starts at vgc_one_lift_quiet_pct
-	// (cx-core-code#392 K3: or a survivor epoch that promoted)
-	base := if (vgc_quiet_epochs_n > 0 || vgc_survivor_last_kb > 0)
-		&& vgc_one_lift_quiet_pct < vgc_one_lift_pct {
-		vgc_one_lift_quiet_pct
+	// (cx-core-code#392 K3: or a survivor epoch that promoted); before one at vgc_one_lift_base_pct
+	mut base := if vgc_one_lift_base_pct < vgc_one_lift_pct {
+		vgc_one_lift_base_pct
 	} else {
-		u64(100)
+		vgc_one_lift_pct
+	}
+	if (vgc_quiet_epochs_n > 0 || vgc_survivor_last_kb > 0)
+		&& vgc_one_lift_quiet_pct < vgc_one_lift_pct {
+		base = vgc_one_lift_quiet_pct
 	}
 	if marked <= vgc_one_lift_ramp_lo {
 		return base
@@ -1576,8 +1585,9 @@ __global vgc_quiet_epoch_min = u64(64)
 // measure/pcore368-w2/p7C-c.txt)
 __global vgc_quiet_epoch_cycles = u32(2)
 // under a load-quiet epoch a collection traces little more than the program's own data, so the
-// small-heap lift is vgc_one_lift_quiet_pct of marked under the ramp (VGC_ONE_LIFT_QUIET_PCT=<n>)
-__global vgc_one_lift_quiet_pct = u64(75)
+// small-heap lift is vgc_one_lift_quiet_pct of marked under the ramp (VGC_ONE_LIFT_QUIET_PCT=<n>);
+// 50, as the base before the epoch (RULING 14:45 ET 12-08 (1), vgc_one_lift_base_pct; was 75)
+__global vgc_one_lift_quiet_pct = u64(50)
 
 // vgc_note_long_lived counts one long-lived object built after the start-up epoch (see above).
 @[markused]
@@ -3653,6 +3663,10 @@ pub fn vgc_init() {
 	qc_env := C.getenv(c'VGC_QUIET_EPOCH_CYCLES')
 	if qc_env != unsafe { nil } && C.atoll(qc_env) > 0 {
 		vgc_quiet_epoch_cycles = u32(C.atoll(qc_env))
+	}
+	ob_env := C.getenv(c'VGC_ONE_LIFT_BASE_PCT')
+	if ob_env != unsafe { nil } && C.atoll(ob_env) > 0 {
+		vgc_one_lift_base_pct = u64(C.atoll(ob_env))
 	}
 	oq_env := C.getenv(c'VGC_ONE_LIFT_QUIET_PCT')
 	if oq_env != unsafe { nil } && C.atoll(oq_env) > 0 {
