@@ -181,13 +181,20 @@ fn test_a_costly_one_thread_mutator_over_a_small_live_set_paces_to_twice_it() {
 	}
 	env := os.getenv('VGC_ONE_COST_ENV')
 	small := run_live(0, small_churn_mb, small_live_bytes, env)
-	// 12-08 (1): 1 x marked under 32 MB (the flat 2 x with VGC_ONE_LIFT_PCT=200)
+	// 12-08 (1): 1 x marked under 32 MB (the flat 2 x with VGC_ONE_LIFT_PCT=200); the allowance's
+	// low clamp is unchanged — half the floor, 2 MB, under the small-live bound (vgc_one_lift_lo,
+	// cx-examples#249) — so over this 1 MB live set the allowance is max(lift x live, 2 MB) = 2 MB,
+	// the bar this row has read since cx-examples#249
 	lift := if env.contains('VGC_ONE_LIFT_PCT=200') { 2 } else { 1 }
-	bound_cycles := f64(small_churn_mb) / f64(lift * small_live_bytes / (1024 * 1024)) * 1.25 + 8
-	bound_kb := u64(f64(lift * small_live_bytes / 1024) * 1.15)
+	mut allow_kb := lift * small_live_bytes / 1024
+	if allow_kb < 2048 {
+		allow_kb = 2048
+	}
+	bound_cycles := f64(small_churn_mb) / (f64(allow_kb) / 1024.0) * 1.25 + 8
+	bound_kb := u64(f64(allow_kb) * 1.15)
 	println('vgc_one_thread_cost (f): work 0 over a ${small_live_bytes / 1024} KB live set ${small.cycles} cycles (mean headroom ${small.mean_kb} KB, max ${small.max_kb} KB, marked ${small.marked_m} MB); bars ${bound_cycles:.0f} cycles, ${bound_kb} KB')
 	assert small.marked_m < 2, 'the shape is not under the small-live bound: ${small.marked_m} MB marked'
-	assert small.max_kb <= bound_kb, '(f) a lifted one-thread mutator over a ${small_live_bytes / 1024} KB live set paced ${small.max_kb} KB of headroom (bar ${lift} x live + 15 %: ${bound_kb} KB)'
+	assert small.max_kb <= bound_kb, '(f) a lifted one-thread mutator over a ${small_live_bytes / 1024} KB live set paced ${small.max_kb} KB of headroom (bar max(${lift} x live, 2 MB) + 15 %: ${bound_kb} KB)'
 	assert f64(small.cycles) <= bound_cycles, '(f) a costly one-thread mutator over a small live set stayed at the quarter: ${small.cycles} cycles, mean headroom ${small.mean_kb} KB (bar ${bound_cycles:.0f})'
 }
 
