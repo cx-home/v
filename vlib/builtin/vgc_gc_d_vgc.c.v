@@ -123,17 +123,33 @@ __global vgc_mtr_defer = [2]u64{}
 // phase the collector is in for them: 0 none, 1 the permanent re-scan, 2 the drain
 __global vgc_mtr_ptr = [256]u64{}
 __global vgc_mtr_ph = 0
+// The counts are never left where a root scan reads them: a process's
+// instruction and cycle counts (4-5 G a few seconds in) fall inside the
+// heap's address range, so the rusage record is written into an os-allocated
+// block no scan reads (not a stack buffer: -d vgc_cm_verify's re-mark read
+// its stale words as pointers and reported misses — 10 of 100 runs of
+// permanent/obj_dirty.v), and a stamp carries bit 63 (vgc_instr_tag), which
+// no heap address has; the differences the trace prints cancel it.
+const vgc_instr_tag = u64(1) << 63
+
+__global vgc_instr_buf = &u64(unsafe { nil })
+
 @[noinline]
 fn vgc_instr_now() u64 {
 	if vgc_gctrace < 2 {
-		return 0
+		return vgc_instr_tag
 	}
 	$if macos {
-		mut ri := [64]u64{}
-		C.proc_pid_rusage(C.getpid(), 4, voidptr(&ri[0]))
-		return ri[31]
+		if vgc_instr_buf == unsafe { nil } {
+			vgc_instr_buf = unsafe { &u64(C.vgc_os_alloc(512)) }
+			if vgc_instr_buf == unsafe { nil } {
+				return vgc_instr_tag
+			}
+		}
+		C.proc_pid_rusage(C.getpid(), 4, voidptr(vgc_instr_buf))
+		return unsafe { vgc_instr_buf[31] } | vgc_instr_tag
 	} $else {
-		return 0
+		return vgc_instr_tag
 	}
 }
 
