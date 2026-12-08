@@ -535,7 +535,8 @@ fn vgc_gc_start() {
 			|| vgc_perm_request) {
 			vgc_perm_promote()
 		} else {
-			if vgc_perm_on != 0 && !vgc_minor_this_cycle && vgc_perm_defer_n != 0 {
+			if vgc_perm_on != 0 && !vgc_minor_this_cycle
+				&& (vgc_perm_defer_n != 0 || vgc_perm_named_n != 0) {
 				vgc_perm_deferred_pass() // cx-home/v#115
 			}
 			vgc_quiet_epoch_tick() // cx-core-code#368 P7 (C5)
@@ -1330,6 +1331,12 @@ fn vgc_rescan_dirty_spans(term bool) {
 	vgc_cm_rescan_spans = spans
 	vgc_cm_rescan_objs = objs
 	vgc_perm_young_objs = young
+	if vgc_perm_named_n != 0 {
+		// cx-core-code#392 K2: every named permanent whole, dirty or not, before
+		// the drain (on the stop's own thread, slot 0's work buffer, as the
+		// serial re-scan and the root scan shade)
+		vgc_perm_named_scan(0)
+	}
 }
 
 // One thread's share of the re-scan (vgc_rescan_dirty_spans): it claims
@@ -1893,6 +1900,8 @@ const vgc_perm_sel_max = u32(vgc_perm_sel_bytes * 8)
 fn vgc_perm_obj_dirty_init() {
 	e := C.getenv(c'VGC_PERM_OBJ_DIRTY')
 	vgc_perm_obj_dirty = if e != unsafe { nil } && unsafe { e[0] } == `0` { 0 } else { 1 }
+	en := C.getenv(c'VGC_PERM_NAMED')
+	vgc_perm_named_on = if en != unsafe { nil } && unsafe { en[0] } == `0` { 0 } else { 1 }
 }
 
 // vgc_rescan_perm_span_sel (cx-core-code#392 K1): a permanent span at a plain
@@ -2297,6 +2306,8 @@ __global vgc_perm_excluded = u64(0)
 // young (vgc_set_permanent's doc).
 __global vgc_perm_defer = &usize(unsafe { nil })
 __global vgc_perm_defer_named = &u8(unsafe { nil })
+// cx-core-code#392 K2: the consecutive deferred passes each entry was named at
+__global vgc_perm_defer_age = &u8(unsafe { nil })
 __global vgc_perm_defer_n = u64(0)
 __global vgc_perm_defer_cap = u64(0)
 __global vgc_perm_defer_promoted = u64(0)
@@ -2317,26 +2328,34 @@ fn vgc_perm_defer_add(obj usize) {
 		ncap := if vgc_perm_defer_cap == 0 { u64(512) } else { vgc_perm_defer_cap * 2 }
 		na := C.vgc_os_alloc(usize(ncap) * sizeof(usize))
 		nf := C.vgc_os_alloc(usize(ncap))
-		if na == unsafe { nil } || nf == unsafe { nil } {
+		ng := C.vgc_os_alloc(usize(ncap))
+		if na == unsafe { nil } || nf == unsafe { nil } || ng == unsafe { nil } {
 			if na != unsafe { nil } {
 				C.vgc_os_free(na, usize(ncap) * sizeof(usize))
 			}
 			if nf != unsafe { nil } {
 				C.vgc_os_free(nf, usize(ncap))
 			}
+			if ng != unsafe { nil } {
+				C.vgc_os_free(ng, usize(ncap))
+			}
 			return
 		}
 		if vgc_perm_defer != unsafe { nil } {
 			unsafe { C.memcpy(na, vgc_perm_defer, usize(vgc_perm_defer_n) * sizeof(usize)) }
+			unsafe { C.memcpy(ng, vgc_perm_defer_age, usize(vgc_perm_defer_n)) }
 			C.vgc_os_free(voidptr(vgc_perm_defer), usize(vgc_perm_defer_cap) * sizeof(usize))
 			C.vgc_os_free(voidptr(vgc_perm_defer_named), usize(vgc_perm_defer_cap))
+			C.vgc_os_free(voidptr(vgc_perm_defer_age), usize(vgc_perm_defer_cap))
 		}
 		vgc_perm_defer = unsafe { &usize(na) }
 		vgc_perm_defer_named = unsafe { &u8(nf) }
+		vgc_perm_defer_age = unsafe { &u8(ng) }
 		vgc_perm_defer_cap = ncap
 	}
 	unsafe {
 		vgc_perm_defer[vgc_perm_defer_n] = obj
+		vgc_perm_defer_age[vgc_perm_defer_n] = 0
 	}
 	vgc_perm_defer_n++
 }
@@ -2354,15 +2373,18 @@ fn vgc_perm_defer_sort() {
 	for gap >= 1 {
 		for i in gap .. n {
 			v := unsafe { vgc_perm_defer[i] }
+			va := unsafe { vgc_perm_defer_age[i] }
 			mut j := i
 			for j >= gap && unsafe { vgc_perm_defer[j - gap] } > v {
 				unsafe {
 					vgc_perm_defer[j] = vgc_perm_defer[j - gap]
+					vgc_perm_defer_age[j] = vgc_perm_defer_age[j - gap]
 				}
 				j -= gap
 			}
 			unsafe {
 				vgc_perm_defer[j] = v
+				vgc_perm_defer_age[j] = va
 			}
 		}
 		gap /= 3
@@ -2372,8 +2394,13 @@ fn vgc_perm_defer_sort() {
 		if unsafe { vgc_perm_defer[i] != vgc_perm_defer[k - 1] } {
 			unsafe {
 				vgc_perm_defer[k] = vgc_perm_defer[i]
+				vgc_perm_defer_age[k] = vgc_perm_defer_age[i]
 			}
 			k++
+		} else if unsafe { vgc_perm_defer_age[i] > vgc_perm_defer_age[k - 1] } {
+			unsafe {
+				vgc_perm_defer_age[k - 1] = vgc_perm_defer_age[i]
+			}
 		}
 	}
 	vgc_perm_defer_n = u64(k)
@@ -2394,6 +2421,9 @@ fn vgc_perm_defer_flag(a usize) u64 {
 		return 0
 	}
 	obj := span.base + usize(idx) * usize(span.elem_size)
+	if vgc_perm_named_n != 0 {
+		vgc_perm_named_flag_one(obj)
+	}
 	mut lo := 0
 	mut hi := int(vgc_perm_defer_n)
 	for lo < hi {
@@ -2419,13 +2449,20 @@ fn vgc_perm_defer_flag(a usize) u64 {
 fn vgc_perm_deferred_pass() {
 	$if vgc_concurrent ? {
 		n := int(vgc_perm_defer_n)
-		if n == 0 {
+		if n == 0 && vgc_perm_named_n == 0 {
 			return
 		}
-		unsafe { C.memset(vgc_perm_defer_named, 0, usize(n)) }
+		if n != 0 {
+			unsafe { C.memset(vgc_perm_defer_named, 0, usize(n)) }
+		}
+		if vgc_perm_named_n != 0 {
+			unsafe { C.memset(vgc_perm_named_flag, 0, usize(vgc_perm_named_n)) }
+		}
 		vgc_perm_stack_mode = 1
 		vgc_stack_refs_walk(false)
 		vgc_perm_stack_mode = 0
+		vgc_perm_named_pass() // cx-core-code#392 K2: an entry no word names leaves
+		named_cap := vgc_perm_bytes / 8
 		mut lo := vgc_perm_lo
 		mut hi := vgc_perm_hi
 		mut widened := false
@@ -2449,20 +2486,37 @@ fn vgc_perm_deferred_pass() {
 			if span.perm_bits != unsafe { nil } && (unsafe { span.perm_bits[idx >> 3] } & m) != 0 {
 				continue // a later promotion took it
 			}
+			mut named := false
 			if unsafe { vgc_perm_defer_named[i] } != 0 {
-				unsafe {
-					vgc_perm_defer[keep] = obj
+				// cx-core-code#392 K2: named at 8 consecutive passes, it becomes a
+				// NAMED PERMANENT (the list's bytes at most 1/8 of the permanent
+				// set's); otherwise it stays deferred, as before
+				age := unsafe { vgc_perm_defer_age[i] }
+				if age < 255 {
+					unsafe {
+						vgc_perm_defer_age[i] = age + 1
+					}
 				}
-				keep++
-				vgc_mtr_defer[0]++ // cx-core-code#392 M0
-				vgc_mtr_defer[1] += u64(span.elem_size)
-				continue
+				if vgc_perm_named_on == 0 || age + 1 < vgc_perm_named_after
+					|| vgc_perm_named_bytes + u64(span.elem_size) > named_cap
+					|| !vgc_perm_named_room() {
+					unsafe {
+						vgc_perm_defer[keep] = obj
+						vgc_perm_defer_age[keep] = vgc_perm_defer_age[i]
+					}
+					keep++
+					vgc_mtr_defer[0]++ // cx-core-code#392 M0
+					vgc_mtr_defer[1] += u64(span.elem_size)
+					continue
+				}
+				named = true
 			}
 			if span.perm_bits == unsafe { nil } {
 				pb := vgc_perm_bits_alloc()
 				if pb == unsafe { nil } {
 					unsafe {
 						vgc_perm_defer[keep] = obj
+						vgc_perm_defer_age[keep] = vgc_perm_defer_age[i]
 					}
 					keep++
 					continue
@@ -2485,6 +2539,9 @@ fn vgc_perm_deferred_pass() {
 			}
 			vgc_perm_bytes += u64(span.elem_size)
 			vgc_perm_defer_promoted++
+			if named {
+				vgc_perm_named_add(obj, u64(span.elem_size))
+			}
 			end := span.base + usize(span.npages) * vgc_page_size
 			if lo == 0 || span.base < lo {
 				lo = span.base
@@ -2511,6 +2568,192 @@ pub fn vgc_perm_deferred_len() u64 {
 
 pub fn vgc_perm_deferred_promoted() u64 {
 	return vgc_perm_defer_promoted
+}
+
+// cx-core-code#392 K2: NAMED PERMANENT. A deferred candidate (cx-home/v#115)
+// that a stack, register or spill word still names at vgc_perm_named_after (8)
+// consecutive deferred passes is the run's root object held by a frame for
+// good (cx's table, a loaded array's buffer): left young, every permanent
+// object pointing at it stays a young_bits holder and is re-scanned whole every
+// cycle (the kit walker row: 36,309 heap words name three such objects, 6.4 k
+// holders, 2 MB a cycle), and the drain traces it every cycle. It is promoted
+// (its permanent bit set, so a pointer to it makes no holder and the drain
+// stops at it) and goes on this list, which every stop that runs the permanent
+// re-scan (stop-the-world, minor, the concurrent cycle's first stop and its
+// termination) scans whole, dirty or not, before the drain, for as long as a
+// word names it. Sound by v#113's own premise: the stores no barrier sees are
+// an object's initialising ones, and an object still being initialised is
+// named by its builder's frame at every stop; while named it is scanned whole
+// at every stop, which shades whatever those stores wrote (today the mark
+// traced it whole every cycle: the same guarantee). At the first deferred pass
+// no word names it, it leaves the list and its span is dirtied once (the next
+// stop takes its young bits, as the deferred promotion does); from then on
+// every store into it takes the barrier. An entry also leaves when its object
+// is no longer allocated or has lost its permanent bit (vgc_free clears it:
+// the scan and the pass test both bits, so a freed or reused slot is never
+// scanned as the entry). Cost: a named permanent that dies is never swept —
+// bounded by the cap (the list's bytes at most 1/8 of the permanent set's;
+// past it an entry stays deferred, as before). The list lives outside the
+// heap (vgc_os_alloc): no scan reads it. VGC_PERM_NAMED=0: the deferral as
+// before.
+__global vgc_perm_named_on = 1
+const vgc_perm_named_after = u8(8)
+__global vgc_perm_named_list = &usize(unsafe { nil })
+__global vgc_perm_named_flag = &u8(unsafe { nil })
+__global vgc_perm_named_n = u64(0)
+__global vgc_perm_named_cap = u64(0)
+__global vgc_perm_named_bytes = u64(0)
+__global vgc_perm_named_total = u64(0)
+
+// vgc_perm_named_room (STW) makes room for one more entry
+fn vgc_perm_named_room() bool {
+	if vgc_perm_named_n < vgc_perm_named_cap {
+		return true
+	}
+	ncap := if vgc_perm_named_cap == 0 { u64(64) } else { vgc_perm_named_cap * 2 }
+	na := C.vgc_os_alloc(usize(ncap) * sizeof(usize))
+	nf := C.vgc_os_alloc(usize(ncap))
+	if na == unsafe { nil } || nf == unsafe { nil } {
+		if na != unsafe { nil } {
+			C.vgc_os_free(na, usize(ncap) * sizeof(usize))
+		}
+		if nf != unsafe { nil } {
+			C.vgc_os_free(nf, usize(ncap))
+		}
+		return false
+	}
+	if vgc_perm_named_list != unsafe { nil } {
+		unsafe { C.memcpy(na, vgc_perm_named_list, usize(vgc_perm_named_n) * sizeof(usize)) }
+		C.vgc_os_free(voidptr(vgc_perm_named_list), usize(vgc_perm_named_cap) * sizeof(usize))
+		C.vgc_os_free(voidptr(vgc_perm_named_flag), usize(vgc_perm_named_cap))
+	}
+	vgc_perm_named_list = unsafe { &usize(na) }
+	vgc_perm_named_flag = unsafe { &u8(nf) }
+	vgc_perm_named_cap = ncap
+	return true
+}
+
+// vgc_perm_named_add (STW, the deferred pass; vgc_perm_named_room said yes)
+// inserts obj in address order
+fn vgc_perm_named_add(obj usize, size u64) {
+	mut j := int(vgc_perm_named_n)
+	for j > 0 && unsafe { vgc_perm_named_list[j - 1] } > obj {
+		unsafe {
+			vgc_perm_named_list[j] = vgc_perm_named_list[j - 1]
+		}
+		j--
+	}
+	unsafe {
+		vgc_perm_named_list[j] = obj
+	}
+	vgc_perm_named_n++
+	vgc_perm_named_bytes += size
+	vgc_perm_named_total++
+}
+
+// vgc_perm_named_flag_one (the deferred pass's stack walk): the entry obj is,
+// if any, is named
+fn vgc_perm_named_flag_one(obj usize) {
+	mut lo := 0
+	mut hi := int(vgc_perm_named_n)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		v := unsafe { vgc_perm_named_list[mid] }
+		if v == obj {
+			unsafe {
+				vgc_perm_named_flag[mid] = 1
+			}
+			return
+		}
+		if v < obj {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+}
+
+// vgc_perm_named_obj: the entry's span and size when it is still an allocated
+// permanent object, else nil
+fn vgc_perm_named_obj(obj usize) &VGC_Span {
+	span := vgc_find_span(voidptr(obj))
+	if span == unsafe { nil } || !span.in_use || span.elem_size == 0 || obj < span.base
+		|| span.alloc_bits == unsafe { nil } || span.perm_bits == unsafe { nil } || span.perm == 0 {
+		return unsafe { nil }
+	}
+	idx := u32((obj - span.base) / usize(span.elem_size))
+	if idx >= span.nelems || span.base + usize(idx) * usize(span.elem_size) != obj {
+		return unsafe { nil }
+	}
+	m := u8(1) << (idx & 7)
+	if (unsafe { span.alloc_bits[idx >> 3] } & m) == 0
+		|| (unsafe { span.perm_bits[idx >> 3] } & m) == 0 {
+		return unsafe { nil }
+	}
+	return span
+}
+
+// vgc_perm_named_scan (a stop, before the drain): each entry whole
+fn vgc_perm_named_scan(w int) {
+	$if vgc_perm_named_noscan ? {
+		// TEETH KNOB (testing only): no whole scan of the named permanents. The
+		// test's no-barrier stores into a named buffer must then be lost.
+		return
+	}
+	for i in 0 .. int(vgc_perm_named_n) {
+		obj := unsafe { vgc_perm_named_list[i] }
+		span := vgc_perm_named_obj(obj)
+		if span == unsafe { nil } {
+			continue // freed or reused: the next pass drops the entry
+		}
+		_ = vgc_scan_perm_obj(obj, obj + usize(span.elem_size), w)
+	}
+}
+
+// vgc_perm_named_pass (the deferred pass, after its stack walk): an entry no
+// word names leaves (its span dirtied once), a dead or freed one leaves
+fn vgc_perm_named_pass() {
+	mut keep := 0
+	mut bytes := u64(0)
+	for i in 0 .. int(vgc_perm_named_n) {
+		obj := unsafe { vgc_perm_named_list[i] }
+		span := vgc_perm_named_obj(obj)
+		if span == unsafe { nil } {
+			continue
+		}
+		if unsafe { vgc_perm_named_flag[i] } == 0 {
+			unsafe { C.vgc_atomic_store_u32(&(&VGC_Span(span)).dirty, 1) }
+			continue
+		}
+		unsafe {
+			vgc_perm_named_list[keep] = obj
+		}
+		keep++
+		bytes += u64(span.elem_size)
+	}
+	vgc_perm_named_n = u64(keep)
+	vgc_perm_named_bytes = bytes
+}
+
+// vgc_perm_named_len / vgc_perm_named_kb / vgc_perm_named_promoted: the
+// list's length and bytes after the last pass, the entries it took in all
+// (cx-core-code#392 K2)
+pub fn vgc_perm_named_len() u64 {
+	return vgc_perm_named_n
+}
+
+pub fn vgc_perm_named_kb() u64 {
+	return vgc_perm_named_bytes / 1024
+}
+
+pub fn vgc_perm_named_promoted() u64 {
+	return vgc_perm_named_total
+}
+
+// vgc_perm_young_objs_last: the permanent objects the last re-scan found
+// holding a pointer to a non-permanent object (the young_bits holders)
+pub fn vgc_perm_young_objs_last() u64 {
+	return vgc_perm_young_objs
 }
 
 // vgc_perm_exclude_one clears the permanent bit of the object a holds, if a
@@ -3097,7 +3340,7 @@ fn vgc_gc_start_concurrent() {
 		}
 	}
 	vgc_cm_drain()
-	if vgc_perm_on != 0 && vgc_perm_defer_n != 0 {
+	if vgc_perm_on != 0 && (vgc_perm_defer_n != 0 || vgc_perm_named_n != 0) {
 		vgc_perm_deferred_pass() // cx-home/v#115: the mark is closed, under stop 2
 	}
 	vgc_quiet_epoch_tick() // cx-core-code#368 P7 (C5), under stop 2
@@ -3310,11 +3553,11 @@ fn vgc_gctrace_emit() {
 				vgc_mtr_rs[w * 8 + k] = 0
 			}
 		}
-		C.dprintf(2, c'[gc %llu] drain objs=%llu KB=%llu perm_objs=%llu perm_KB=%llu large_objs=%llu large_KB=%llu rescan_dirt_objs=%llu rescan_dirt_KB=%llu rescan_yb_objs=%llu rescan_yb_KB=%llu defer_named=%llu defer_named_KB=%llu\n',
+		C.dprintf(2, c'[gc %llu] drain objs=%llu KB=%llu perm_objs=%llu perm_KB=%llu large_objs=%llu large_KB=%llu rescan_dirt_objs=%llu rescan_dirt_KB=%llu rescan_yb_objs=%llu rescan_yb_KB=%llu defer_named=%llu defer_named_KB=%llu named_perm=%llu named_perm_KB=%llu\n',
 			voidptr(u64(vgc_heap.gc_cycle)), voidptr(vgc_mtr[0]), voidptr(vgc_mtr[1] / 1024), voidptr(vgc_mtr[2]),
 			voidptr(vgc_mtr[3] / 1024), voidptr(vgc_mtr[4]), voidptr(vgc_mtr[5] / 1024), voidptr(rs[0]),
 			voidptr(rs[1] / 1024), voidptr(rs[2]), voidptr(rs[3] / 1024), voidptr(vgc_mtr_defer[0]),
-			voidptr(vgc_mtr_defer[1] / 1024))
+			voidptr(vgc_mtr_defer[1] / 1024), voidptr(vgc_perm_named_n), voidptr(vgc_perm_named_bytes / 1024))
 		vgc_mtr_defer[0] = 0
 		vgc_mtr_defer[1] = 0
 		mut pt := [6]u64{}
