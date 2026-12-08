@@ -177,7 +177,7 @@ fn C.vgc_addr_to_arena(addr usize) int
 
 const vgc_page_shift = 13 // cgen's inline gate carries it as VGC_WB_PAGE_SHIFT (vgc_wb_card_test.v)
 // cx-home/v#56 lever 10: the cards of one 64 MB chunk (VGC_ADDR_SHIFT - vgc_page_shift; VGC_CHUNK_CARDS in vgc_platform.h, VGC_WB_CHUNK_MASK + 1 in cgen's gate)
-const vgc_chunk_cards_n = usize(1) << (26 - vgc_page_shift)
+const vgc_chunk_cards_n = usize(1) << (26 - 6 - 3)
 const vgc_page_size = 8192
 const vgc_max_small_size = u32(32768) // objects > this are "large"
 const vgc_num_classes = 68
