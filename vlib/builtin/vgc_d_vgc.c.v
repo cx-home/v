@@ -1540,10 +1540,16 @@ fn vgc_one_lift_pct_at(marked u64) u64 {
 	if vgc_one_lift_flat || vgc_one_lift_pct <= 100 || marked >= vgc_one_lift_ramp_hi {
 		return vgc_one_lift_pct
 	}
-	if marked <= vgc_one_lift_ramp_lo {
-		return 100
+	// cx-core-code#368 P7 (C5): under a load-quiet epoch the ramp starts at vgc_one_lift_quiet_pct
+	base := if vgc_quiet_epochs_n > 0 && vgc_one_lift_quiet_pct < vgc_one_lift_pct {
+		vgc_one_lift_quiet_pct
+	} else {
+		u64(100)
 	}
-	return 100 + (vgc_one_lift_pct - 100) * (marked - vgc_one_lift_ramp_lo) / (vgc_one_lift_ramp_hi - vgc_one_lift_ramp_lo)
+	if marked <= vgc_one_lift_ramp_lo {
+		return base
+	}
+	return base + (vgc_one_lift_pct - base) * (marked - vgc_one_lift_ramp_lo) / (vgc_one_lift_ramp_hi - vgc_one_lift_ramp_lo)
 }
 
 // https://github.com/cx-home/cx-core-code/issues/368 P7 (C5), the LOAD-QUIET epoch. An embedder notes
@@ -1576,6 +1582,33 @@ pub fn vgc_note_long_lived() {
 // vgc_quiet_epochs answers the load-quiet epochs taken so far.
 pub fn vgc_quiet_epochs() u32 {
 	return vgc_quiet_epochs_n
+}
+
+// vgc_quiet_epoch_due is the load-quiet epoch's rule, read once a collection at its mark
+// termination (the world stopped): the noted count has risen by vgc_quiet_epoch_min since the last
+// epoch and stood still for vgc_quiet_epoch_cycles collections, no epoch is pending, and the
+// process has epochs left.
+fn vgc_quiet_epoch_due() bool {
+	if vgc_quiet_epochs_n >= vgc_quiet_epoch_max || vgc_perm_mode == 0 || vgc_perm_request {
+		return false
+	}
+	n := C.vgc_atomic_load_u64(&vgc_ll_count)
+	if n != vgc_ll_seen {
+		vgc_ll_seen = n
+		vgc_ll_still = 0
+		return false
+	}
+	if n - vgc_ll_at_epoch < vgc_quiet_epoch_min {
+		return false
+	}
+	vgc_ll_still++
+	if vgc_ll_still < vgc_quiet_epoch_cycles {
+		return false
+	}
+	vgc_ll_at_epoch = n
+	vgc_ll_still = 0
+	vgc_quiet_epochs_n++
+	return true
 }
 
 // vgc_test_one_lift_pct_at answers the one-thread lift at `marked` (test only).

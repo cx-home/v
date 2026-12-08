@@ -404,8 +404,11 @@ fn vgc_gc_start() {
 			&& ((vgc_perm_on == 0 && vgc_perm_cycle != 0 && vgc_heap.gc_cycle + 1 >= vgc_perm_cycle)
 			|| vgc_perm_request) {
 			vgc_perm_promote()
-		} else if vgc_perm_on != 0 && !vgc_minor_this_cycle && vgc_perm_defer_n != 0 {
-			vgc_perm_deferred_pass() // cx-home/v#115
+		} else {
+			if vgc_perm_on != 0 && !vgc_minor_this_cycle && vgc_perm_defer_n != 0 {
+				vgc_perm_deferred_pass() // cx-home/v#115
+			}
+			vgc_quiet_epoch_tick() // cx-core-code#368 P7 (C5)
 		}
 		if vgc_perm_on != 0 || vgc_minor_this_cycle {
 			vgc_cm_verify(self_idx)
@@ -2521,6 +2524,21 @@ pub fn vgc_cm_verify_watch(p voidptr) {
 	}
 }
 
+// vgc_quiet_epoch_tick reads the load-quiet epoch's rule (vgc_quiet_epoch_due) at a cycle's mark
+// termination with the world stopped, so no allocation races the snapshot. The epoch's next stop
+// is the promotion cycle (vgc_perm_request; stop-the-world under every VGC_CM), whose full mark
+// traces every pointer the promoted objects hold, a concurrent middle's births included.
+// https://github.com/cx-home/cx-core-code/issues/368 P7 (C5).
+fn vgc_quiet_epoch_tick() {
+	if vgc_quiet_epoch_due() && vgc_perm_snapshot() {
+		vgc_perm_request = true
+		if vgc_gctrace >= 1 {
+			C.fprintf(C.stderr, c'[gc %llu] quiet epoch %u at %llu noted\n', vgc_heap.gc_cycle,
+				vgc_quiet_epochs_n, vgc_ll_at_epoch)
+		}
+	}
+}
+
 fn vgc_cm_verify(self_idx int) {
 	$if vgc_cm_verify ? {
 		nsp := vgc_heap.nspans
@@ -2733,6 +2751,7 @@ fn vgc_gc_start_concurrent() {
 	if vgc_perm_on != 0 && vgc_perm_defer_n != 0 {
 		vgc_perm_deferred_pass() // cx-home/v#115: the mark is closed, under stop 2
 	}
+	vgc_quiet_epoch_tick() // cx-core-code#368 P7 (C5), under stop 2
 	vgc_cm_verify(self_idx)
 	vgc_ph[5] = C.vgc_now_ns()
 	// the next cycle's marker plan sees the middle's wall as the mark (the
