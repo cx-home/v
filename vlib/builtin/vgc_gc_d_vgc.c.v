@@ -7148,7 +7148,7 @@ fn vgc_update_trigger() {
 			// the low clamp is vgc_headroom_floor_lo, half of it under the small-live
 			// bound (https://github.com/cx-home/cx-examples/issues/249, vgc_one_lift_lo)
 			if vgc_one_lifted && one && vgc_one_thread_small(marked) && lift_one {
-				mut lift := marked * vgc_one_lift_pct / 100
+				mut lift := marked * vgc_one_lift_pct_at(marked) / 100
 				lift_lo := vgc_one_lift_lo(marked)
 				if lift < lift_lo {
 					lift = lift_lo

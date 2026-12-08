@@ -1523,6 +1523,28 @@ __global vgc_one_lift_many = false
 // <= 3.3x). The further question (a rule without a fixed allowance) is the Backlog issue
 // https://github.com/cx-home/v/issues/95. VGC_ONE_LIFT_PCT=<n> (100: the lift before the ruling).
 __global vgc_one_lift_pct = u64(200)
+// RULING (DISPATCHER, DECIDE-1) 08:12 ET 12-08 (1), https://github.com/cx-home/cx-core-code/issues/368
+// C2: the lift is 100 % of marked while marked is under vgc_one_lift_ramp_lo (32 MB), rising
+// linearly to vgc_one_lift_pct (200 %) at vgc_one_lift_ramp_hi (64 MB); above it nothing changes,
+// so 94-CARVE (b) is amended only below 64 MB. A connector walk (~14 MB marked) rested at 2 x
+// marked = 28 MB of headroom: 68 MB peak against Python's 37-45 MB on the same row; at 100 % it
+// reads ~14 MB less (pcore368-w1's curve, issuecomment-7517447697). VGC_ONE_LIFT_PCT=<n> set in the
+// environment keeps the flat n % at every marked size (vgc_one_lift_flat: the A/B arm).
+__global vgc_one_lift_flat = false
+const vgc_one_lift_ramp_lo = u64(32) << 20
+const vgc_one_lift_ramp_hi = u64(64) << 20
+
+// vgc_one_lift_pct_at answers the lift's percent of MARKED (vgc_one_lift_pct's ramp, above).
+@[inline]
+fn vgc_one_lift_pct_at(marked u64) u64 {
+	if vgc_one_lift_flat || vgc_one_lift_pct <= 100 || marked >= vgc_one_lift_ramp_hi {
+		return vgc_one_lift_pct
+	}
+	if marked <= vgc_one_lift_ramp_lo {
+		return 100
+	}
+	return 100 + (vgc_one_lift_pct - 100) * (marked - vgc_one_lift_ramp_lo) / (vgc_one_lift_ramp_hi - vgc_one_lift_ramp_lo)
+}
 __global vgc_one_lift_after = int(2)
 __global vgc_one_lift_runs = int(0)
 __global vgc_one_lifted = false
@@ -1625,7 +1647,7 @@ fn vgc_one_thread_term(marked u64) u64 {
 // wait on a libc lock a stopped mutator holds), hold no mutator roots, allocate
 // nothing from the heap, and never register, so suspension never targets them.
 // VGC_MARK_WORKERS (count; 0 or 1 = one marker; default min(ncpu, 8)) and
-// VGC_MARK_PAR_MIN_US (default 1000) override.
+// VGC_MARK_PAR_MIN_US (default 5000, cx-core-code#368 C2; 1000 before) override.
 const vgc_max_markers = 32
 // VGC_MARK_WORKERS unset: a stop that holds more mutators than the configured
 // markers may field one marker per held mutator's CPU (vgc_mark_wide_total).
@@ -1635,7 +1657,10 @@ __global vgc_mark_workers_env = false
 
 __global vgc_mark_workers_cfg = int(-1)
 // -1 = decide at init
-__global vgc_mark_par_min_ns = u64(1000) * 1000
+// RULING (DISPATCHER, DECIDE-1) 08:12 ET 12-08 (1), cx-core-code#368 C2: 5,000 us, not 1,000 — a
+// 14 MB heap marks in 1.3-2.0 ms, just over the old line, so each collection woke four markers
+// for 2 ms of work (design-core368a: with one marker the 100 % lift costs no measurable CPU)
+__global vgc_mark_par_min_ns = u64(5000) * 1000
 // cx-home/v#55: the last one-marker mark's CPU time (vgc_mark_work_from_cpu)
 __global vgc_mark_last_cpu_ns = u64(0)
 // cx-private#1910: the concurrent cycle's selection (vgc_gc_start). VGC_CM: 0 =
@@ -3439,6 +3464,7 @@ pub fn vgc_init() {
 		olp := C.atoll(olp_env)
 		if olp > 0 {
 			vgc_one_lift_pct = u64(olp)
+			vgc_one_lift_flat = true
 		}
 	}
 	af_env := C.getenv(c'VGC_HEADROOM_ADAPTIVE_FLOOR')
