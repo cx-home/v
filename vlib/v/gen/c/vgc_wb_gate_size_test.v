@@ -41,14 +41,16 @@ fn test_the_inline_gate_is_the_range_tests_and_one_call() {
 	g := gate[0]
 	assert g.contains('(size_t)(uintptr_t)p - vgc_young_lo < vgc_young_len) return;'), 'the young test is gone:\n${g}'
 	assert g.contains('(size_t)(uintptr_t)p - vgc_wb_lo < vgc_wb_len)) vgc_wb_gate_card(p);'), 'the range test does not call vgc_wb_gate_card:\n${g}'
-	assert !g.contains('vgc_wb_cards') && !g.contains('VGC_WB_PAGE_SHIFT'), 'the inline gate reads the card:\n${g}'
+	assert !g.contains('vgc_wb_cards') && !g.contains('VGC_WB_PAGE_SHIFT')
+		&& !g.contains('VGC_WB_CARD_SHIFT') && !g.contains('VGC_WB_GRAN_SHIFT'), 'the inline gate reads the card:\n${g}'
 	assert !g.contains('vgc_wb_store'), 'the inline gate calls vgc_wb_store itself:\n${g}'
 	// the card read, out of line, before the call
 	card := lines.filter(it.contains(' void vgc_wb_gate_card(void* p)'))
 	assert card.len == 1, 'vgc_wb_gate_card is not emitted once'
 	k := card[0]
 	assert k.starts_with('static VGC_WB_NOINLINE void vgc_wb_gate_card(void* p)'), 'vgc_wb_gate_card is not out of line:\n${k}'
-	read := k.index('t[ci][((size_t)(uintptr_t)p >> VGC_WB_PAGE_SHIFT) & VGC_WB_CHUNK_MASK] != 0) return;') or {
+	// cx-core-code#392 K1: the read tests the bit of the address's 64 B granule
+	read := k.index('(t[ci][((size_t)(uintptr_t)p >> VGC_WB_CARD_SHIFT) & VGC_WB_CHUNK_MASK] & (1u << (((size_t)(uintptr_t)p >> VGC_WB_GRAN_SHIFT) & 7))) != 0) return;') or {
 		-1
 	}
 	call := k.index('vgc_wb_store(p);') or { -1 }

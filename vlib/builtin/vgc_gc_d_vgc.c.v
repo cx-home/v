@@ -89,6 +89,121 @@ pub fn vgc_noscan_word(addr usize) bool {
 // 7 swept. The cycle's t0 and end are vgc_gc_t0 / vgc_gc_last_end.
 __global vgc_ph = [8]u64{}
 
+// cx-core-code#392 M0: the instructions the process retired at each phase
+// stamp (vgc_phi, beside vgc_ph), read only under VGC_GCTRACE=2 for its
+// `instr` line: the phases retire instructions at different rates (the mark
+// 24-28 an ns, the data roots 7, the sweep 10-16 on the design's probe), so a
+// phase's cost in instructions is a counter read, not its time. macOS reads
+// proc_pid_rusage(RUSAGE_INFO_V4).ri_instructions (one syscall, ~7.7 k
+// instructions, counted inside the phase that follows it); elsewhere 0. The
+// `drain` counters (vgc_mtr) count the objects the mark's drain scanned, the
+// permanent and the large ones apart, and the re-scan's selection: objects
+// scanned because their span (or, under cx-home/v#392 K1, their 64 B granule)
+// was dirty against those young_bits named, with their bytes.
+$if macos {
+	#include <libproc.h>
+}
+
+fn C.proc_pid_rusage(pid int, flavor int, buf voidptr) int
+fn C.getpid() int
+fn C.dprintf(fd int, fmt &char, ...voidptr) int
+
+__global vgc_phi = [16]u64{}
+// 0 drain objs, 1 drain bytes, 2 drain perm objs, 3 drain perm bytes, 4 drain
+// large objs, 5 drain large bytes
+__global vgc_mtr = [8]u64{}
+__global vgc_mtr_w = [256]u64{}
+// the re-scan's selection (vgc_rescan_perm_span, by marker w at stride 8):
+// 0 objects selected by dirt, 1 their bytes, 2 objects selected by young_bits
+// alone, 3 their bytes
+__global vgc_mtr_rs = [256]u64{}
+// the deferred candidates (cx-home/v#115) still named at the last pass: count, bytes
+__global vgc_mtr_defer = [2]u64{}
+// the heap pointers resolved (vgc_meter_ptr), by marker at stride 8, and the
+// phase the collector is in for them: 0 none, 1 the permanent re-scan, 2 the drain
+__global vgc_mtr_ptr = [256]u64{}
+__global vgc_mtr_ph = 0
+// The counts are never left where a root scan reads them: a process's
+// instruction and cycle counts (4-5 G a few seconds in) fall inside the
+// heap's address range, so the rusage record is written into an os-allocated
+// block no scan reads (not a stack buffer: -d vgc_cm_verify's re-mark read
+// its stale words as pointers and reported misses — 10 of 100 runs of
+// permanent/obj_dirty.v), and a stamp carries bit 63 (vgc_instr_tag), which
+// no heap address has; the differences the trace prints cancel it.
+const vgc_instr_tag = u64(1) << 63
+
+__global vgc_instr_buf = &u64(unsafe { nil })
+
+@[noinline]
+fn vgc_instr_now() u64 {
+	if vgc_gctrace < 2 {
+		return vgc_instr_tag
+	}
+	$if macos {
+		if vgc_instr_buf == unsafe { nil } {
+			vgc_instr_buf = unsafe { &u64(C.vgc_os_alloc(512)) }
+			if vgc_instr_buf == unsafe { nil } {
+				return vgc_instr_tag
+			}
+		}
+		C.proc_pid_rusage(C.getpid(), 4, voidptr(vgc_instr_buf))
+		return unsafe { vgc_instr_buf[31] } | vgc_instr_tag
+	} $else {
+		return vgc_instr_tag
+	}
+}
+
+// cx-core-code#392 M0: one drained object, on marker w's own counters
+// (vgc_mtr_w, stride 8; summed by vgc_meter_drain_sum)
+@[noinline]
+fn vgc_meter_drain(span &VGC_Span, obj_addr usize, w int) {
+	o := w * 8
+	sz := u64(span.elem_size)
+	vgc_mtr_w[o]++
+	vgc_mtr_w[o + 1] += sz
+	if span.perm != 0 && span.perm_bits != unsafe { nil } && span.elem_size != 0
+		&& C.vgc_bitmap_get(span.perm_bits, u32((obj_addr - span.base) / usize(span.elem_size))) != 0 {
+		vgc_mtr_w[o + 2]++
+		vgc_mtr_w[o + 3] += sz
+	}
+	if span.nelems == 1 {
+		vgc_mtr_w[o + 4]++
+		vgc_mtr_w[o + 5] += sz
+	}
+}
+
+// cx-core-code#392 M0: one heap pointer vgc_shade resolved in the re-scan
+// — VGC_GCTRACE=3 only: the count costs the mark ~60 instructions a pointer,
+// so the =2 instr line is read without it
+// (vgc_mtr_ph 1) or the drain (2), by its target: permanent / already marked
+// / newly marked (vgc_mtr_ptr, marker w at stride 8: re-scan 0-2, drain 3-5)
+@[noinline]
+fn vgc_meter_ptr(span &VGC_Span, idx u32, was int, w int) {
+	cls := if span.perm != 0 && span.perm_bits != unsafe { nil }
+		&& C.vgc_bitmap_get(span.perm_bits, idx) != 0 {
+		0
+	} else if was != 0 {
+		1
+	} else {
+		2
+	}
+	vgc_mtr_ptr[w * 8 + (vgc_mtr_ph - 1) * 3 + cls]++
+}
+
+// vgc_meter_drain_sum folds the markers' drain counters into vgc_mtr[0..5]
+// and clears them
+fn vgc_meter_drain_sum() {
+	for k in 0 .. 6 {
+		vgc_mtr[k] = 0
+	}
+	for w in 0 .. vgc_max_markers {
+		for k in 0 .. 6 {
+			vgc_mtr[k] += vgc_mtr_w[w * 8 + k]
+			vgc_mtr_w[w * 8 + k] = 0
+		}
+	}
+}
+
 @[inline]
 fn vgc_ph_us(a u64, b u64) u64 {
 	if b > a {
@@ -106,6 +221,9 @@ fn vgc_ph_us(a u64, b u64) u64 {
 @[export: 'vgc_gc_start']
 fn vgc_gc_start() {
 	mut minor := false
+	if vgc_perm_obj_dirty < 0 {
+		vgc_perm_obj_dirty_init() // cx-core-code#392 K1, before any stop
+	}
 	$if vgc_concurrent ? {
 		// cx-private#1910: the concurrent-mark cycle (two stops, the mark beside
 		// the mutators) when the last mark's work was long enough to be worth
@@ -235,12 +353,14 @@ fn vgc_gc_start() {
 	// Clear mark bits on all spans (prepare for new cycle); a minor cycle keeps
 	// them — every marked object is old (cx-home/v#56 step 2)
 	vgc_ph[0] = C.vgc_now_ns()
+	vgc_phi[0] = vgc_instr_now()
 	if vgc_minor_this_cycle {
 		vgc_span_meta_promote_pending()
 	} else {
 		vgc_clear_mark_bits()
 	}
 	vgc_ph[1] = C.vgc_now_ns()
+	vgc_phi[1] = vgc_instr_now()
 	vgc_watch_snapshot(0) // STAGE 0: post-clear (expect found+in_use+alloc, mark=0)
 
 	// Scan each suspended thread's roots: refresh its stack range from the
@@ -248,6 +368,7 @@ fn vgc_gc_start() {
 	// a stack-only scan misses; validated in bench/parallel-alloc/stw_root_scan.c).
 	vgc_scan_suspended_roots(self_idx)
 	vgc_ph[2] = C.vgc_now_ns()
+	vgc_phi[2] = vgc_instr_now()
 	vgc_watch_snapshot(1) // STAGE 1: post suspended-thread reg/stack roots (main's reg holds c)
 	$if vgc_rangedump ? {
 		// #58 diagnostic: dump EVERY registered thread's post-refresh scan range so a
@@ -334,11 +455,15 @@ fn vgc_gc_start() {
 		// objects are black from the clear; what they point to is found here)
 		if vgc_perm_on != 0 {
 			t_rescan := C.vgc_now_ns()
+			vgc_phi[8] = vgc_instr_now()
 			// cx-home/v#56: on the markers when the roots were (vgc_roots_plan)
 			vgc_rescan_nworkers_cur = vgc_roots_par_n
+			vgc_mtr_ph = 1
 			vgc_rescan_dirty_spans(false)
+			vgc_mtr_ph = 0
 			vgc_rescan_nworkers_cur = 1
 			vgc_perm_rescan_ns = C.vgc_now_ns() - t_rescan
+			vgc_phi[9] = vgc_instr_now()
 		}
 		if vgc_minor_this_cycle {
 			vgc_minor_cards()
@@ -360,7 +485,11 @@ fn vgc_gc_start() {
 
 	// Parallel mark: drain the work queue (workers only; mutators are stopped)
 	mcpu0, mwait0 := vgc_mark_cpu_begin()
+	vgc_phi[10] = vgc_instr_now()
+	vgc_mtr_ph = 2
 	vgc_parallel_mark()
+	vgc_mtr_ph = 0
+	vgc_phi[11] = vgc_instr_now()
 	vgc_watch_snapshot(4) // STAGE 4: post parallel-mark drain
 
 	// === Phase 3: Mark Termination (brief STW) ===
@@ -372,6 +501,7 @@ fn vgc_gc_start() {
 		vgc_ua_finish()
 	}
 	vgc_ph[5] = C.vgc_now_ns()
+	vgc_phi[5] = vgc_instr_now()
 	// the next cycle's parallel-mark decision (cx-home/v#16). The
 	// single-marker-equivalent work of that mark: n markers took last_ns,
 	// so one would have taken about n x last_ns. The next cycle plans its
@@ -441,6 +571,7 @@ fn vgc_gc_start() {
 	}
 	vgc_wb_set(vgc_wb_regime())
 	vgc_ph[6] = C.vgc_now_ns()
+	vgc_phi[6] = vgc_instr_now()
 	vgc_mark_adapt(marked) // cx-home/v#16: the next cycle's marker count
 	vgc_grow_gate_prev_marked = C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
 	C.vgc_atomic_store_u64(&vgc_heap.heap_marked, marked)
@@ -523,6 +654,7 @@ fn vgc_gc_start() {
 	C.vgc_trace(9, self_idx, u64(vgc_heap.gc_cycle), 0) // SWEEP0
 	vgc_do_sweep()
 	vgc_ph[7] = C.vgc_now_ns()
+	vgc_phi[7] = vgc_instr_now()
 	// cx-home/v#16: the three walks' time, for the next cycle's walker count
 	vgc_walk_adapt((vgc_ph[1] - vgc_ph[0]) + (vgc_ph[6] - vgc_ph[5]) + vgc_ph_swalk_ns)
 	C.vgc_trace(10, self_idx, u64(vgc_heap.gc_cycle), 0) // SWEEP1
@@ -1208,6 +1340,11 @@ fn vgc_rescan_dirty_spans(term bool) {
 // (the drain that follows may run on fewer markers than the re-scan had).
 fn vgc_rescan_walk(w int, n int) {
 	term := vgc_rescan_term
+	// cx-core-code#392 K1: the object-grain selection runs only where the
+	// cycle is stop-the-world from end to end (no concurrent middle, so no
+	// black young object exists) and is not a minor one; VGC_PERM_OBJ_DIRTY=0
+	// keeps the whole-span selection on the same bit table
+	plain := vgc_perm_obj_dirty == 1 && !term && !vgc_minor_this_cycle && !vgc_cm_this_cycle
 	nb := u32((vgc_heap.nspans + 7) / 8)
 	mut spans := u64(0)
 	mut objs := u64(0)
@@ -1233,6 +1370,18 @@ fn vgc_rescan_walk(w int, n int) {
 				mut dirty := C.vgc_atomic_load_u32(&span.dirty) != 0
 					|| C.vgc_atomic_load_u32(&span.born) != 0
 				if span.perm != 0 && span.perm_bits != unsafe { nil } && !span.noscan {
+					if !dirty && plain && span.nelems <= vgc_perm_sel_max {
+						// cx-core-code#392 K1: a plain stop-the-world cycle, the
+						// span's flags clear — its permanent objects that overlap a
+						// set granule, and those young_bits names
+						mut dsel := [vgc_perm_sel_bytes]u8{}
+						vgc_cards_take_sel(span, &dsel[0])
+						ps, po, py := vgc_rescan_perm_span_sel(span, &dsel[0], w)
+						spans += ps
+						objs += po
+						young += py
+						continue
+					}
 					if vgc_cards_take(span) {
 						dirty = true
 					}
@@ -1375,38 +1524,134 @@ fn vgc_rescan_plan() int {
 
 // vgc_cards_take reads and clears the cards of a span's pages (STW): true
 // when a store landed in the span since the last stop (cx-home/v#15, v#56).
+// A page's cards are 16 bytes (cx-core-code#392 K1), read as two words.
 fn vgc_cards_take(span &VGC_Span) bool {
 	mut any := false
 	for k in 0 .. usize(span.npages) {
 		c := vgc_card_ptr(span.base + k * vgc_page_size)
-		if c != unsafe { nil } && unsafe { *c } != 0 {
+		if c == unsafe { nil } {
+			continue
+		}
+		if vgc_page_cards_any(c) {
 			any = true
+			vgc_page_cards_zero(c)
+		}
+	}
+	return any
+}
+
+// vgc_cards_take_sel (cx-core-code#392 K1, a plain stop-the-world cycle's
+// permanent span) reads and clears the span's cards as vgc_cards_take does
+// and sets in dsel (a bitmap by object index, zeroed by the caller) every
+// object that overlaps a set granule: the gate is given an address inside
+// the object stored into (its base or an interior address — the page's card
+// relied on the same), so that object is selected. A one-object span: any
+// bit selects the object.
+fn vgc_cards_take_sel(span &VGC_Span, dsel &u8) bool {
+	mut any := false
+	elem := usize(span.elem_size)
+	nel := usize(span.nelems)
+	for k in 0 .. usize(span.npages) {
+		plo := span.base + k * vgc_page_size
+		c := vgc_card_ptr(plo)
+		if c == unsafe { nil } {
+			continue
+		}
+		if !vgc_page_cards_any(c) {
+			continue
+		}
+		any = true
+		if nel <= 1 || elem == 0 {
+			vgc_page_cards_zero(c)
 			unsafe {
-				*c = 0
+				dsel[0] = dsel[0] | 1
+			}
+			continue
+		}
+		// bit g of the page's (byte g/8, bit g%8 — the words read
+		// little-endian) is the granule at plo + g << vgc_wb_gran_shift
+		cw := unsafe { &u64(voidptr(c)) }
+		for wi in 0 .. vgc_page_card_words {
+			mut bits := unsafe { cw[wi] }
+			if bits == 0 {
+				continue
+			}
+			unsafe {
+				cw[wi] = 0
+			}
+			for bits != 0 {
+				g := usize(C.vgc_ctz64(bits)) + usize(wi) * 64
+				bits &= bits - 1
+				glo := plo + (g << vgc_wb_gran_shift)
+				lo := (glo - span.base) / elem
+				mut hi := (glo + (usize(1) << vgc_wb_gran_shift) - 1 - span.base) / elem
+				if hi >= nel {
+					hi = nel - 1
+				}
+				for idx := lo; idx <= hi; idx++ {
+					unsafe {
+						dsel[idx >> 3] = dsel[idx >> 3] | (u8(1) << (idx & 7))
+					}
+				}
 			}
 		}
 	}
 	return any
 }
 
-// vgc_cards_count counts the set cards of every registered chunk.
+// vgc_cards_piece is the end of the piece of [a, end) inside a's 64 MB chunk
+// (cx-core-code#392 K1): the walks of the cards (count, clear, the minor
+// cycle's) read the arenas' carved extent piece by piece, never a whole
+// 128 KB table, so a table's pages no arena reaches stay untouched (not
+// resident).
+@[inline]
+fn vgc_cards_piece(a usize, end usize) usize {
+	cend := (a | ((usize(1) << 26) - 1)) + 1
+	return if cend < end { cend } else { end }
+}
+
+// vgc_cards_count counts the set card bytes (512 B each) of the arenas'
+// carved extent.
 fn vgc_cards_count() u64 {
 	mut n := u64(0)
-	for i in 0 .. C.vgc_chunk_count() {
-		t := C.vgc_chunk_table_at(i)
-		for k in 0 .. vgc_chunk_cards_n {
-			if unsafe { t[k] } != 0 {
-				n++
+	for i in 0 .. vgc_arenas_count() {
+		base := unsafe { vgc_heap.arenas[i].base }
+		end := base + unsafe { vgc_heap.arenas[i].used }
+		mut a := base
+		for a < end {
+			pe := vgc_cards_piece(a, end)
+			t := C.vgc_chunk_cards_of(a)
+			if t != unsafe { nil } {
+				lo := (a >> vgc_wb_card_shift) & (vgc_chunk_cards_n - 1)
+				hi := ((pe - 1) >> vgc_wb_card_shift) & (vgc_chunk_cards_n - 1)
+				for k in lo .. hi + 1 {
+					if unsafe { t[k] } != 0 {
+						n++
+					}
+				}
 			}
+			a = pe
 		}
 	}
 	return n
 }
 
-// vgc_cards_clear clears every registered chunk's cards (STW).
+// vgc_cards_clear clears the cards of the arenas' carved extent (STW).
 fn vgc_cards_clear() {
-	for i in 0 .. C.vgc_chunk_count() {
-		unsafe { C.memset(C.vgc_chunk_table_at(i), 0, vgc_chunk_cards_n) }
+	for i in 0 .. vgc_arenas_count() {
+		base := unsafe { vgc_heap.arenas[i].base }
+		end := base + unsafe { vgc_heap.arenas[i].used }
+		mut a := base
+		for a < end {
+			pe := vgc_cards_piece(a, end)
+			t := C.vgc_chunk_cards_of(a)
+			if t != unsafe { nil } {
+				lo := (a >> vgc_wb_card_shift) & (vgc_chunk_cards_n - 1)
+				hi := ((pe - 1) >> vgc_wb_card_shift) & (vgc_chunk_cards_n - 1)
+				unsafe { C.memset(voidptr(usize(t) + lo), 0, hi + 1 - lo) }
+			}
+			a = pe
+		}
 	}
 }
 
@@ -1513,73 +1758,82 @@ fn vgc_minor_cards() {
 	mut spans := u64(0)
 	mut objs := u64(0)
 	mut visited := u64(0)
-	for ci in 0 .. C.vgc_chunk_count() {
-		cards := C.vgc_chunk_table_at(ci)
-		cbase := C.vgc_chunk_base_at(ci)
-		mut prev := &VGC_Span(unsafe { nil })
-		mut counted := false
-		mut done := u32(0)
-		mut pg := usize(0)
-		for pg < vgc_chunk_cards_n {
-			if (pg & 7) == 0 && unsafe { *(&u64(voidptr(usize(cards) + pg))) } == 0 {
-				pg += 8
+	// cx-core-code#392 K1: a page's cards are vgc_page_card_bytes (a bit for 64 B), read
+	// as two words; a page is dirty when any bit is set, and the old objects
+	// overlapping it are scanned whole as before. The walk reads the arenas'
+	// carved extent by chunk piece (vgc_cards_piece), not whole tables.
+	for ai in 0 .. vgc_arenas_count() {
+		abase := unsafe { vgc_heap.arenas[ai].base }
+		aend := abase + unsafe { vgc_heap.arenas[ai].used }
+		mut a := abase
+		for a < aend {
+			pe := vgc_cards_piece(a, aend)
+			cards := C.vgc_chunk_cards_of(a)
+			if cards == unsafe { nil } {
+				a = pe
 				continue
 			}
-			if unsafe { cards[pg] } == 0 {
-				pg++
-				continue
-			}
-			unsafe {
-				cards[pg] = 0
-			}
-			plo := cbase + pg * vgc_page_size
-			pg++
-			mut span := vgc_find_span(voidptr(plo))
-			if span == unsafe { nil } || !span.in_use {
-				continue
-			}
-			if span != prev {
-				prev = span
-				counted = false
-				done = 0
-				visited++
-			}
-			if span.noscan || span.alloc_bits == unsafe { nil } || span.mark_bits == unsafe { nil }
-				|| span.elem_size == 0 {
-				continue
-			}
-			if !counted {
-				counted = true
-				spans++
-			}
-			elem := usize(span.elem_size)
-			// the old objects overlapping the page: from the one holding its
-			// first byte to the one holding its last
-			mut lo := u32(0)
-			if plo > span.base {
-				lo = u32((plo - span.base) / elem)
-			}
-			if lo < done {
-				lo = done
-			}
-			mut hi := u32((plo + vgc_page_size - 1 - span.base) / elem)
-			if hi >= span.nelems {
-				hi = span.nelems - 1
-			}
-			if lo > hi {
-				continue
-			}
-			for idx := lo; idx <= hi; idx++ {
-				b := idx >> 3
-				m := u8(1) << (idx & 7)
-				if unsafe { span.alloc_bits[b] & span.mark_bits[b] & m } == 0 {
+			mut prev := &VGC_Span(unsafe { nil })
+			mut counted := false
+			mut done := u32(0)
+			mut plo := a & ~(vgc_page_size - 1)
+			for plo < pe {
+				c := unsafe { &u8(voidptr(usize(cards) + ((plo >> vgc_wb_card_shift) & (vgc_chunk_cards_n - 1)))) }
+				if !vgc_page_cards_any(c) {
+					plo += vgc_page_size
 					continue
 				}
-				olo := span.base + usize(idx) * elem
-				vgc_scan_range(olo, olo + elem, 0)
-				objs++
+				vgc_page_cards_zero(c)
+				pg_lo := plo
+				plo += vgc_page_size
+				mut span := vgc_find_span(voidptr(pg_lo))
+				if span == unsafe { nil } || !span.in_use {
+					continue
+				}
+				if span != prev {
+					prev = span
+					counted = false
+					done = 0
+					visited++
+				}
+				if span.noscan || span.alloc_bits == unsafe { nil } || span.mark_bits == unsafe { nil }
+					|| span.elem_size == 0 {
+					continue
+				}
+				if !counted {
+					counted = true
+					spans++
+				}
+				elem := usize(span.elem_size)
+				// the old objects overlapping the page: from the one holding its
+				// first byte to the one holding its last
+				mut lo := u32(0)
+				if pg_lo > span.base {
+					lo = u32((pg_lo - span.base) / elem)
+				}
+				if lo < done {
+					lo = done
+				}
+				mut hi := u32((pg_lo + vgc_page_size - 1 - span.base) / elem)
+				if hi >= span.nelems {
+					hi = span.nelems - 1
+				}
+				if lo > hi {
+					continue
+				}
+				for idx := lo; idx <= hi; idx++ {
+					b := idx >> 3
+					m := u8(1) << (idx & 7)
+					if unsafe { span.alloc_bits[b] & span.mark_bits[b] & m } == 0 {
+						continue
+					}
+					olo := span.base + usize(idx) * elem
+					vgc_scan_range(olo, olo + elem, 0)
+					objs++
+				}
+				done = hi + 1
 			}
-			done = hi + 1
+			a = pe
 		}
 	}
 	vgc_minor_last_spans = spans
@@ -1615,12 +1869,96 @@ fn vgc_scan_perm_obj(lo usize, hi usize, w int) bool {
 		}
 		if sp.perm != 0 && sp.perm_bits != unsafe { nil }
 			&& C.vgc_bitmap_get(sp.perm_bits, idx) != 0 {
+			if vgc_gctrace >= 3 {
+				vgc_mtr_ptr[w * 8]++ // cx-core-code#392 M0: re-scan, a permanent target
+			}
 			continue // a permanent object: black already
 		}
 		young = true
 		vgc_shade(val, w)
 	}
 	return young
+}
+
+// cx-core-code#392 K1: VGC_PERM_OBJ_DIRTY (default 1; 0 = a dirty permanent
+// span re-scans all its permanent objects, as before the bit), read before
+// the first stop (vgc_gc_start), -1 until then
+__global vgc_perm_obj_dirty = -1
+// the selection's bitmap by object index lives on the walker's stack: a span
+// of more objects than it covers takes the whole-span rule (young_bits is
+// 136 bytes, vgc_young_bits)
+const vgc_perm_sel_bytes = 136
+const vgc_perm_sel_max = u32(vgc_perm_sel_bytes * 8)
+
+fn vgc_perm_obj_dirty_init() {
+	e := C.getenv(c'VGC_PERM_OBJ_DIRTY')
+	vgc_perm_obj_dirty = if e != unsafe { nil } && unsafe { e[0] } == `0` { 0 } else { 1 }
+}
+
+// vgc_rescan_perm_span_sel (cx-core-code#392 K1): a permanent span at a plain
+// stop-the-world cycle, its dirty and born flags clear. It scans the
+// permanent objects dsel names (they overlap a granule a gated store set
+// since the last stop: vgc_cards_take_sel) and those young_bits names (they
+// held a pointer to a non-permanent object at their last scan), and rewrites
+// young_bits of each object it scanned from that scan. Sound: an object no
+// set granule overlaps was the target of no gated store since its last scan
+// (the gate is given an address inside the object stored into), so its words
+// are as they were then and its young_bits bit is exact; a fresh scan's bit
+// is exact by definition. The order (store, then gate; vgc_wb_gate_again
+// after a stop) and the clearing points are unchanged (cx-home/v#84).
+fn vgc_rescan_perm_span_sel(span &VGC_Span, dsel &u8, w int) (u64, u64, u64) {
+	if span.alloc_bits == unsafe { nil } {
+		return 0, 0, 0
+	}
+	yb := vgc_young_bits(span)
+	nbytes := (span.nelems + 7) / 8
+	mut counted := false
+	mut spans := u64(0)
+	mut objs := u64(0)
+	mut young := u64(0)
+	for b in 0 .. nbytes {
+		pbyte := unsafe { span.perm_bits[b] }
+		d := unsafe { dsel[b] }
+		sel := unsafe { span.alloc_bits[b] } & pbyte & (d | unsafe { yb[b] })
+		if sel == 0 {
+			continue
+		}
+		if !counted {
+			spans++
+			counted = true
+		}
+		if vgc_gctrace >= 2 {
+			nd := u64(C.vgc_popcount8(sel & d))
+			ny := u64(C.vgc_popcount8(sel & ~d))
+			vgc_mtr_rs[w * 8] += nd
+			vgc_mtr_rs[w * 8 + 1] += nd * u64(span.elem_size)
+			vgc_mtr_rs[w * 8 + 2] += ny
+			vgc_mtr_rs[w * 8 + 3] += ny * u64(span.elem_size)
+		}
+		mut nyb := u8(0)
+		for bit in 0 .. 8 {
+			idx := u32(b) * 8 + u32(bit)
+			if idx >= span.nelems {
+				break
+			}
+			m := u8(1) << u32(bit)
+			if (sel & m) == 0 {
+				continue
+			}
+			obj_addr := span.base + usize(idx) * usize(span.elem_size)
+			if vgc_scan_perm_obj(obj_addr, obj_addr + usize(span.elem_size), w) {
+				nyb |= m
+				young++
+			}
+			if (d & m) != 0 {
+				objs++ // dirty_objs: the objects selected by dirt (as the span's rule counts)
+			}
+		}
+		unsafe {
+			yb[b] = (yb[b] & ~sel) | nyb
+		}
+	}
+	return spans, objs, young
 }
 
 // One permanent span's re-scan (see vgc_rescan_dirty_spans). young_bits is a
@@ -1678,6 +2016,12 @@ fn vgc_rescan_perm_span(span &VGC_Span, dirty bool, term bool, w int) (u64, u64,
 		}
 		if sel == 0 {
 			continue
+		}
+		if vgc_gctrace >= 2 {
+			n := u64(C.vgc_popcount8(sel))
+			o := if dirty { w * 8 } else { w * 8 + 2 }
+			vgc_mtr_rs[o] += n
+			vgc_mtr_rs[o + 1] += n * u64(span.elem_size)
 		}
 		if !counted {
 			spans++
@@ -2110,6 +2454,8 @@ fn vgc_perm_deferred_pass() {
 					vgc_perm_defer[keep] = obj
 				}
 				keep++
+				vgc_mtr_defer[0]++ // cx-core-code#392 M0
+				vgc_mtr_defer[1] += u64(span.elem_size)
 				continue
 			}
 			if span.perm_bits == unsafe { nil } {
@@ -2646,6 +2992,7 @@ fn vgc_gc_start_concurrent() {
 	// ===== STOP 1: the snapshot of the roots =====
 	vgc_stw_stop(self_idx)
 	vgc_ph[0] = C.vgc_now_ns()
+	vgc_phi[0] = vgc_instr_now()
 	// cut 1: this cycle's births start at zero (every thread is stopped: its
 	// born_delta is reset here, not by it), and the middle's bound is a share
 	// of the last live set
@@ -2673,12 +3020,14 @@ fn vgc_gc_start_concurrent() {
 	vgc_clear_mark_bits()
 	vgc_clear_np_flags = false
 	vgc_ph[1] = C.vgc_now_ns()
+	vgc_phi[1] = vgc_instr_now()
 	// The barrier and alloc-gray are live BEFORE the roots are taken and
 	// before any mutator runs again: gc_phase is already vgc_phase_mark (the
 	// CAS above), which vgc_alloc_black_hook tests; wb_enabled gates the barrier.
 	vgc_wb_set(1)
 	vgc_scan_suspended_roots(self_idx)
 	vgc_ph[2] = C.vgc_now_ns()
+	vgc_phi[2] = vgc_instr_now()
 	vgc_mark_roots() // sets vgc_ph[3], vgc_ph[4]
 	vgc_root_last_ns = vgc_ph[4] - vgc_ph[1]
 	for i in 0 .. vgc_nspawn_roots {
@@ -2754,6 +3103,7 @@ fn vgc_gc_start_concurrent() {
 	vgc_quiet_epoch_tick() // cx-core-code#368 P7 (C5), under stop 2
 	vgc_cm_verify(self_idx)
 	vgc_ph[5] = C.vgc_now_ns()
+	vgc_phi[5] = vgc_instr_now()
 	// the next cycle's marker plan sees the middle's wall as the mark (the
 	// pool's share of it as work), as the STW collector does for its mark
 	vgc_mark_last_ns = vgc_cm_middle_ns
@@ -2777,6 +3127,7 @@ fn vgc_gc_start_concurrent() {
 	vgc_wb_set(vgc_wb_regime()) // cx-home/v#15: the permanent regime stays
 	vgc_full_marked = marked
 	vgc_ph[6] = C.vgc_now_ns()
+	vgc_phi[6] = vgc_instr_now()
 	vgc_mark_adapt(marked)
 	vgc_grow_gate_prev_marked = C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
 	// cut 1: the count read every bit the alloc-black hook set — the middle's
@@ -2832,6 +3183,7 @@ fn vgc_gc_start_concurrent() {
 	C.vgc_trace(9, self_idx, u64(vgc_heap.gc_cycle), 0) // SWEEP0
 	vgc_do_sweep()
 	vgc_ph[7] = C.vgc_now_ns()
+	vgc_phi[7] = vgc_instr_now()
 	vgc_walk_adapt((vgc_ph[1] - vgc_ph[0]) + (vgc_ph[6] - vgc_ph[5]) + vgc_ph_swalk_ns)
 	C.vgc_trace(10, self_idx, u64(vgc_heap.gc_cycle), 0) // SWEEP1
 	vgc_fixup_caches()
@@ -2947,6 +3299,35 @@ fn vgc_gctrace_emit() {
 			vgc_mark_objs[w * 16] = 0
 		}
 		mshare := if mobjs == 0 { u64(0) } else { mtop * 100 / mobjs }
+		// cx-core-code#392 M0: the drain's objects (permanent and large apart),
+		// the re-scan's selection (by dirt / by young_bits alone) and the
+		// deferred candidates still named, then the phases in instructions
+		vgc_meter_drain_sum()
+		mut rs := [4]u64{}
+		for w in 0 .. vgc_max_markers {
+			for k in 0 .. 4 {
+				rs[k] += vgc_mtr_rs[w * 8 + k]
+				vgc_mtr_rs[w * 8 + k] = 0
+			}
+		}
+		C.dprintf(2, c'[gc %llu] drain objs=%llu KB=%llu perm_objs=%llu perm_KB=%llu large_objs=%llu large_KB=%llu rescan_dirt_objs=%llu rescan_dirt_KB=%llu rescan_yb_objs=%llu rescan_yb_KB=%llu defer_named=%llu defer_named_KB=%llu\n',
+			voidptr(u64(vgc_heap.gc_cycle)), voidptr(vgc_mtr[0]), voidptr(vgc_mtr[1] / 1024), voidptr(vgc_mtr[2]),
+			voidptr(vgc_mtr[3] / 1024), voidptr(vgc_mtr[4]), voidptr(vgc_mtr[5] / 1024), voidptr(rs[0]),
+			voidptr(rs[1] / 1024), voidptr(rs[2]), voidptr(rs[3] / 1024), voidptr(vgc_mtr_defer[0]),
+			voidptr(vgc_mtr_defer[1] / 1024))
+		vgc_mtr_defer[0] = 0
+		vgc_mtr_defer[1] = 0
+		mut pt := [6]u64{}
+		for w in 0 .. vgc_max_markers {
+			for k in 0 .. 6 {
+				pt[k] += vgc_mtr_ptr[w * 8 + k]
+				vgc_mtr_ptr[w * 8 + k] = 0
+			}
+		}
+		C.dprintf(2, c'[gc %llu] ptr rescan=%llu/%llu/%llu drain=%llu/%llu/%llu (permanent/marked/new)\n',
+			voidptr(u64(vgc_heap.gc_cycle)), voidptr(pt[0]), voidptr(pt[1]), voidptr(pt[2]), voidptr(pt[3]),
+			voidptr(pt[4]), voidptr(pt[5]))
+		C.dprintf(2, c'[gc %llu] instr clear=%llu susp=%llu data=%llu stacks=%llu mark=%llu (rootshade=%llu rescan=%llu pmark=%llu drain=%llu) count=%llu sweep=%llu end=%llu\n', voidptr(u64(vgc_heap.gc_cycle)), voidptr(vgc_phi[1] - vgc_phi[0]), voidptr(vgc_phi[2] - vgc_phi[1]), voidptr(vgc_phi[3] - vgc_phi[2]), voidptr(vgc_phi[4] - vgc_phi[3]), voidptr(vgc_phi[5] - vgc_phi[4]), voidptr(vgc_phi[8] - vgc_phi[4]), voidptr(vgc_phi[9] - vgc_phi[8]), voidptr(vgc_phi[11] - vgc_phi[10]), voidptr(vgc_phi[5] - vgc_phi[11]), voidptr(vgc_phi[6] - vgc_phi[5]), voidptr(vgc_phi[7] - vgc_phi[6]), voidptr(vgc_instr_now() - vgc_phi[7]))
 		C.vgc_gctrace_phases(u64(vgc_heap.gc_cycle), vgc_ph_us(vgc_gc_t0, vgc_ph[0]), vgc_ph_us(vgc_ph[0],
 			vgc_ph[1]), vgc_ph_us(vgc_ph[1], vgc_ph[2]), vgc_ph_us(vgc_ph[2], vgc_ph[3]), vgc_ph_us(vgc_ph[3],
 			vgc_ph[4]), vgc_ph_us(vgc_ph[4], vgc_ph[5]), vgc_ph_us(vgc_ph[5], vgc_ph[6]), vgc_ph_us(vgc_ph[6],
@@ -3473,6 +3854,7 @@ fn vgc_mark_roots() {
 	// batch, ~0.8 MB, through every later cycle), and the words past nregs.
 	// vgc_exited_thread_regs_test.v.
 	vgc_ph[3] = C.vgc_now_ns()
+	vgc_phi[3] = vgc_instr_now()
 
 	// Scan each registered thread's stack (cx-home/v#56: every n-th one per
 	// marker, vgc_roots_plan)
@@ -3513,6 +3895,7 @@ fn vgc_mark_roots() {
 	}
 
 	vgc_ph[4] = C.vgc_now_ns()
+	vgc_phi[4] = vgc_instr_now()
 
 	// Shade pinned objects — cgo-safe explicit roots (see vgc_pin). A live object
 	// reachable only from non-GC (FFI/C) memory is invisible to the precise scan
@@ -3897,6 +4280,9 @@ fn vgc_shade(addr usize, w int) {
 			} else {
 				C.vgc_bitmap_test_and_set(span.mark_bits, obj_idx)
 			}
+		}
+		if vgc_gctrace >= 3 && vgc_mtr_ph != 0 {
+			vgc_meter_ptr(span, obj_idx, was, w)
 		}
 		if was == 0 {
 			$if vgc_rootdiag ? {
@@ -5134,6 +5520,9 @@ fn vgc_mark_scan_obj(obj_addr usize, w int) {
 		return
 	}
 	obj_size := usize(span.elem_size)
+	if vgc_gctrace >= 2 {
+		vgc_meter_drain(span, obj_addr, w)
+	}
 	$if vgc_cm_verify ? {
 		// the holder of a watched word: the grey object whose words name a
 		// watched address (0x191a its address, 0x191b its span's permanence —
@@ -5514,24 +5903,73 @@ pub fn vgc_wb_store(obj voidptr) {
 	}
 }
 
-// vgc_card_ptr is the card of the page addr lies in — a byte in its chunk's
-// table (cx-home/v#56 lever 10) — or nil when no arena touches that chunk.
+// cx-core-code#392 K1: the dirty mark is one BIT for 64 B of heap (a
+// granule, 1 << vgc_wb_gran_shift), eight granules a card byte (512 B,
+// 1 << vgc_wb_card_shift), 16 bytes an 8 KB page, 128 KB a 64 MB chunk
+// (vgc_chunk_cards_n). Before, one byte marked a whole page, so one store into
+// any object of a permanent span — or a young object's first stores in one of
+// its free slots — re-scanned every permanent object of the span (the design's
+// probe: no store into a permanent object at all re-scanned 79,727 of 80,000
+// a cycle). The gate (cgen's vgc_wb_gate_card, the native header's) tests the
+// bit of the address it is given and calls vgc_wb_store when it is clear;
+// the stop reads a page dirty when any of its bits is set (vgc_cards_take, the
+// minor cycle's vgc_minor_cards), and a plain stop-the-world cycle re-scans
+// only the permanent objects that overlap a set bit (vgc_cards_take_sel).
+const vgc_wb_gran_shift = 6
+const vgc_wb_card_shift = vgc_wb_gran_shift + 3
+// the card bytes of one 8 KB page, and the words they make
+const vgc_page_card_bytes = usize(1) << (vgc_page_shift - vgc_wb_card_shift)
+const vgc_page_card_words = int(vgc_page_card_bytes / 8)
+
+// vgc_page_cards_any: any bit set in the page's cards at c (8-aligned)
+@[inline]
+fn vgc_page_cards_any(c &u8) bool {
+	w := unsafe { &u64(voidptr(c)) }
+	mut any := u64(0)
+	for i in 0 .. vgc_page_card_words {
+		any |= unsafe { w[i] }
+	}
+	return any != 0
+}
+
+// vgc_page_cards_zero clears the page's cards at c
+@[inline]
+fn vgc_page_cards_zero(c &u8) {
+	w := unsafe { &u64(voidptr(c)) }
+	for i in 0 .. vgc_page_card_words {
+		unsafe {
+			w[i] = 0
+		}
+	}
+}
+
+// vgc_card_ptr is the card byte of addr's 512 B — a byte in its chunk's table
+// (cx-home/v#56 lever 10), the bit of its 64 B granule in it
+// (vgc_card_bit) — or nil when no arena touches that chunk.
 @[inline]
 fn vgc_card_ptr(addr usize) &u8 {
 	t := C.vgc_chunk_cards_of(addr)
 	if t == unsafe { nil } {
 		return unsafe { nil }
 	}
-	return unsafe { &u8(voidptr(usize(t) + ((addr >> vgc_page_shift) & (vgc_chunk_cards_n - 1)))) }
+	return unsafe { &u8(voidptr(usize(t) + ((addr >> vgc_wb_card_shift) & (vgc_chunk_cards_n - 1)))) }
 }
 
-// vgc_card_mark sets the card of the page addr lies in, when it is not set
-// (the barrier's one idempotent atomic byte store).
+@[inline]
+fn vgc_card_bit(addr usize) u8 {
+	return u8(1) << ((addr >> vgc_wb_gran_shift) & 7)
+}
+
+// vgc_card_mark sets the bit of the granule addr lies in, when it is not set
+// (the barrier's one idempotent atomic byte or).
 @[inline]
 fn vgc_card_mark(addr usize) {
 	card := vgc_card_ptr(addr)
-	if card != unsafe { nil } && unsafe { *card } == 0 {
-		_ = C.vgc_atomic_fetch_or_u8(card, 1)
+	if card != unsafe { nil } {
+		m := vgc_card_bit(addr)
+		if (unsafe { *card } & m) == 0 {
+			_ = C.vgc_atomic_fetch_or_u8(card, m)
+		}
 	}
 }
 
