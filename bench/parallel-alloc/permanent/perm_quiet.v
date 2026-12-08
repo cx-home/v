@@ -2,7 +2,7 @@
 // embedder that marks each long-lived object it builds (cx's forced module defs) with
 // vgc_note_long_lived() has them promoted without a second vgc_set_permanent call — once the count
 // has risen by at least VGC_QUIET_EPOCH_MIN (64) since the last epoch and has not moved for
-// VGC_QUIET_EPOCH_CYCLES (8) collections, the collector takes the epoch at that cycle's mark
+// VGC_QUIET_EPOCH_CYCLES (2) collections, the collector takes the epoch at that cycle's mark
 // termination and promotes at the next stop.
 // ARM:
 //   quiet   (default) the start-up epoch, then a load of N records each noted, then churn

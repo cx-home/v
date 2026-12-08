@@ -1568,7 +1568,11 @@ __global vgc_ll_still = u32(0)
 __global vgc_quiet_epochs_n = u32(0)
 __global vgc_quiet_epoch_max = u32(2)
 __global vgc_quiet_epoch_min = u64(64)
-__global vgc_quiet_epoch_cycles = u32(8)
+// 2, not 8: a-std's peak is set by the goal the load reaches before the epoch (trunk by path:
+// 25 MB by gc 14, the 8-cycle epoch at gc 17); 2 still cycles read trunk walker 47.6 -> 46.0 MB,
+// default 55.0 -> 52.4, kit 44.1 -> 43.8 / 51.3 -> 50.5, instructions within noise (x3, dev2,
+// measure/pcore368-w2/p7C-c.txt)
+__global vgc_quiet_epoch_cycles = u32(2)
 // under a load-quiet epoch a collection traces little more than the program's own data, so the
 // small-heap lift is vgc_one_lift_quiet_pct of marked under the ramp (VGC_ONE_LIFT_QUIET_PCT=<n>)
 __global vgc_one_lift_quiet_pct = u64(75)

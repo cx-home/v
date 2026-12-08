@@ -3,7 +3,7 @@
 // defs (code that never dies) were traced again by every collection: the a-std walk's P7 ablation
 // (a second epoch at the 300th force) took the C2 lift's cost from 1.12-1.15x back to 1.00-1.06x
 // (issuecomment-7524330357). The embedder notes each long-lived object (vgc_note_long_lived); once
-// the count has risen by >= 64 since the last epoch and stood still for 8 collections, the collector
+// the count has risen by >= 64 since the last epoch and stood still for 2 collections, the collector
 // takes the epoch at that cycle's mark termination and promotes at the next stop. Under the epoch the
 // small-heap lift (C2: 100 % of marked under 32 MB) is 75 %.
 // Bars (permanent/perm_quiet.v):
