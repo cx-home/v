@@ -101,6 +101,7 @@ fn main() {
 	gc_collect()
 	mut ring := unsafe { []&Node{len: 4096} }
 	mut last := &Node{}
+	mut ring_bad := 0
 	for c in 0 .. cyc {
 		for i in 0 .. y {
 			mut nd := &Node{}
@@ -123,8 +124,16 @@ fn main() {
 		fi := c % hold.fars.len
 		hold.fars[fi].p = young(tag_magic | u64(2 << 20) | u64(fi))
 		gc_collect()
+		// the churn the ring holds: each node intact (a node the mark missed
+		// is swept and its slot taken by a later one)
+		for j in 0 .. 4096 {
+			r := ring[j]
+			if r != unsafe { nil } && (r.a != r || int(r.pad[1] & 4095) != j) {
+				ring_bad++
+			}
+		}
 	}
-	mut bad := 0
+	mut bad := ring_bad
 	mut held := 0
 	for i, x in hold.xs {
 		if x != unsafe { nil } && x.b != unsafe { nil } {
@@ -165,5 +174,5 @@ fn main() {
 			in_perm++
 		}
 	}
-	println('done size=${sizeof(Node)} n=${n} hole=${hole} cyc=${cyc} y=${y} stores=${st} held=${held} bad=${bad} in_perm=${in_perm} last=${last.pad[1]} ring=${ring.len}')
+	println('done size=${sizeof(Node)} n=${n} hole=${hole} cyc=${cyc} y=${y} stores=${st} held=${held} bad=${bad} ring_bad=${ring_bad} in_perm=${in_perm} last=${last.pad[1]} ring=${ring.len}')
 }
