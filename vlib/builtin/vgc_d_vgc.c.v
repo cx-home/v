@@ -1545,6 +1545,43 @@ fn vgc_one_lift_pct_at(marked u64) u64 {
 	}
 	return 100 + (vgc_one_lift_pct - 100) * (marked - vgc_one_lift_ramp_lo) / (vgc_one_lift_ramp_hi - vgc_one_lift_ramp_lo)
 }
+
+// https://github.com/cx-home/cx-core-code/issues/368 P7 (C5), the LOAD-QUIET epoch. An embedder notes
+// each long-lived object it builds after its start-up epoch (cx: a forced module def) with
+// vgc_note_long_lived. Once the count has risen by vgc_quiet_epoch_min since the last epoch and has
+// not moved for vgc_quiet_epoch_cycles collections, the collector takes a vgc_set_permanent epoch at
+// that cycle's mark termination (the world stopped, so no allocation races the snapshot) and the
+// next stop promotes: the noted objects stop being traced every cycle. At most vgc_quiet_epoch_max
+// a process (VGC_QUIET_EPOCH=<n>, 0: none). What the epoch costs: the program's own data live at
+// that termination is kept for good, one live set, once (the snapshot and the sweep's candidate
+// clearing are vgc_set_permanent's, cx-home/v#15).
+__global vgc_ll_count = u64(0)
+__global vgc_ll_seen = u64(0)
+__global vgc_ll_at_epoch = u64(0)
+__global vgc_ll_still = u32(0)
+__global vgc_quiet_epochs_n = u32(0)
+__global vgc_quiet_epoch_max = u32(2)
+__global vgc_quiet_epoch_min = u64(64)
+__global vgc_quiet_epoch_cycles = u32(8)
+// under a load-quiet epoch a collection traces little more than the program's own data, so the
+// small-heap lift is vgc_one_lift_quiet_pct of marked under the ramp (VGC_ONE_LIFT_QUIET_PCT=<n>)
+__global vgc_one_lift_quiet_pct = u64(75)
+
+// vgc_note_long_lived counts one long-lived object built after the start-up epoch (see above).
+@[markused]
+pub fn vgc_note_long_lived() {
+	C.vgc_atomic_add_u64(&vgc_ll_count, 1)
+}
+
+// vgc_quiet_epochs answers the load-quiet epochs taken so far.
+pub fn vgc_quiet_epochs() u32 {
+	return vgc_quiet_epochs_n
+}
+
+// vgc_test_one_lift_pct_at answers the one-thread lift at `marked` (test only).
+pub fn vgc_test_one_lift_pct_at(marked u64) u64 {
+	return vgc_one_lift_pct_at(marked)
+}
 __global vgc_one_lift_after = int(2)
 __global vgc_one_lift_runs = int(0)
 __global vgc_one_lifted = false
@@ -3466,6 +3503,23 @@ pub fn vgc_init() {
 			vgc_one_lift_pct = u64(olp)
 			vgc_one_lift_flat = true
 		}
+	}
+	qe_env := C.getenv(c'VGC_QUIET_EPOCH')
+	if qe_env != unsafe { nil } {
+		qe := C.atoll(qe_env)
+		vgc_quiet_epoch_max = if qe > 0 { u32(qe) } else { u32(0) }
+	}
+	qm_env := C.getenv(c'VGC_QUIET_EPOCH_MIN')
+	if qm_env != unsafe { nil } && C.atoll(qm_env) > 0 {
+		vgc_quiet_epoch_min = u64(C.atoll(qm_env))
+	}
+	qc_env := C.getenv(c'VGC_QUIET_EPOCH_CYCLES')
+	if qc_env != unsafe { nil } && C.atoll(qc_env) > 0 {
+		vgc_quiet_epoch_cycles = u32(C.atoll(qc_env))
+	}
+	oq_env := C.getenv(c'VGC_ONE_LIFT_QUIET_PCT')
+	if oq_env != unsafe { nil } && C.atoll(oq_env) > 0 {
+		vgc_one_lift_quiet_pct = u64(C.atoll(oq_env))
 	}
 	af_env := C.getenv(c'VGC_HEADROOM_ADAPTIVE_FLOOR')
 	if af_env != unsafe { nil } && C.atoll(af_env) == 0 {
