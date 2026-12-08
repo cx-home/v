@@ -41,10 +41,16 @@ fn child(mb int, live int) {
 		head = n
 	}
 	mut sink := u64(0)
+	// the transients escape through a small ring, so each is a heap allocation (a node that does
+	// not escape is placed on the stack and never reaches the collector)
+	mut ring := []&Node{len: 64, init: unsafe { nil }}
 	for i in 0 .. i64(mb) * 1024 * 1024 / node_bytes {
 		mut t := &Node{}
 		t.pad[1] = u64(i)
-		sink += t.pad[1] & 1
+		ring[i & 63] = t
+		if ring[(i + 1) & 63] != unsafe { nil } {
+			sink++
+		}
 	}
 	mut kept := 0
 	for n := head; n != unsafe { nil }; n = n.next {
