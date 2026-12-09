@@ -96,8 +96,8 @@ fn run_wave(env string) (Cycles, string) {
 			c.fulls << id
 		} else if line.contains('] cm stop1=') {
 			c.cm << id
-		} else if line.contains('] cm backoff=') {
-			c.backoff[id] = field(line, 'backoff')
+		} else if line.contains('] backoff cm=') {
+			c.backoff[id] = field(line, 'cm')
 		} else if line.contains('] phases ') {
 			c.mark_us[id] = field(line, 'mark')
 			c.markers[id] = field(line, 'markers')
@@ -134,7 +134,7 @@ fn test_the_full_that_closes_a_run_of_minors_takes_the_concurrent_cycle() {
 			continue
 		}
 		// https://github.com/cx-home/v/issues/119: a full inside a back-off a concurrent
-		// cycle set (`cm backoff=<n>` on that cycle's trace: the next n cycles are not
+		// cycle set (`backoff cm=<n>` on that cycle's trace: the next n cycles are not
 		// concurrent) is stop-the-world by the feedback, not by the minor's mark — the
 		// start-up full's 2.5 ms pause is the reference a 28 MB concurrent full's stops lose
 		// to. Counted apart and printed; this allowance goes when that issue lands.

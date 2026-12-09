@@ -3530,7 +3530,7 @@ fn vgc_gc_start_concurrent() {
 			vgc_cm_backoff = vgc_cm_backoff_len
 			// https://github.com/cx-home/v/issues/119: the back-off this cycle sets, on the trace
 			if vgc_gctrace >= 2 {
-				C.fprintf(C.stderr, c'[gc %llu] cm backoff=%d stops=%lluus stw_last=%lluus\n',
+				C.fprintf(C.stderr, c'[gc %llu] backoff cm=%d stops=%lluus stw_last=%lluus\n',
 					vgc_heap.gc_cycle, vgc_cm_backoff, vgc_cm_pause_ns / 1000, vgc_stw_last_pause_ns / 1000)
 			}
 			if vgc_cm_backoff_len < 64 {
