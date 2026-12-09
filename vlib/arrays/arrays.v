@@ -672,10 +672,15 @@ pub fn copy[T](mut dst []T, src []T) int {
 	}
 	if can_copy_bits[T]() {
 		blen := min_len * isize(sizeof(T))
+		mut wb_e := usize(0)
 		$if vgc_concurrent ? {
+			wb_e = vgc_wb_epoch_read()
 			vgc_wb_store(dst.data) // concurrent-mark barrier: elements copied into the heap buffer (cx-private#1910)
 		}
 		unsafe { vmemmove(&T(dst.data), src.data, blen) }
+		$if vgc_concurrent ? {
+			vgc_wb_store_after(dst.data, wb_e) // cx-home/v#120: again when a stop ran in between
+		}
 	} else {
 		for i in 0 .. min_len {
 			dst[i] = src[i]

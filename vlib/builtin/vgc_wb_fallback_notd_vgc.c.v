@@ -21,3 +21,14 @@ fn vgc_wb_store(obj voidptr) {
 @[markused]
 fn vgc_wb_store_into(obj voidptr) {
 }
+
+// vgc_wb_epoch_read and vgc_wb_store_after are the hand-written sites' second
+// gate under vgc (cx-home/v#120; the doc in vgc_d_vgc.c.v): no-ops here.
+@[markused]
+fn vgc_wb_epoch_read() usize {
+	return 0
+}
+
+@[markused]
+fn vgc_wb_store_after(obj voidptr, e usize) {
+}

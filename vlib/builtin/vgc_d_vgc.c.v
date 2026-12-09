@@ -2141,6 +2141,50 @@ pub fn vgc_wb_store_into(obj voidptr) {
 	vgc_wb_store(obj)
 }
 
+fn C.vgc_wb_epoch_now() usize
+fn C.vgc_wb_epoch_moved(e usize) int
+
+// vgc_wb_epoch_read and vgc_wb_store_after are the hand-written sites' second
+// gate (cx-home/v#120), the bulk mutators' form of the generated C's
+// (vgc_wb_epoch_now / vgc_wb_epoch_moved, cgen; cx-home/v#56 lever 3). The
+// rule for a store vlib makes with no codegen-visible assignment — map.set,
+// array.v's insert_many / set_unsafe / set / push / push_many, arrays.copy,
+// sync's channel copies:
+//
+//	e := vgc_wb_epoch_read()   // before the first barrier call
+//	vgc_wb_store_into(obj)     // the call before the store
+//	... the store (vmemcpy, clone_fn, ...)
+//	vgc_wb_store_after(obj, e) // a second call when a stop ran in between
+//
+// A stop between the first call and the store takes and clears the card the
+// call set (vgc_cards_take) and reads an object of the permanent generation
+// for the last time until its card is set again: the store then lands a
+// pointer no later stop reads, and the young object it names is swept while
+// live. map.set's new key is the plain case: the key's clone allocates
+// between the call and the stores, and an allocation can start a stop on
+// the same thread; with a second thread collecting, any point can. The
+// second call is made only when the stop count moved, so a store no stop
+// interrupted costs one more load.
+@[inline]
+pub fn vgc_wb_epoch_read() usize {
+	$if vgc_concurrent ? {
+		return C.vgc_wb_epoch_now()
+	} $else {
+		return 0
+	}
+}
+
+// vgc_wb_store_after makes the second barrier call for obj when a stop ran
+// since e (vgc_wb_epoch_read before the first call); the doc above.
+@[inline]
+pub fn vgc_wb_store_after(obj voidptr, e usize) {
+	$if vgc_concurrent ? {
+		if C.vgc_wb_epoch_moved(e) != 0 {
+			vgc_wb_store_into(obj)
+		}
+	}
+}
+
 // vgc_in_nursery reports whether p lies in the nursery's range (cx-home/v#56
 // lever 7's test: a record of a fresh span); false without a nursery.
 pub fn vgc_in_nursery(p voidptr) bool {

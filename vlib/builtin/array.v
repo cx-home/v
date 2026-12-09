@@ -636,8 +636,10 @@ fn (mut a array) insert_many(i int, val voidptr, size int) {
 		a.ensure_cap(int(new_len))
 	}
 	elem_size := a.element_size
+	mut wb_e := usize(0)
 	$if vgc_concurrent ? {
 		if !a.uses_noscan_data() {
+			wb_e = vgc_wb_epoch_read()
 			vgc_wb_store_into(a.data) // concurrent-mark barrier: shift + insert move elements within the heap buffer
 		}
 	}
@@ -645,6 +647,11 @@ fn (mut a array) insert_many(i int, val voidptr, size int) {
 		iptr := a.get_unsafe(i)
 		vmemmove(a.get_unsafe(i + size), iptr, u64(a.len - i) * u64(elem_size))
 		vmemcpy(iptr, val, u64(size) * u64(elem_size))
+	}
+	$if vgc_concurrent ? {
+		if !a.uses_noscan_data() {
+			vgc_wb_store_after(a.data, wb_e) // cx-home/v#120: again when a stop ran in between
+		}
 	}
 	a.len = int(new_len)
 }
@@ -1215,12 +1222,19 @@ pub fn (a &array) clone_to_depth(depth int) array {
 // we manually inline this for single operations for performance without -prod
 @[inline; unsafe]
 fn (mut a array) set_unsafe(i int, val voidptr) {
+	mut wb_e := usize(0)
 	$if vgc_concurrent ? {
 		if !a.uses_noscan_data() {
+			wb_e = vgc_wb_epoch_read()
 			vgc_wb_store_into(a.data) // concurrent-mark barrier: element store into heap buffer
 		}
 	}
 	unsafe { vmemcpy(&u8(a.data) + u64(a.element_size) * u64(i), val, a.element_size) }
+	$if vgc_concurrent ? {
+		if !a.uses_noscan_data() {
+			vgc_wb_store_after(a.data, wb_e) // cx-home/v#120: again when a stop ran in between
+		}
+	}
 }
 
 // Private function. Used to implement assignment to the array element.
@@ -1230,12 +1244,19 @@ fn (mut a array) set(i int, val voidptr) {
 			panic_n2('array.set: index out of range (i,a.len):', i, a.len)
 		}
 	}
+	mut wb_e := usize(0)
 	$if vgc_concurrent ? {
 		if !a.uses_noscan_data() {
+			wb_e = vgc_wb_epoch_read()
 			vgc_wb_store_into(a.data) // concurrent-mark barrier: element store into heap buffer
 		}
 	}
 	unsafe { vmemcpy(&u8(a.data) + u64(a.element_size) * u64(i), val, a.element_size) }
+	$if vgc_concurrent ? {
+		if !a.uses_noscan_data() {
+			vgc_wb_store_after(a.data, wb_e) // cx-home/v#120: again when a stop ran in between
+		}
+	}
 }
 
 @[markused]
@@ -1308,13 +1329,20 @@ fn (mut a array) push(val voidptr) {
 	// A no-scan buffer (.noscan_data: an element type without pointers) takes
 	// no barrier call — the collector never scans it (cx-home/v#56); the same
 	// at every bulk mutator above and below.
+	mut wb_e := usize(0)
 	$if vgc_concurrent ? {
 		if !a.uses_noscan_data() {
+			wb_e = vgc_wb_epoch_read()
 			vgc_wb_store_into(a.data)
 		}
 	}
 	unsafe {
 		copy_element_to(&u8(a.data) + u64(a.element_size) * u64(a.len), val, a.element_size)
+	}
+	$if vgc_concurrent ? {
+		if !a.uses_noscan_data() {
+			vgc_wb_store_after(a.data, wb_e) // cx-home/v#120: again when a stop ran in between
+		}
 	}
 	a.len++
 }
@@ -1338,8 +1366,10 @@ pub fn (mut a array) push_many(val voidptr, size int) {
 	if int(new_len) > a.cap {
 		a.ensure_cap(int(new_len))
 	}
+	mut wb_e := usize(0)
 	$if vgc_concurrent ? {
 		if !a.uses_noscan_data() {
+			wb_e = vgc_wb_epoch_read()
 			vgc_wb_store_into(a.data) // concurrent-mark barrier: bulk element copy into heap buffer
 		}
 	}
@@ -1356,6 +1386,13 @@ pub fn (mut a array) push_many(val voidptr, size int) {
 				vmemcpy(&u8(a.data) + u64(a.element_size) * u64(a.len), val,
 					u64(a.element_size) * u64(size))
 			}
+		}
+	}
+	$if vgc_concurrent ? {
+		if !a.uses_noscan_data() {
+			// cx-home/v#120: again when a stop ran in between (the self-append's
+			// clone allocates between the call and the copy)
+			vgc_wb_store_after(a.data, wb_e)
 		}
 	}
 	a.len = int(new_len)

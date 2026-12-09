@@ -639,12 +639,18 @@ fn (mut m map) set(key voidptr, value voidptr) {
 		kv_index := int(unsafe { m.metas[index + 1] })
 		pkey := unsafe { m.key_values.key(kv_index) }
 		if m.key_eq_fn(key, pkey) {
+			mut wb_e := usize(0)
 			$if vgc_concurrent ? {
+				wb_e = vgc_wb_epoch_read()
 				vgc_wb_store_into(m.key_values.values) // concurrent-mark barrier: value overwrite into heap buffer
 			}
 			unsafe {
 				pval := m.key_values.value(kv_index)
 				vmemcpy(pval, value, m.value_bytes)
+			}
+			$if vgc_concurrent ? {
+				// cx-home/v#120: again when a stop ran between the call and the store
+				vgc_wb_store_after(m.key_values.values, wb_e)
 			}
 			return
 		}
@@ -652,9 +658,11 @@ fn (mut m map) set(key voidptr, value voidptr) {
 		meta += probe_inc
 	}
 	kv_index := m.key_values.expand()
+	mut wb_e := usize(0)
 	$if vgc_concurrent ? {
 		// concurrent-mark barrier: a new key/value (each possibly pointer-bearing) is
 		// written into the heap key/value buffers below, with no codegen-visible store.
+		wb_e = vgc_wb_epoch_read()
 		vgc_wb_store_into(m.key_values.keys)
 		vgc_wb_store_into(m.key_values.values)
 	}
@@ -663,6 +671,12 @@ fn (mut m map) set(key voidptr, value voidptr) {
 		pvalue := m.key_values.value(kv_index)
 		m.clone_fn(pkey, key)
 		vmemcpy(pvalue, value, m.value_bytes)
+	}
+	$if vgc_concurrent ? {
+		// cx-home/v#120: the key's clone allocates, and an allocation can start a
+		// stop: the stores above then landed after it took the cards — again.
+		vgc_wb_store_after(m.key_values.keys, wb_e)
+		vgc_wb_store_after(m.key_values.values, wb_e)
 	}
 	m.meta_greater(index, meta, u32(kv_index))
 	m.len++
