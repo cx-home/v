@@ -3527,6 +3527,21 @@ fn vgc_atfork_child() {
 
 @[markused]
 pub fn vgc_init() {
+	// cx-home/cx-core-code#407 G2: the store gate's text lives in the
+	// compiler (cgen, vgc_wb_gate_card), its card table in this runtime; a
+	// compiler binary older than its vlib emits a gate that reads another
+	// layout's card byte and skips the barrier (cx-home/v#120: an 11-25
+	// binary beside the K1 runtime lost live objects). The compiler states
+	// its granule as VGC_WB_GRAN_SHIFT: a binary from before K1 states none
+	// and the C compile fails on this line; one that states another refuses
+	// to start.
+	$if vgc_concurrent ? {
+		if C.VGC_WB_GRAN_SHIFT != vgc_wb_gran_shift {
+			msg := c'V panic: V compiler binary older than its vlib: run ./v self (VGC_WB_GRAN_SHIFT differs from builtin vgc_wb_gran_shift)\n'
+			C.write(2, msg, unsafe { C.strlen(msg) })
+			C.abort()
+		}
+	}
 	// cx-home/v#74 piece 5: the escapes ask about a sum with this double; it must
 	// not be a value the compiler can know (vgc_platform.h, vgc_ss_refn)
 	C.vgc_ss_unknown_set(f64(C.vgc_real_sp()))
