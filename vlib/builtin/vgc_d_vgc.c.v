@@ -6318,6 +6318,23 @@ __global vgc_pool_census = u32(0)
 __global vgc_census_carves = [6]u64{}
 __global vgc_census_carve_kind = [3]u64{}
 __global vgc_census_new_arenas = u64(0)
+// the last census's reading, for a test (vgc_pool_census_last)
+__global vgc_census_last = [6]u64{}
+
+// vgc_pool_census_set turns the census on or off from a program (a test);
+// on, every sweep writes its line too.
+pub fn vgc_pool_census_set(on bool) {
+	vgc_pool_census = if on { u32(1) } else { u32(0) }
+}
+
+// vgc_pool_census_last answers the last census (the last sweep's start, with
+// the census on): free committed spans (hot pooled + not pooled), their KB,
+// cold spans, in-use spans, the KB of in-use spans' slots no object held and
+// the KB past their last slot.
+pub fn vgc_pool_census_last() (u64, u64, u64, u64, u64, u64) {
+	return vgc_census_last[0], vgc_census_last[1], vgc_census_last[2], vgc_census_last[3],
+		vgc_census_last[4], vgc_census_last[5]
+}
 
 fn vgc_census_np_bucket(n u32) int {
 	return if n <= 1 {
@@ -6455,6 +6472,12 @@ fn vgc_pool_census_emit() {
 			p += per
 		}
 	}
+	vgc_census_last[0] = hot_n + other_n
+	vgc_census_last[1] = (hot_pages + other_pages) * vgc_page_size / 1024
+	vgc_census_last[2] = cold_n
+	vgc_census_last[3] = used_n
+	vgc_census_last[4] = used_free_slot / 1024
+	vgc_census_last[5] = used_tail / 1024
 	C.dprintf(2, c'[gc %llu] census used=%llu hot=%llu/%lluKB cold=%llu/%lluKB other=%llu/%lluKB np1=%llu np2=%llu np3_4=%llu np5_16=%llu np17=%llu small=%llu plain=%llu frames=%llu age0=%llu age1=%llu age2=%llu age3=%llu hwfree=%lluKB hwfree_cold=%lluKB strand=%lluKB strand_cold=%lluKB\n',
 		voidptr(u64(cyc)), voidptr(used_n), voidptr(hot_n), voidptr(hot_pages * vgc_page_size / 1024),
 		voidptr(cold_n), voidptr(cold_pages * vgc_page_size / 1024), voidptr(other_n),
