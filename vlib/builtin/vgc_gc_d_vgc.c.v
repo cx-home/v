@@ -691,6 +691,7 @@ fn vgc_gc_start() {
 		// with the concurrent test itself already judged by the full's mark)
 		if !vgc_minor_this_cycle && vgc_gc_last_end > vgc_gc_t0 {
 			vgc_stw_last_pause_ns = vgc_gc_last_end - vgc_gc_t0
+			vgc_stw_last_marked = vgc_full_marked // https://github.com/cx-home/v/issues/119
 		}
 	}
 	vgc_gctrace_emit()
@@ -3541,13 +3542,16 @@ fn vgc_gc_start_concurrent() {
 	vgc_cm_pause_ns = vgc_cm_stop1_ns + vgc_cm_stop2_ns
 	// the feedback (vgc_cm_backoff): this cycle's stops against the last
 	// stop-the-world pause
+	// (https://github.com/cx-home/v/issues/119: that pause scaled to this cycle's
+	// marked set when it is the larger, vgc_cm_stw_ref_ns)
 	if vgc_cm_mode == 2 && vgc_stw_last_pause_ns > 0 {
+		stw_ref_ns := vgc_cm_stw_ref_ns(marked)
 		// at least half the pause must be bought: the middle costs the mutators
 		// the markers' cores and the allocation that runs through it (RSS)
 		// (cut 1: a middle whose births throttled the allocators is judged
 		// by its stops like any other — the bound is what the probe may cost
 		// in floating garbage, the netting takes the rest)
-		if vgc_cm_pause_ns * 2 >= vgc_stw_last_pause_ns {
+		if vgc_cm_pause_ns * 2 >= stw_ref_ns {
 			vgc_cm_backoff = vgc_cm_backoff_len
 			// https://github.com/cx-home/v/issues/119: the back-off this cycle sets, on the trace
 			if vgc_gctrace >= 2 {
@@ -3559,6 +3563,8 @@ fn vgc_gc_start_concurrent() {
 				C.vgc__wdec(u64(vgc_cm_pause_ns / 1000))
 				C.vgc__ws(c'us stw_last=')
 				C.vgc__wdec(u64(vgc_stw_last_pause_ns / 1000))
+				C.vgc__ws(c'us ref=')
+				C.vgc__wdec(u64(stw_ref_ns / 1000))
 				C.vgc__ws(c'us\n')
 			}
 			if vgc_cm_backoff_len < 64 {
