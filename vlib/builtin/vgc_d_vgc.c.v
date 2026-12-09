@@ -2022,7 +2022,8 @@ __global vgc_young_cards_last = u64(0)
 // the promotions consume; before this a run of minors
 // promoted the working set live at each stop and carried the goal up to the
 // cap of eight: json-codec 1 MB x100 peaked at 33 MB of footprint against
-// 20 MB with the regime off), when a promotion into the permanent
+// 20 MB with the regime off; since cx-home/v#118 the cycle whose trigger
+// reaches that goal is the full, vgc_young_run_cap), when a promotion into the permanent
 // generation is due, while an address is watched, and on an explicit
 // gc_collect (vgc_force_full). -d vgc_cm_verify re-marks from zero after a
 // minor cycle and counts the objects it missed (missed= on the VGC_GCTRACE=2
@@ -2054,6 +2055,19 @@ __global vgc_minor_count = u64(0)
 __global vgc_minor_cycles = u64(0)
 __global vgc_full_marked = u64(0)
 __global vgc_full_goal = u64(0)
+// https://github.com/cx-home/v/issues/118: a run of minors stays inside the last full cycle's
+// goal. Each cycle of a run triggers at the sticky marked set plus its share of the full's
+// headroom; a trigger that share would carry to the full cycle's goal or past it is held at
+// that goal (never under marked + marked / 16), and the cycle that runs there is the full that
+// closes the run (vgc_run_close). The share's floor is at most half the full's headroom. So
+// the regime's peak follows the pacer's goal — the one-thread base and the low clamp of
+// cx-core-code#368 S2'' — as the regime-off heap does: young/budget.v reads 7 MB against 7
+// (x86-64; 11 before, under every knob). What it costs on that program, whose young records
+// nearly all survive to the next stop: one minor and one full a run where three cycles ran
+// before, twice the cycles. VGC_YOUNG_RUN_CAP=0: the triggers as before.
+// vgc_young_minor_test.v (test_no_cycle_of_a_run_triggers_past_the_full_cycles_goal).
+__global vgc_young_run_cap = true
+__global vgc_run_close = false
 __global vgc_minor_last_spans = u64(0)
 __global vgc_minor_last_objs = u64(0)
 // cx-home/v#56 lever 9: the spans whose cards the last minor cycle read
@@ -3857,6 +3871,11 @@ pub fn vgc_init() {
 			if mv >= 0 && mv <= 1000 {
 				vgc_young_minors = int(mv)
 			}
+		}
+		// https://github.com/cx-home/v/issues/118: 0 = a run's triggers are not held at the full goal
+		yrc_env := C.getenv(c'VGC_YOUNG_RUN_CAP')
+		if yrc_env != unsafe { nil } {
+			vgc_young_run_cap = C.atoll(yrc_env) != 0
 		}
 		// cx-home/v#56 lever 12: the live set the minors serve (0 = no bound)
 		ylive_env := C.getenv(c'VGC_YOUNG_LIVE_MB')

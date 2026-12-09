@@ -1705,6 +1705,11 @@ fn vgc_minor_plan(promote bool) bool {
 	if vgc_full_goal > 0 && marked >= vgc_full_goal {
 		return false
 	}
+	// https://github.com/cx-home/v/issues/118: the cycle whose trigger was held at the full
+	// cycle's goal closes the run (vgc_run_close, vgc_update_trigger)
+	if vgc_run_close {
+		return false
+	}
 	return true
 }
 
@@ -8169,21 +8174,45 @@ fn vgc_update_trigger() {
 	// 107 MB peak). The full cycle's rules are unchanged: its goal is the
 	// pacer's, recorded above, and the minors run inside it.
 	// vgc_young_wave_test.v.
+	// https://github.com/cx-home/v/issues/118: the run stays inside the full cycle's goal
+	// (vgc_young_run_cap doc, vgc_d_vgc.c.v). The share's floor is hr_min — a quarter of the
+	// STICKY marked set for one allocating thread, which every minor's promotions raise — so
+	// it is held at half the full's headroom (one minor always fits a run), and a trigger the
+	// share would carry to the full goal or past it is held AT that goal, never under the
+	// pacer's minimum progress (a sixteenth of the marked set); the cycle that runs there is
+	// the full that closes the run (vgc_run_close, read by vgc_minor_plan). Before, nothing
+	// held a run's triggers: young/budget.v (5 MB live, full goal 7,017 KB) triggered at
+	// 6,211, 8,692 and 11,402 KB and peaked at 11 MB against 7 with the regime off, under
+	// every pacing knob.
+	vgc_run_close = false
 	if vgc_minor_next(marked) {
-		mut share := (vgc_full_goal - vgc_full_marked) / u64(vgc_young_minors)
-		if share < hr_min {
-			share = hr_min
+		room := vgc_full_goal - vgc_full_marked
+		mut share := room / u64(vgc_young_minors)
+		mut share_lo := hr_min
+		if vgc_young_run_cap && share_lo > room / 2 {
+			share_lo = room / 2
+		}
+		if share < share_lo {
+			share = share_lo
 		}
 		share = vgc_goal_floor_extra(share, marked, vgc_goal_floor_bytes)
-		if marked + share < goal {
-			goal = marked + share
+		mut next := marked + share
+		if vgc_young_run_cap && next >= vgc_full_goal {
+			next = vgc_full_goal
+			if next < marked + marked / 16 {
+				next = marked + marked / 16
+			}
+			vgc_run_close = true
+		}
+		if next < goal {
+			goal = next
 		}
 		// https://github.com/cx-home/v/issues/118: the run's next trigger against the full
 		// cycle's goal, in KB (the cycle line prints whole MB)
 		if vgc_gctrace >= 2 {
-			C.fprintf(C.stderr, c'[gc %llu] run full_marked=%lluKB full_goal=%lluKB marked=%lluKB share=%lluKB next=%lluKB\n',
+			C.fprintf(C.stderr, c'[gc %llu] run full_marked=%lluKB full_goal=%lluKB marked=%lluKB share=%lluKB next=%lluKB close=%d\n',
 				vgc_heap.gc_cycle, vgc_full_marked / 1024, vgc_full_goal / 1024, marked / 1024,
-				share / 1024, goal / 1024)
+				share / 1024, goal / 1024, int(vgc_run_close))
 		}
 	}
 	C.vgc_atomic_store_u64(&vgc_heap.next_gc, goal)
