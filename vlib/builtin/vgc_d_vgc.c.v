@@ -2054,6 +2054,8 @@ __global vgc_minor_count = u64(0)
 __global vgc_minor_cycles = u64(0)
 __global vgc_full_marked = u64(0)
 __global vgc_full_goal = u64(0)
+__global vgc_run_close = false
+__global vgc_young_cap = true
 __global vgc_minor_last_spans = u64(0)
 __global vgc_minor_last_objs = u64(0)
 // cx-home/v#56 lever 9: the spans whose cards the last minor cycle read
@@ -3857,6 +3859,10 @@ pub fn vgc_init() {
 			if mv >= 0 && mv <= 1000 {
 				vgc_young_minors = int(mv)
 			}
+		}
+		ycap118_env := C.getenv(c'VGC_YOUNG_CAP')
+		if ycap118_env != unsafe { nil } {
+			vgc_young_cap = C.atoll(ycap118_env) != 0
 		}
 		// cx-home/v#56 lever 12: the live set the minors serve (0 = no bound)
 		ylive_env := C.getenv(c'VGC_YOUNG_LIVE_MB')

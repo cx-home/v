@@ -1705,6 +1705,10 @@ fn vgc_minor_plan(promote bool) bool {
 	if vgc_full_goal > 0 && marked >= vgc_full_goal {
 		return false
 	}
+	// PROBE cx-home/v#118: the cycle whose trigger was held at the full goal closes the run
+	if vgc_young_cap && vgc_run_close {
+		return false
+	}
 	return true
 }
 
@@ -8164,14 +8168,34 @@ fn vgc_update_trigger() {
 	// 107 MB peak). The full cycle's rules are unchanged: its goal is the
 	// pacer's, recorded above, and the minors run inside it.
 	// vgc_young_wave_test.v.
+	if !vgc_minor_this_cycle {
+		vgc_run_close = false
+	}
 	if vgc_minor_next(marked) {
-		mut share := (vgc_full_goal - vgc_full_marked) / u64(vgc_young_minors)
-		if share < hr_min {
-			share = hr_min
+		room := vgc_full_goal - vgc_full_marked
+		mut share := room / u64(vgc_young_minors)
+		mut fl := hr_min
+		if vgc_young_cap && fl > room / 2 {
+			fl = room / 2
+		}
+		if share < fl {
+			share = fl
 		}
 		share = vgc_goal_floor_extra(share, marked, vgc_goal_floor_bytes)
-		if marked + share < goal {
-			goal = marked + share
+		mut g := marked + share
+		if vgc_young_cap && g >= vgc_full_goal {
+			g = vgc_full_goal
+			if g < marked + marked / 16 {
+				g = marked + marked / 16
+			}
+			vgc_run_close = true
+		}
+		if g < goal {
+			goal = g
+		}
+		if vgc_gctrace >= 2 {
+			C.fprintf(C.stderr, c'[gc %llu] run full_marked=%lluKB full_goal=%lluKB marked=%lluKB share=%lluKB next=%lluKB close=%d\n',
+				vgc_heap.gc_cycle, vgc_full_marked / 1024, vgc_full_goal / 1024, marked / 1024, share / 1024, goal / 1024, int(vgc_run_close))
 		}
 	}
 	C.vgc_atomic_store_u64(&vgc_heap.next_gc, goal)
