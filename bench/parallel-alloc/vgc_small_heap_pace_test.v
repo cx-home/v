@@ -7,16 +7,20 @@
 // cx-core-code#368 / #392: the base under 32 MB is 50 % of marked, before and after an epoch
 // (pcore368-w3's policy read, issuecomment-7528669440: with K1 the 50 % base puts the walker rows
 // at Python's peak; 100 % read +1.1-3 MB). VGC_ONE_LIFT_BASE_PCT=100 is the base before the ruling.
+// cx-core-code#368 S2'' (design-core368d, issuecomment-7542840741): the base is 25 % of marked
+// before and after an epoch, with a 2 MB low clamp (vgc_headroom_floor_lo): on today's kit the
+// a-std walk by name reads walker 35.31 / default 35.89 MB against Python's 36.44 at 1.08x / 1.06x
+// instructions (pbm1 x5); 50 % read 38.50 / 39.14 MB.
 //
 // Shape (vgc_one_thread_cost_test's child): one thread holds LIVE bytes of 48-byte linked nodes and
 // allocates CHURN MB of 48-byte transients with no work between them (its collections cost far
 // over a tenth of its time, so the lift engages). Its collections come from VGC_GCTRACE=1.
 // Bars:
-//   (g) 14 MB live (under the ramp): no collection paces past 0.5 x the live set + 15 %, and the
-//       goal stays <= 1.5 x marked + 15 % — where the 200 % lift paced 2 x live (28 MB) and the
-//       100 % base 1 x live (14 MB).
+//   (g) 14 MB live (under the ramp): no collection paces past max(0.25 x the live set, the 2 MB
+//       low clamp) + 15 %, and the goal stays <= 1.25 x marked + 15 % — where the 200 % lift
+//       paced 2 x live (28 MB), the 100 % base 1 x live (14 MB) and the 50 % base 0.5 x (7 MB).
 //   (h) 14 MB live: the program still leaves the quarter (the lift engages): at most
-//       churn / (0.5 x live) x 1.25 + 8 collections.
+//       churn / (0.25 x live) x 1.25 + 8 collections.
 //   (i) VGC_ONE_LIFT_PCT=200 in the environment keeps the flat 200 % (the A/B arm): the same run
 //       paces past 1.5 x the live set.
 //   (j) VGC_ONE_LIFT_BASE_PCT=100 (the base before RULING 14:45 (1); the A/B arm) paces past
@@ -125,12 +129,16 @@ fn test_a_small_one_thread_heap_paces_to_its_live_set() {
 	}
 	r := run(churn_mb, live_bytes, '')
 	live_kb := u64(live_bytes / 1024)
-	bound_g := u64(f64(live_kb) * 0.5 * 1.15)
-	bound_goal := u64(f64(live_bytes / (1024 * 1024)) * 1.5 * 1.15)
-	bound_h := f64(churn_mb) / (0.5 * f64(live_bytes / (1024 * 1024))) * 1.25 + 8
+	mut allow_kb := live_kb / 4
+	if allow_kb < 2048 {
+		allow_kb = 2048
+	}
+	bound_g := u64(f64(allow_kb) * 1.15)
+	bound_goal := u64(f64(live_bytes / (1024 * 1024)) * 1.25 * 1.15)
+	bound_h := f64(churn_mb) / (f64(allow_kb) / 1024.0) * 1.25 + 8
 	println('vgc_small_heap_pace: ${live_kb} KB live, ${churn_mb} MB churn: ${r.cycles} cycles, steady max headroom ${r.max_kb} KB, last quarter max ${r.tail_kb} KB, max goal ${r.max_goal} MB, marked ${r.marked_m} MB (bars: (g) <= ${bound_g} KB, goal <= ${bound_goal} MB; (h) <= ${bound_h:.0f} cycles)')
-	assert r.max_kb <= bound_g, '(g) a one-thread program over ${live_kb} KB live paced ${r.max_kb} KB of headroom (bar 0.5 x live + 15 %: ${bound_g} KB)'
-	assert r.max_goal <= bound_goal, '(g) its goal reached ${r.max_goal} MB (bar 1.5 x marked + 15 %: ${bound_goal} MB)'
+	assert r.max_kb <= bound_g, '(g) a one-thread program over ${live_kb} KB live paced ${r.max_kb} KB of headroom (bar max(0.25 x live, 2 MB) + 15 %: ${bound_g} KB)'
+	assert r.max_goal <= bound_goal, '(g) its goal reached ${r.max_goal} MB (bar 1.25 x marked + 15 %: ${bound_goal} MB)'
 	assert f64(r.cycles) <= bound_h, '(h) it stayed at the quarter: ${r.cycles} cycles (bar ${bound_h:.0f})'
 }
 

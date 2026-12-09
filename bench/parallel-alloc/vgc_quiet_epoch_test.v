@@ -6,7 +6,8 @@
 // the count has risen by >= 64 since the last epoch and stood still for 2 collections, the collector
 // takes the epoch at that cycle's mark termination and promotes at the next stop. Under the epoch the
 // small-heap lift (C2: 100 % of marked under 32 MB) is 75 %. RULING (DISPATCHER, DECIDE-1) 14:45 ET
-// 12-08 (1): the base under 32 MB is 50 % before AND after the epoch (cx-core-code#368 / #392).
+// 12-08 (1): the base under 32 MB is 50 % before AND after the epoch (cx-core-code#368 / #392);
+// cx-core-code#368 S2'' (design-core368d, issuecomment-7542840741): 25 % before and after.
 // Bars (permanent/perm_quiet.v):
 //   (a) quiet: one epoch; the generation grows by >= 80 % of the loaded records and by at most the
 //       records + 1 MB (24 churned pages of transients are not kept); a full after the churn traces
@@ -15,7 +16,7 @@
 //   (b) VGC_QUIET_EPOCH=0: no epoch, the generation does not grow (< 5 % of the load), bad=0
 //   (c) rising (10 more noted records every collection): no epoch while it rises (epochs_mid, read
 //       at the end of the churn), bad=0
-//   (d) the lift at 14 MB marked reads 50 before the epoch and 50 after it (RULING 14:45 (1));
+//   (d) the lift at 14 MB marked reads 25 before the epoch and 25 after it (#368 S2'');
 //       VGC_ONE_LIFT_QUIET_PCT=100 keeps 100 after it; VGC_ONE_LIFT_BASE_PCT=100 keeps 100 before
 //   (e) under -d vgc_cm_verify (every cycle re-marked from zero) no miss, quiet and rising, x3
 // Each arm runs under VGC_CM=0 and VGC_CM=1.
@@ -60,13 +61,13 @@ fn test_quiet_epoch() {
 		assert grow * 5 >= load * 4, 'VGC_CM=${cm} (a) the load was not promoted (grew ${grow} KB of ${load}): ${q}'
 		assert grow <= load + 1024, 'VGC_CM=${cm} (a) the churn was promoted (grew ${grow} KB, load ${load}): ${q}'
 		assert field(q, 'traced1_kb') * 4 <= field(q, 'traced0_kb'), 'VGC_CM=${cm} (a) the full still traces the load: ${q}'
-		assert field(q, 'lift_before') == 50, 'VGC_CM=${cm} (d): ${q}'
-		assert field(q, 'lift_after') == 50, 'VGC_CM=${cm} (d): ${q}'
+		assert field(q, 'lift_before') == 25, 'VGC_CM=${cm} (d): ${q}'
+		assert field(q, 'lift_after') == 25, 'VGC_CM=${cm} (d): ${q}'
 		// (b)
 		off := run(exe, 'VGC_CM=${cm} ARM=quiet VGC_QUIET_EPOCH=0')
 		assert field(off, 'epochs') == 0, 'VGC_CM=${cm} (b): ${off}'
 		assert (field(off, 'perm1_kb') - field(off, 'perm0_kb')) * 20 < field(off, 'load_kb'), 'VGC_CM=${cm} (b) grew: ${off}'
-		assert field(off, 'lift_after') == 50, 'VGC_CM=${cm} (b)/(d): ${off}'
+		assert field(off, 'lift_after') == 25, 'VGC_CM=${cm} (b)/(d): ${off}'
 		// (c)
 		ris := run(exe, 'VGC_CM=${cm} ARM=rising')
 		assert field(ris, 'epochs_mid') == 0, 'VGC_CM=${cm} (c) an epoch while the count still rises: ${ris}'
@@ -74,7 +75,7 @@ fn test_quiet_epoch() {
 		keep := run(exe, 'VGC_CM=${cm} ARM=quiet VGC_ONE_LIFT_QUIET_PCT=100')
 		assert field(keep, 'epochs') == 1 && field(keep, 'lift_after') == 100, 'VGC_CM=${cm} (d) A/B: ${keep}'
 		base := run(exe, 'VGC_CM=${cm} ARM=quiet VGC_ONE_LIFT_BASE_PCT=100')
-		assert field(base, 'lift_before') == 100 && field(base, 'lift_after') == 50, 'VGC_CM=${cm} (d) base A/B: ${base}'
+		assert field(base, 'lift_before') == 100 && field(base, 'lift_after') == 25, 'VGC_CM=${cm} (d) base A/B: ${base}'
 	}
 }
 

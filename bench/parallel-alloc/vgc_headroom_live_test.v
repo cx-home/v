@@ -300,7 +300,9 @@ fn test_the_first_collection_triggers_at_the_one_thread_floor() {
 		return
 	}
 	one := carved_mb('')
-	four := carved_mb('VGC_HEADROOM_FLOOR_LO1_MB=4 ')
+	// the one-thread floor is clamped to the several-thread low clamp (vgc_headroom_floor_lo,
+	// 2 MB since cx-core-code#368 S2''), so the old trigger's arm raises both to 4 MB
+	four := carved_mb('VGC_HEADROOM_FLOOR_LO_MB=4 VGC_HEADROOM_FLOOR_LO1_MB=4 ')
 	println('vgc_headroom_live: start-up churn carved ${one:.3f} MB at the default first trigger, ${four:.3f} MB with it at 4 MB')
 	assert four >= 4.0, 'with the first trigger at 4 MB the churn carved only ${four:.3f} MB'
 	assert one < 3.0, 'the first collection did not come at the one-thread floor: ${one:.3f} MB carved (bar 3 MB)'
