@@ -106,7 +106,8 @@ $if macos {
 
 fn C.proc_pid_rusage(pid int, flavor int, buf voidptr) int
 fn C.getpid() int
-fn C.dprintf(fd int, fmt &char, ...voidptr) int
+fn C.vgc__ws(s &char) // the collector's own writer: write(2), no lock (vgc_platform.h)
+fn C.vgc__wdec(v u64) // a decimal through vgc__ws
 
 __global vgc_phi = [16]u64{}
 // 0 drain objs, 1 drain bytes, 2 drain perm objs, 3 drain perm bytes, 4 drain
@@ -3128,8 +3129,13 @@ fn vgc_quiet_epoch_tick() {
 		vgc_perm_request = true
 		vgc_survivor_at = 0 // cx-core-code#392 K3: a quiet epoch replaces a survivor window
 		if vgc_gctrace >= 1 {
-			C.fprintf(C.stderr, c'[gc %llu] quiet epoch %u at %llu noted\n', vgc_heap.gc_cycle,
-				vgc_quiet_epochs_n, vgc_ll_at_epoch)
+			C.vgc__ws(c'[gc ')
+			C.vgc__wdec(u64(vgc_heap.gc_cycle))
+			C.vgc__ws(c'] quiet epoch ')
+			C.vgc__wdec(u64(vgc_quiet_epochs_n))
+			C.vgc__ws(c' at ')
+			C.vgc__wdec(u64(vgc_ll_at_epoch))
+			C.vgc__ws(c' noted\n')
 		}
 		return
 	}
@@ -3148,14 +3154,24 @@ fn vgc_quiet_epoch_tick() {
 				vgc_perm_request = true
 				vgc_survivor_last_kb = kb
 				if vgc_gctrace >= 1 {
-					C.fprintf(C.stderr, c'[gc %llu] survivor epoch promote %llu KB of %llu KB permanent\n',
-						vgc_heap.gc_cycle, kb, vgc_perm_bytes / 1024)
+					C.vgc__ws(c'[gc ')
+					C.vgc__wdec(u64(vgc_heap.gc_cycle))
+					C.vgc__ws(c'] survivor epoch promote ')
+					C.vgc__wdec(u64(kb))
+					C.vgc__ws(c' KB of ')
+					C.vgc__wdec(u64(vgc_perm_bytes / 1024))
+					C.vgc__ws(c' KB permanent\n')
 				}
 			} else {
 				vgc_perm_cand_drop()
 				if vgc_gctrace >= 1 {
-					C.fprintf(C.stderr, c'[gc %llu] survivor epoch dropped (%llu KB over budget of %llu KB permanent)\n',
-						vgc_heap.gc_cycle, kb, vgc_perm_bytes / 1024)
+					C.vgc__ws(c'[gc ')
+					C.vgc__wdec(u64(vgc_heap.gc_cycle))
+					C.vgc__ws(c'] survivor epoch dropped (')
+					C.vgc__wdec(u64(kb))
+					C.vgc__ws(c' KB over budget of ')
+					C.vgc__wdec(u64(vgc_perm_bytes / 1024))
+					C.vgc__ws(c' KB permanent)\n')
 				}
 			}
 		}
@@ -3165,8 +3181,13 @@ fn vgc_quiet_epoch_tick() {
 		vgc_survivor_at = vgc_heap.gc_cycle + vgc_survivor_delay
 		vgc_survivor_epochs_n++
 		if vgc_gctrace >= 1 {
-			C.fprintf(C.stderr, c'[gc %llu] survivor epoch snapshot np=%llu KB rows=%llu KB\n',
-				vgc_heap.gc_cycle, (vgc_full_marked - vgc_perm_bytes) / 1024, vgc_survivor_rows_kb())
+			C.vgc__ws(c'[gc ')
+			C.vgc__wdec(u64(vgc_heap.gc_cycle))
+			C.vgc__ws(c'] survivor epoch snapshot np=')
+			C.vgc__wdec(u64((vgc_full_marked - vgc_perm_bytes) / 1024))
+			C.vgc__ws(c' KB rows=')
+			C.vgc__wdec(u64(vgc_survivor_rows_kb()))
+			C.vgc__ws(c' KB\n')
 		}
 	}
 }
@@ -3530,8 +3551,15 @@ fn vgc_gc_start_concurrent() {
 			vgc_cm_backoff = vgc_cm_backoff_len
 			// https://github.com/cx-home/v/issues/119: the back-off this cycle sets, on the trace
 			if vgc_gctrace >= 2 {
-				C.fprintf(C.stderr, c'[gc %llu] backoff cm=%d stops=%lluus stw_last=%lluus\n',
-					vgc_heap.gc_cycle, vgc_cm_backoff, vgc_cm_pause_ns / 1000, vgc_stw_last_pause_ns / 1000)
+				C.vgc__ws(c'[gc ')
+				C.vgc__wdec(u64(vgc_heap.gc_cycle))
+				C.vgc__ws(c'] backoff cm=')
+				C.vgc__wdec(u64(vgc_cm_backoff))
+				C.vgc__ws(c' stops=')
+				C.vgc__wdec(u64(vgc_cm_pause_ns / 1000))
+				C.vgc__ws(c'us stw_last=')
+				C.vgc__wdec(u64(vgc_stw_last_pause_ns / 1000))
+				C.vgc__ws(c'us\n')
 			}
 			if vgc_cm_backoff_len < 64 {
 				vgc_cm_backoff_len *= 2
@@ -3640,11 +3668,37 @@ fn vgc_gctrace_emit() {
 				vgc_mtr_rs[w * 8 + k] = 0
 			}
 		}
-		C.dprintf(2, c'[gc %llu] drain objs=%llu KB=%llu perm_objs=%llu perm_KB=%llu large_objs=%llu large_KB=%llu rescan_dirt_objs=%llu rescan_dirt_KB=%llu rescan_yb_objs=%llu rescan_yb_KB=%llu defer_named=%llu defer_named_KB=%llu named_perm=%llu named_perm_KB=%llu\n',
-			voidptr(u64(vgc_heap.gc_cycle)), voidptr(vgc_mtr[0]), voidptr(vgc_mtr[1] / 1024), voidptr(vgc_mtr[2]),
-			voidptr(vgc_mtr[3] / 1024), voidptr(vgc_mtr[4]), voidptr(vgc_mtr[5] / 1024), voidptr(rs[0]),
-			voidptr(rs[1] / 1024), voidptr(rs[2]), voidptr(rs[3] / 1024), voidptr(vgc_mtr_defer[0]),
-			voidptr(vgc_mtr_defer[1] / 1024), voidptr(vgc_perm_named_n), voidptr(vgc_perm_named_bytes / 1024))
+		C.vgc__ws(c'[gc ')
+		C.vgc__wdec(u64(vgc_heap.gc_cycle))
+		C.vgc__ws(c'] drain objs=')
+		C.vgc__wdec(u64(vgc_mtr[0]))
+		C.vgc__ws(c' KB=')
+		C.vgc__wdec(u64(vgc_mtr[1] / 1024))
+		C.vgc__ws(c' perm_objs=')
+		C.vgc__wdec(u64(vgc_mtr[2]))
+		C.vgc__ws(c' perm_KB=')
+		C.vgc__wdec(u64(vgc_mtr[3] / 1024))
+		C.vgc__ws(c' large_objs=')
+		C.vgc__wdec(u64(vgc_mtr[4]))
+		C.vgc__ws(c' large_KB=')
+		C.vgc__wdec(u64(vgc_mtr[5] / 1024))
+		C.vgc__ws(c' rescan_dirt_objs=')
+		C.vgc__wdec(u64(rs[0]))
+		C.vgc__ws(c' rescan_dirt_KB=')
+		C.vgc__wdec(u64(rs[1] / 1024))
+		C.vgc__ws(c' rescan_yb_objs=')
+		C.vgc__wdec(u64(rs[2]))
+		C.vgc__ws(c' rescan_yb_KB=')
+		C.vgc__wdec(u64(rs[3] / 1024))
+		C.vgc__ws(c' defer_named=')
+		C.vgc__wdec(u64(vgc_mtr_defer[0]))
+		C.vgc__ws(c' defer_named_KB=')
+		C.vgc__wdec(u64(vgc_mtr_defer[1] / 1024))
+		C.vgc__ws(c' named_perm=')
+		C.vgc__wdec(u64(vgc_perm_named_n))
+		C.vgc__ws(c' named_perm_KB=')
+		C.vgc__wdec(u64(vgc_perm_named_bytes / 1024))
+		C.vgc__ws(c'\n')
 		vgc_mtr_defer[0] = 0
 		vgc_mtr_defer[1] = 0
 		mut pt := [6]u64{}
@@ -3654,10 +3708,48 @@ fn vgc_gctrace_emit() {
 				vgc_mtr_ptr[w * 8 + k] = 0
 			}
 		}
-		C.dprintf(2, c'[gc %llu] ptr rescan=%llu/%llu/%llu drain=%llu/%llu/%llu (permanent/marked/new)\n',
-			voidptr(u64(vgc_heap.gc_cycle)), voidptr(pt[0]), voidptr(pt[1]), voidptr(pt[2]), voidptr(pt[3]),
-			voidptr(pt[4]), voidptr(pt[5]))
-		C.dprintf(2, c'[gc %llu] instr clear=%llu susp=%llu data=%llu stacks=%llu mark=%llu (rootshade=%llu rescan=%llu pmark=%llu drain=%llu) count=%llu sweep=%llu end=%llu\n', voidptr(u64(vgc_heap.gc_cycle)), voidptr(vgc_phi[1] - vgc_phi[0]), voidptr(vgc_phi[2] - vgc_phi[1]), voidptr(vgc_phi[3] - vgc_phi[2]), voidptr(vgc_phi[4] - vgc_phi[3]), voidptr(vgc_phi[5] - vgc_phi[4]), voidptr(vgc_phi[8] - vgc_phi[4]), voidptr(vgc_phi[9] - vgc_phi[8]), voidptr(vgc_phi[11] - vgc_phi[10]), voidptr(vgc_phi[5] - vgc_phi[11]), voidptr(vgc_phi[6] - vgc_phi[5]), voidptr(vgc_phi[7] - vgc_phi[6]), voidptr(vgc_instr_now() - vgc_phi[7]))
+		C.vgc__ws(c'[gc ')
+		C.vgc__wdec(u64(vgc_heap.gc_cycle))
+		C.vgc__ws(c'] ptr rescan=')
+		C.vgc__wdec(u64(pt[0]))
+		C.vgc__ws(c'/')
+		C.vgc__wdec(u64(pt[1]))
+		C.vgc__ws(c'/')
+		C.vgc__wdec(u64(pt[2]))
+		C.vgc__ws(c' drain=')
+		C.vgc__wdec(u64(pt[3]))
+		C.vgc__ws(c'/')
+		C.vgc__wdec(u64(pt[4]))
+		C.vgc__ws(c'/')
+		C.vgc__wdec(u64(pt[5]))
+		C.vgc__ws(c' (permanent/marked/new)\n')
+		C.vgc__ws(c'[gc ')
+		C.vgc__wdec(u64(vgc_heap.gc_cycle))
+		C.vgc__ws(c'] instr clear=')
+		C.vgc__wdec(u64(vgc_phi[1] - vgc_phi[0]))
+		C.vgc__ws(c' susp=')
+		C.vgc__wdec(u64(vgc_phi[2] - vgc_phi[1]))
+		C.vgc__ws(c' data=')
+		C.vgc__wdec(u64(vgc_phi[3] - vgc_phi[2]))
+		C.vgc__ws(c' stacks=')
+		C.vgc__wdec(u64(vgc_phi[4] - vgc_phi[3]))
+		C.vgc__ws(c' mark=')
+		C.vgc__wdec(u64(vgc_phi[5] - vgc_phi[4]))
+		C.vgc__ws(c' (rootshade=')
+		C.vgc__wdec(u64(vgc_phi[8] - vgc_phi[4]))
+		C.vgc__ws(c' rescan=')
+		C.vgc__wdec(u64(vgc_phi[9] - vgc_phi[8]))
+		C.vgc__ws(c' pmark=')
+		C.vgc__wdec(u64(vgc_phi[11] - vgc_phi[10]))
+		C.vgc__ws(c' drain=')
+		C.vgc__wdec(u64(vgc_phi[5] - vgc_phi[11]))
+		C.vgc__ws(c') count=')
+		C.vgc__wdec(u64(vgc_phi[6] - vgc_phi[5]))
+		C.vgc__ws(c' sweep=')
+		C.vgc__wdec(u64(vgc_phi[7] - vgc_phi[6]))
+		C.vgc__ws(c' end=')
+		C.vgc__wdec(u64(vgc_instr_now() - vgc_phi[7]))
+		C.vgc__ws(c'\n')
 		C.vgc_gctrace_phases(u64(vgc_heap.gc_cycle), vgc_ph_us(vgc_gc_t0, vgc_ph[0]), vgc_ph_us(vgc_ph[0],
 			vgc_ph[1]), vgc_ph_us(vgc_ph[1], vgc_ph[2]), vgc_ph_us(vgc_ph[2], vgc_ph[3]), vgc_ph_us(vgc_ph[3],
 			vgc_ph[4]), vgc_ph_us(vgc_ph[4], vgc_ph[5]), vgc_ph_us(vgc_ph[5], vgc_ph[6]), vgc_ph_us(vgc_ph[6],
@@ -8210,9 +8302,21 @@ fn vgc_update_trigger() {
 		// https://github.com/cx-home/v/issues/118: the run's next trigger against the full
 		// cycle's goal, in KB (the cycle line prints whole MB)
 		if vgc_gctrace >= 2 {
-			C.fprintf(C.stderr, c'[gc %llu] run full_marked=%lluKB full_goal=%lluKB marked=%lluKB share=%lluKB next=%lluKB close=%d\n',
-				vgc_heap.gc_cycle, vgc_full_marked / 1024, vgc_full_goal / 1024, marked / 1024,
-				share / 1024, goal / 1024, int(vgc_run_close))
+			C.vgc__ws(c'[gc ')
+			C.vgc__wdec(u64(vgc_heap.gc_cycle))
+			C.vgc__ws(c'] run full_marked=')
+			C.vgc__wdec(u64(vgc_full_marked / 1024))
+			C.vgc__ws(c'KB full_goal=')
+			C.vgc__wdec(u64(vgc_full_goal / 1024))
+			C.vgc__ws(c'KB marked=')
+			C.vgc__wdec(u64(marked / 1024))
+			C.vgc__ws(c'KB share=')
+			C.vgc__wdec(u64(share / 1024))
+			C.vgc__ws(c'KB next=')
+			C.vgc__wdec(u64(goal / 1024))
+			C.vgc__ws(c'KB close=')
+			C.vgc__wdec(u64(int(vgc_run_close)))
+			C.vgc__ws(c'\n')
 		}
 	}
 	C.vgc_atomic_store_u64(&vgc_heap.next_gc, goal)
@@ -8649,8 +8753,17 @@ fn vgc_owner_stash_hand(self_idx int) {
 	}
 	$if vgc_own_stats ? {
 		if vgc_heap.gc_cycle % 64 == 0 {
-			C.fprintf(C.stderr, c'vgc_own cycle=%llu seen=%llu handed=%llu headroom=%llu threads=%d\n',
-				u64(vgc_heap.gc_cycle), vgc_own_seen, vgc_own_handed, goal - marked, vgc_acct_threads)
+			C.vgc__ws(c'vgc_own cycle=')
+			C.vgc__wdec(u64(vgc_heap.gc_cycle))
+			C.vgc__ws(c' seen=')
+			C.vgc__wdec(u64(vgc_own_seen))
+			C.vgc__ws(c' handed=')
+			C.vgc__wdec(u64(vgc_own_handed))
+			C.vgc__ws(c' headroom=')
+			C.vgc__wdec(u64(goal - marked))
+			C.vgc__ws(c' threads=')
+			C.vgc__wdec(u64(vgc_acct_threads))
+			C.vgc__ws(c'\n')
 		}
 	}
 	// the tally is this stop's only: zero the slots it touched
