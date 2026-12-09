@@ -7225,6 +7225,61 @@ fn vgc_one_lift_next(runs int, lifted bool, at_term bool, expensive bool, cheap 
 	return n, lifted || n >= vgc_one_lift_after
 }
 
+
+// vgc_one_lift_reading answers (expensive, cheap) for the one-thread lift's rule
+// (vgc_one_lift_next) from a cycle's cost and mutator interval: over the band's grow line (a
+// tenth) and not blocked, or under its shrink line (a fiftieth) or blocked. `lifted` / `k`: the
+// pacer is lifted, k the lift factor over the quarter (vgc_one_lift_k).
+fn vgc_one_lift_reading(cost u64, interval u64, lifted bool, k u64, blocked bool) (bool, bool) {
+	over := cost * vgc_overhead_grow_div > interval
+	return over && !blocked, blocked || (!over && cost * vgc_overhead_shrink_div < interval)
+}
+
+// vgc_one_lift_k is the lift factor over the quarter at `marked`: the lifted bound's percent of
+// marked (vgc_one_lift_pct_at) over the quarter's (vgc_one_thread_pct), at least 1.
+fn vgc_one_lift_k(marked u64) u64 {
+	q := if vgc_one_thread_pct > 0 { vgc_one_thread_pct } else { u64(25) }
+	k := vgc_one_lift_pct_at(marked) / q
+	return if k < 1 { u64(1) } else { k }
+}
+
+// vgc_one_lift_history_selftest checks that the one-thread lift's state is a function of the
+// program's reading, not of its history (https://github.com/cx-home/cx-core-code/issues/396,
+// bench/parallel-alloc/vgc_one_lift_history_test.v): for a quarter reading r (cost over interval
+// at the quarter) and a lift factor k, a lifted pacer reads r / k; driven 20 readings from both
+// start states with the reading each state takes, both must end in the same state and keep it
+// over the last 10. 0 = ok, else 100 x the r case (1-5) + 10 x the k case (1-3) + the start that
+// moved (1 not lifted, 2 lifted) or 9 for two different ends.
+pub fn vgc_one_lift_history_selftest() u32 {
+	interval := u64(1000000)
+	rs := [u64(30000), 50000, 90000, 120000, 200000] // r = 0.03, 0.05, 0.09, 0.12, 0.2 of it
+	ks := [u64(2), 4, 8]
+	for ri, rq in rs {
+		for ki, k in ks {
+			mut ends := [false, false]
+			for si in 0 .. 2 {
+				mut runs := 0
+				mut lifted := si == 1
+				mut last10 := lifted
+				for step in 0 .. 20 {
+					cost := if lifted { rq / k } else { rq }
+					exp, cheap := vgc_one_lift_reading(cost, interval, lifted, k, false)
+					runs, lifted = vgc_one_lift_next(runs, lifted, true, exp, cheap)
+					if step == 9 {
+						last10 = lifted
+					} else if step > 9 && lifted != last10 {
+						return u32(100 * (ri + 1) + 10 * (ki + 1) + si + 1)
+					}
+				}
+				ends[si] = lifted
+			}
+			if ends[0] != ends[1] {
+				return u32(100 * (ri + 1) + 10 * (ki + 1) + 9)
+			}
+		}
+	}
+	return 0
+}
 // vgc_one_lift_applies says whether the one-thread lift (https://github.com/cx-home/v/issues/94,
 // RULING 94-CARVE (b): the carve allowance of an expensive ONE-thread program) is this stop's to
 // take, for `live` live mutators of which the stop counted `acct` past 64 KB: not when eight or
@@ -7837,9 +7892,12 @@ fn vgc_update_trigger() {
 		if vgc_own_forced {
 			vgc_one_lift_runs, vgc_one_lifted = 0, false
 		} else {
+			// cx-core-code#396: the lift reads its own reading of the cycle (vgc_one_lift_reading)
+			lift_k := if vgc_one_lifted { vgc_one_lift_k(marked) } else { u64(1) }
+			lexp, lcheap := vgc_one_lift_reading(cost, interval, vgc_one_lifted, lift_k, blocked)
 			vgc_one_lift_runs, vgc_one_lifted = vgc_one_lift_next(vgc_one_lift_runs,
 				vgc_one_lifted, one && vgc_one_thread_small(marked) && vgc_one_thread_lift
-				&& vgc_headroom_adaptive_floor && cpu_read && lift_one, expensive, cheap)
+				&& vgc_headroom_adaptive_floor && cpu_read && lift_one, lexp, lcheap)
 		}
 		// Ceiling = a flat, deliberately SMALL cap (see the vgc_headroom_cap doc:
 		// growing past it measured as pure space burn on every workload probed —
