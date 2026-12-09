@@ -7211,18 +7211,38 @@ fn vgc_pace_one_thread(nt int, acct int, prev int, live int, was_one bool, cycle
 // vgc_one_lift_next answers (runs, lifted) after a cycle (https://github.com/cx-home/v/issues/94;
 // vgc_one_thread_lift doc, vgc_d_vgc.c.v): runs counts the band's readings in a row over its grow
 // line (a tenth) while one allocating thread paced at the quarter (`at_term`); at
-// vgc_one_lift_after of them the pacer is lifted. Lifted holds through the readings between the
-// band's lines, as the band's own headroom does, and through cycles that paced as several (a
-// put-docs batch's workers come and go), and ends at a reading under the shrink line (`cheap`).
+// vgc_one_lift_after of them the pacer is lifted. Lifted, the readings are the quarter-equivalent
+// ones (vgc_one_lift_reading: the cost x the lift factor, cx-core-code#396) and runs counts them
+// in a row under the grow line: at vgc_one_lift_after of them, or one under the shrink line
+// (`cheap`), the lift ends; so one quarter reading decides the state, whatever the start. Lifted
+// holds through cycles that paced as several (a put-docs batch's workers come and go).
 fn vgc_one_lift_next(runs int, lifted bool, at_term bool, expensive bool, cheap bool) (int, bool) {
 	if cheap {
 		return 0, false
 	}
-	if !expensive || !at_term {
+	if !at_term {
 		return 0, lifted
 	}
+	if lifted {
+		// cx-core-code#396: runs counts the scaled readings in a row under the grow line; at
+		// vgc_one_lift_after of them the lift ends, as that many over it began it
+		if expensive {
+			return 0, true
+		}
+		n := runs + 1
+		if n >= vgc_one_lift_after {
+			return 0, false
+		}
+		return n, true
+	}
+	if !expensive {
+		return 0, false
+	}
 	n := runs + 1
-	return n, lifted || n >= vgc_one_lift_after
+	if n >= vgc_one_lift_after {
+		return 0, true
+	}
+	return n, false
 }
 
 
@@ -7231,8 +7251,11 @@ fn vgc_one_lift_next(runs int, lifted bool, at_term bool, expensive bool, cheap 
 // tenth) and not blocked, or under its shrink line (a fiftieth) or blocked. `lifted` / `k`: the
 // pacer is lifted, k the lift factor over the quarter (vgc_one_lift_k).
 fn vgc_one_lift_reading(cost u64, interval u64, lifted bool, k u64, blocked bool) (bool, bool) {
-	over := cost * vgc_overhead_grow_div > interval
-	return over && !blocked, blocked || (!over && cost * vgc_overhead_shrink_div < interval)
+	// cx-core-code#396: lifted, the reading is the quarter-equivalent one (the cost x k): both
+	// lines read the reading the quarter would have taken, so one number decides the state
+	c := if lifted { cost * k } else { cost }
+	over := c * vgc_overhead_grow_div > interval
+	return over && !blocked, blocked || (!over && c * vgc_overhead_shrink_div < interval)
 }
 
 // vgc_one_lift_k is the lift factor over the quarter at `marked`: the lifted bound's percent of
@@ -7600,8 +7623,12 @@ pub fn vgc_one_lift_selftest() u32 {
 	if r3 != 0 || l3 {
 		return 3
 	}
-	r4, l4 := vgc_one_lift_next(5, true, true, false, false)
-	if r4 != 0 || !l4 {
+	// cx-core-code#396: lifted, one scaled reading under the grow line holds the lift, two in a row
+	// end it, and a reading over the line starts the count again
+	r4, l4 := vgc_one_lift_next(0, true, true, false, false)
+	_, l4b := vgc_one_lift_next(1, true, true, false, false)
+	r4c, l4c := vgc_one_lift_next(1, true, true, true, false)
+	if r4 != 1 || !l4 || l4b || r4c != 0 || !l4c {
 		return 4
 	}
 	// a cheap reading ends the lift
