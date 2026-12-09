@@ -146,19 +146,18 @@ fn test_the_full_cycles_goal_bounds_the_minors() {
 	defer {
 		os.rm(exe) or {}
 	}
-	// cx-core-code#368 S2'' moved the one-thread small-heap pacing (base 25 %, 2 MB low clamp): the
-	// regime-off peak fell to 14 MB while the minors' peak stayed at 22 MB (bar 21), so both
-	// arms read under the knobs this bar was cut on; the young regime following the new base is
-	// https://github.com/cx-home/v/issues/118
-	knobs := 'VGC_ONE_LIFT_BASE_PCT=50 VGC_ONE_LIFT_QUIET_PCT=50 VGC_HEADROOM_FLOOR_LO_MB=4 '
-	off := os.execute(knobs + 'VGC_GCTRACE=2 STEPS=400 ${os.quoted_path(exe)}')
+	// https://github.com/cx-home/v/issues/118: both arms under the default knobs. After
+	// cx-core-code#368 S2'' (base 25 %, 2 MB low clamp) the regime-off peak fell to 14 MB and the
+	// minors' stayed at 22 (x86-64: 7 and 11) until a run's triggers were held at the full
+	// cycle's goal (the row below)
+	off := os.execute('VGC_GCTRACE=2 STEPS=400 ${os.quoted_path(exe)}')
 	assert off.exit_code == 0, off.output
 	d0 := done_line(off.output)
 	assert d0.contains(' bad=0 '), off.output
 	assert d0.contains(' minors=0 '), off.output
 	peak0 := d0.all_after('peak_mb=').all_before(' ').int()
 	assert peak0 > 0, off.output
-	r := os.execute(knobs + 'VGC_YOUNG=1 VGC_GCTRACE=2 STEPS=400 ${os.quoted_path(exe)}')
+	r := os.execute('VGC_YOUNG=1 VGC_GCTRACE=2 STEPS=400 ${os.quoted_path(exe)}')
 	assert r.exit_code == 0, r.output
 	d := done_line(r.output)
 	assert d.contains(' bad=0 '), r.output
@@ -169,4 +168,54 @@ fn test_the_full_cycles_goal_bounds_the_minors() {
 	ml := minor_lines(r.output)
 	assert ml.len > 0, r.output
 	assert ml.all(it.all_after('minor n=').all_before(' ').int() < 8), 'a run of minors reached the cap:\n${r.output}'
+}
+
+fn kb(line string, key string) u64 {
+	return line.all_after(' ${key}=').all_before('KB').u64()
+}
+
+// https://github.com/cx-home/v/issues/118: a run of minors stays inside the full cycle's goal.
+// Every cycle of a run (the minors and the full that closes it) triggers at the sticky marked
+// set plus its share, held at the last full cycle's goal — never under the pacer's minimum
+// progress, a sixteenth of the marked set. VGC_GCTRACE=2 prints each such trigger on a `run`
+// line. Before, nothing held it: young/budget.v's triggers read 6,211, 8,692 and 11,402 KB
+// against a 7,017 KB goal (each share a quarter of the sticky set, which every minor's
+// promotions raise), so the regime's peak was 11 MB against 7 with the regime off and no
+// pacing knob moved it. Read under the default knobs and under the knobs before
+// cx-core-code#368 S2'': the minors' peak stays within a quarter of the regime-off peak.
+fn test_no_cycle_of_a_run_triggers_past_the_full_cycles_goal() {
+	exe := build('young/budget.v', '')
+	defer {
+		os.rm(exe) or {}
+	}
+	for knobs in ['', 'VGC_ONE_LIFT_BASE_PCT=50 VGC_ONE_LIFT_QUIET_PCT=50 VGC_HEADROOM_FLOOR_LO_MB=4 '] {
+		off := os.execute(knobs + 'STEPS=400 ${os.quoted_path(exe)}')
+		assert off.exit_code == 0, off.output
+		peak0 := done_line(off.output).all_after('peak_mb=').all_before(' ').int()
+		assert peak0 > 0, off.output
+		r := os.execute(knobs + 'VGC_YOUNG=1 VGC_GCTRACE=2 STEPS=400 ${os.quoted_path(exe)}')
+		assert r.exit_code == 0, r.output
+		d := done_line(r.output)
+		assert d.contains(' bad=0 '), r.output
+		assert d.all_after('minors=').all_before(' ').int() > 0, 'no minor cycle ran:\n${r.output}'
+		runs := r.output.split_into_lines().filter(it.contains('] run full_marked='))
+		assert runs.len > 0, 'no run line:\n${r.output}'
+		mut worst := u64(0)
+		for line in runs {
+			goal := kb(line, 'full_goal')
+			marked := kb(line, 'marked')
+			next := kb(line, 'next')
+			mut bound := marked + marked / 16
+			if bound < goal {
+				bound = goal
+			}
+			if next > bound + 2 && next - bound > worst {
+				worst = next - bound
+			}
+			assert next <= bound + 2, 'a run triggers ${next - bound} KB past the full goal (${knobs}): ${line}\n${r.output}'
+		}
+		peak := d.all_after('peak_mb=').all_before(' ').int()
+		println('vgc_young_minor run cap: knobs="${knobs.trim_space()}" runs=${runs.len} worst_over_kb=${worst} peak_mb=${peak} off_peak_mb=${peak0}')
+		assert peak * 4 <= peak0 * 5, 'the minors carried the peak heap to ${peak} MB against ${peak0} MB with the regime off (${knobs}):\n${r.output}'
+	}
 }
