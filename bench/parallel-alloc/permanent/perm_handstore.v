@@ -15,7 +15,10 @@
 // ARM=arr   two threads: the other thread collects while set / push / insert
 //           store fresh objects into many permanent arrays with spare capacity.
 //
-// Prints 'arm=<arm> perm=<bool> bad=<n> missed=<n> ' and exits 1 when bad != 0.
+// ROUNDS=<r> repeats the arm r times (fresh holders and a new permanent epoch
+// each round; the two-thread arms hit in most rounds, not in every one).
+// Prints 'arm=<arm> perm=<bool> bad=<n> missed=<n> ' (bad summed over the
+// rounds) and exits 1 when bad != 0.
 module main
 
 import os
@@ -177,44 +180,57 @@ fn main() {
 	pad := if arm == 'map1' { 'x'.repeat(64000) } else { '' }
 	mut bad := 0
 	mut perm := false
+	rounds := (os.getenv_opt('ROUNDS') or { '1' }).int()
 	if arm == 'arr' {
-		mut hs := mk_arr(n)
-		vgc_set_permanent()
-		gc_collect()
-		gc_collect()
-		perm = vgc_test_in_perm_span(voidptr(hs[n / 2].arr.data))
-		mut f := &Flag{}
-		t := spawn collector(mut f)
-		fill_arr(mut hs)
-		f.stop = true
-		t.wait()
-		gc_collect()
-		junk(200000)
-		gc_collect()
-		junk(200000)
-		bad = check_arr(hs)
-	} else if arm == 'map1' || arm == 'map2' {
-		mut hs := mk(n, pad)
-		vgc_set_permanent()
-		gc_collect()
-		gc_collect()
-		perm = vgc_test_in_perm_span(voidptr(hs[n / 2]))
-		to := if arm == 'map1' { 4 } else { 8 }
-		if arm == 'map1' {
-			fill_map(mut hs, 3, 4, pad)
-			junk(2000)
-		} else {
+		// each round: fresh arrays, a new permanent epoch, the stores under the
+		// other thread's collections — a hit is likely, not certain, in one round
+		for _ in 0 .. rounds {
+			mut hs := mk_arr(n)
+			vgc_set_permanent()
+			gc_collect()
+			gc_collect()
+			perm = vgc_test_in_perm_span(voidptr(hs[n / 2].arr.data))
 			mut f := &Flag{}
 			t := spawn collector(mut f)
-			fill_map(mut hs, 3, 8, pad)
+			fill_arr(mut hs)
 			f.stop = true
 			t.wait()
+			gc_collect()
+			junk(200000)
+			gc_collect()
+			junk(200000)
+			bad += check_arr(hs)
+			if !perm {
+				break
+			}
 		}
-		gc_collect()
-		junk(200000)
-		gc_collect()
-		junk(200000)
-		bad = check_map(hs, to, pad)
+	} else if arm == 'map1' || arm == 'map2' {
+		for _ in 0 .. rounds {
+			mut hs := mk(n, pad)
+			vgc_set_permanent()
+			gc_collect()
+			gc_collect()
+			perm = vgc_test_in_perm_span(voidptr(hs[n / 2]))
+			to := if arm == 'map1' { 4 } else { 8 }
+			if arm == 'map1' {
+				fill_map(mut hs, 3, 4, pad)
+				junk(2000)
+			} else {
+				mut f := &Flag{}
+				t := spawn collector(mut f)
+				fill_map(mut hs, 3, 8, pad)
+				f.stop = true
+				t.wait()
+			}
+			gc_collect()
+			junk(200000)
+			gc_collect()
+			junk(200000)
+			bad += check_map(hs, to, pad)
+			if !perm {
+				break
+			}
+		}
 	} else {
 		eprintln('unknown ARM ${arm}')
 		exit(2)
