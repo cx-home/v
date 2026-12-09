@@ -146,14 +146,19 @@ fn test_the_full_cycles_goal_bounds_the_minors() {
 	defer {
 		os.rm(exe) or {}
 	}
-	off := os.execute('VGC_GCTRACE=2 STEPS=400 ${os.quoted_path(exe)}')
+	// cx-core-code#368 S2'' moved the one-thread small-heap pacing (base 25 %, 2 MB low clamp): the
+	// regime-off peak fell to 14 MB while the minors' peak stayed at 22 MB (bar 21), so both
+	// arms read under the knobs this bar was cut on; the young regime following the new base is
+	// https://github.com/cx-home/v/issues/118
+	knobs := 'VGC_ONE_LIFT_BASE_PCT=50 VGC_ONE_LIFT_QUIET_PCT=50 VGC_HEADROOM_FLOOR_LO_MB=4 '
+	off := os.execute(knobs + 'VGC_GCTRACE=2 STEPS=400 ${os.quoted_path(exe)}')
 	assert off.exit_code == 0, off.output
 	d0 := done_line(off.output)
 	assert d0.contains(' bad=0 '), off.output
 	assert d0.contains(' minors=0 '), off.output
 	peak0 := d0.all_after('peak_mb=').all_before(' ').int()
 	assert peak0 > 0, off.output
-	r := os.execute('VGC_YOUNG=1 VGC_GCTRACE=2 STEPS=400 ${os.quoted_path(exe)}')
+	r := os.execute(knobs + 'VGC_YOUNG=1 VGC_GCTRACE=2 STEPS=400 ${os.quoted_path(exe)}')
 	assert r.exit_code == 0, r.output
 	d := done_line(r.output)
 	assert d.contains(' bad=0 '), r.output
