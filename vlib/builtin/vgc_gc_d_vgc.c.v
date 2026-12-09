@@ -6515,6 +6515,9 @@ fn vgc_do_sweep() {
 		vgc_ks_count = 0
 		vgc_ks_overflow = 0
 	}
+	if vgc_pool_census != 0 {
+		vgc_pool_census_emit() // cx-core-code#368 S5: the pool at the trigger, before the sweep
+	}
 	// cx-home/v#16: the per-span bit work on the pool, then the verdicts
 	// (recycle / relink) applied here, by this thread, in slot order.
 	C.vgc_atomic_store_u32(&vgc_walk_active, 1)

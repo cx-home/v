@@ -3511,6 +3511,10 @@ pub fn vgc_init() {
 		// 1: the pacing line per cycle; 2: the phase line too (cx-home/v#15)
 		vgc_gctrace = u32(C.atoll(trace_env))
 	}
+	census_env := C.getenv(c'VGC_POOL_CENSUS')
+	if census_env != unsafe { nil } && C.atoll(census_env) > 0 {
+		vgc_pool_census = 1 // cx-core-code#368 S5: the pool census line at each sweep
+	}
 	// decimal digits only, 0..100; anything else keeps the default (atoll read
 	// `abc`, `0x1e` and an empty value as 0 — the gate silently off)
 	vgc_grow_gate_pct = vgc_env_pct(c'VGC_GROW_GATE_PCT', vgc_grow_gate_pct)
@@ -6297,6 +6301,185 @@ fn vgc_pool_trim_decommit(mut span VGC_Span) {
 	vgc_pool_push(mut span)
 }
 
+// ── cx-core-code#368 S5: the pool census at the trigger (VGC_POOL_CENSUS=1) ──
+// An env-gated trace line, no behaviour change: at each sweep's start (the
+// world stopped, before the sweep frees anything, i.e. the peak instant the
+// phase line's spans_in_use reads) it names the spans that are carved and
+// committed but hold no object, so the rule that strands them can be told:
+// by size (npages 1 / 2 / 3-4 / 5-16 / 17+), by arena kind (small / plain /
+// frames), by age (cycles since pooled: 0 / 1 / 2 / 3+), hot or cold, and by
+// hardware page: free vgc pages on a hardware page every vgc page of which is
+// free (returnable as a whole page) against free vgc pages that share their
+// hardware page with a span in use (stranded: no trim can return them on a
+// 16 KB-page host). It also counts the carves since the last census (the
+// requests the pool did not serve) by size, and new arenas. Off (0) costs one
+// integer test a sweep and one a carve.
+__global vgc_pool_census = u32(0)
+__global vgc_census_carves = [6]u64{}
+__global vgc_census_carve_kind = [3]u64{}
+__global vgc_census_new_arenas = u64(0)
+
+fn vgc_census_np_bucket(n u32) int {
+	return if n <= 1 {
+		0
+	} else if n == 2 {
+		1
+	} else if n <= 4 {
+		2
+	} else if n <= 16 {
+		3
+	} else {
+		4
+	}
+}
+
+fn vgc_census_carve(npages u32, kind u8, new_arena bool) {
+	vgc_census_carves[vgc_census_np_bucket(npages)]++
+	if kind <= vgc_kind_small {
+		vgc_census_carve_kind[kind]++
+	}
+	if new_arena {
+		vgc_census_new_arenas++
+	}
+}
+
+// vgc_pool_census_emit writes the census line. The world is stopped and the
+// collector holds the pool lock (vgc_do_sweep's contract).
+fn vgc_pool_census_emit() {
+	cyc := u32(vgc_heap.gc_cycle)
+	mut hot_n := u64(0)
+	mut hot_pages := u64(0)
+	mut cold_n := u64(0)
+	mut cold_pages := u64(0)
+	mut other_n := u64(0)
+	mut other_pages := u64(0)
+	mut used_n := u64(0)
+	mut used_pages := u64(0)
+	mut used_free_slot := u64(0) // bytes of in-use spans' slots no object holds
+	mut used_tail := u64(0) // bytes of in-use spans past their last slot
+	mut used_large := u64(0) // in-use spans of one object
+	mut np := [5]u64{}
+	mut kd := [3]u64{}
+	mut age := [4]u64{}
+	for i in 0 .. vgc_heap.nspans {
+		s := unsafe { vgc_heap.allspans[i] }
+		if s == unsafe { nil } || s.npages == 0 {
+			continue
+		}
+		if s.in_use {
+			used_n++
+			used_pages += u64(s.npages)
+			if s.nelems > 0 && s.elem_size > 0 {
+				// slots no object holds at the trigger (garbage is still counted as
+				// allocated: the sweep has not run) and the span's tail past its slots
+				if s.nelems > s.alloc_count {
+					used_free_slot += u64(s.nelems - s.alloc_count) * u64(s.elem_size)
+				}
+				span_bytes := u64(s.npages) * u64(vgc_page_size)
+				slots := u64(s.nelems) * u64(s.elem_size)
+				if span_bytes > slots {
+					used_tail += span_bytes - slots
+				}
+				if s.nelems == 1 {
+					used_large++
+				}
+			}
+			continue
+		}
+		if !s.pooled {
+			other_n++
+			other_pages += u64(s.npages)
+			continue
+		}
+		if s.decommitted {
+			cold_n++
+			cold_pages += u64(s.npages)
+			continue
+		}
+		hot_n++
+		hot_pages += u64(s.npages)
+		np[vgc_census_np_bucket(s.npages)]++
+		ai := vgc_arena_of(s.base)
+		if ai >= 0 {
+			k := unsafe { vgc_heap.arenas[ai].kind }
+			if k <= vgc_kind_small {
+				kd[k]++
+			}
+		}
+		a := cyc - s.pool_gen
+		ai3 := if a >= 3 { 3 } else { int(a) }
+		age[ai3]++
+	}
+	// hardware pages: walk every arena's carved range a hardware page at a time
+	mut hw_free := u64(0) // free vgc pages on wholly free hardware pages (hot)
+	mut hw_free_cold := u64(0) // the same, cold
+	mut hw_strand := u64(0) // hot free vgc pages beside a page in use
+	mut hw_strand_cold := u64(0) // cold free vgc pages beside a page in use
+	mut pg := usize(C.vgc_os_page())
+	if pg < vgc_page_size {
+		pg = vgc_page_size
+	}
+	per := pg / vgc_page_size
+	for ai in 0 .. vgc_heap.narenas {
+		a := unsafe { &vgc_heap.arenas[ai] }
+		if a.page_span == unsafe { nil } || a.used == 0 {
+			continue
+		}
+		npg := usize(a.used) / vgc_page_size
+		mut p := usize(0)
+		for p < npg {
+			mut nh := u64(0)
+			mut nc := u64(0)
+			mut nu := u64(0)
+			for q in p .. p + per {
+				if q >= npg {
+					nu++ // the tail past the carve: not free pool memory
+					continue
+				}
+				s := unsafe { &VGC_Span(voidptr(a.page_span[q])) }
+				if s == unsafe { nil } || s.in_use || !s.pooled {
+					nu++
+				} else if s.decommitted {
+					nc++
+				} else {
+					nh++
+				}
+			}
+			if nu == 0 {
+				hw_free += nh
+				hw_free_cold += nc
+			} else {
+				hw_strand += nh
+				hw_strand_cold += nc
+			}
+			p += per
+		}
+	}
+	C.dprintf(2, c'[gc %llu] census used=%llu hot=%llu/%lluKB cold=%llu/%lluKB other=%llu/%lluKB np1=%llu np2=%llu np3_4=%llu np5_16=%llu np17=%llu small=%llu plain=%llu frames=%llu age0=%llu age1=%llu age2=%llu age3=%llu hwfree=%lluKB hwfree_cold=%lluKB strand=%lluKB strand_cold=%lluKB\n',
+		voidptr(u64(cyc)), voidptr(used_n), voidptr(hot_n), voidptr(hot_pages * vgc_page_size / 1024),
+		voidptr(cold_n), voidptr(cold_pages * vgc_page_size / 1024), voidptr(other_n),
+		voidptr(other_pages * vgc_page_size / 1024), voidptr(np[0]), voidptr(np[1]), voidptr(np[2]),
+		voidptr(np[3]), voidptr(np[4]), voidptr(kd[0]), voidptr(kd[2]), voidptr(kd[1]), voidptr(age[0]),
+		voidptr(age[1]), voidptr(age[2]), voidptr(age[3]), voidptr(hw_free * vgc_page_size / 1024),
+		voidptr(hw_free_cold * vgc_page_size / 1024), voidptr(hw_strand * vgc_page_size / 1024),
+		voidptr(hw_strand_cold * vgc_page_size / 1024))
+	C.dprintf(2, c'[gc %llu] census inuse spans=%llu KB=%llu freeslotKB=%llu tailKB=%llu large=%llu\n',
+		voidptr(u64(cyc)), voidptr(used_n), voidptr(used_pages * vgc_page_size / 1024),
+		voidptr(used_free_slot / 1024), voidptr(used_tail / 1024), voidptr(used_large))
+	C.dprintf(2, c'[gc %llu] census carves np1=%llu np2=%llu np3_4=%llu np5_16=%llu np17=%llu plain=%llu frames=%llu small=%llu new_arenas=%llu\n',
+		voidptr(u64(cyc)), voidptr(vgc_census_carves[0]), voidptr(vgc_census_carves[1]),
+		voidptr(vgc_census_carves[2]), voidptr(vgc_census_carves[3]), voidptr(vgc_census_carves[4]),
+		voidptr(vgc_census_carve_kind[0]), voidptr(vgc_census_carve_kind[1]),
+		voidptr(vgc_census_carve_kind[2]), voidptr(vgc_census_new_arenas))
+	for k in 0 .. 6 {
+		vgc_census_carves[k] = 0
+	}
+	for k in 0 .. 3 {
+		vgc_census_carve_kind[k] = 0
+	}
+	vgc_census_new_arenas = 0
+}
+
 // vgc_pool_decommit_pages returns the pooled range [base, base + size) to the
 // OS, widened to whole hardware pages where the vgc pages it would share a
 // hardware page with are themselves pooled (cx-private#1886). vgc_os_decommit
@@ -7836,6 +8019,9 @@ fn vgc_span_alloc_once(npages_in u32, floor u32, may_wait bool) (&VGC_Span, bool
 	if vgc_gctrace >= 3 && base != 0 {
 		vgc_gctrace_carve_emit(npages, 0, arena_idx, kinds)
 	}
+	if vgc_pool_census != 0 && base != 0 {
+		vgc_census_carve(npages, kind, false)
+	}
 	if base != 0 && npages <= u32(vgc_max_pooled_pages) {
 		// An in-arena carve of a pooled size: the pool held no span covering
 		// it. Beside an idle pool that is the v#14 ratchet — ask the next sweep
@@ -7936,6 +8122,9 @@ fn vgc_span_alloc_once(npages_in u32, floor u32, may_wait bool) (&VGC_Span, bool
 		base = usize(mem)
 		if vgc_gctrace >= 3 {
 			vgc_gctrace_carve_emit(npages, 1, arena_idx, kinds)
+		}
+		if vgc_pool_census != 0 {
+			vgc_census_carve(npages, kind, true)
 		}
 		// Register in address map for O(1) lookup
 		C.vgc_addr_map_register(usize(mem), asize, arena_idx)
