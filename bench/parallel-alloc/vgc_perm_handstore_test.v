@@ -16,12 +16,16 @@
 //          64 KB key into each at VGC_NEXT_GC_MB=1 (the key clone allocates
 //          between the call and the stores); the verifier counts no miss.
 //   map2 — the other thread collecting while 5 new keys go into each of
-//          20,000 permanent maps, 2 rounds; every value reads back.
+//          20,000 permanent maps; every value reads back.
 //   arr  — the other thread collecting while ONE push_many of 256 fresh
-//          objects goes into each of 2,000 permanent arrays, 4 rounds
-//          (a fresh epoch each); every element reads back.
+//          objects goes into each of 8,000 permanent arrays; every
+//          element reads back.
 // Each arm under VGC_CM=0 and VGC_CM=1. On 92a1f7d2e8 (no second call):
-// map1 missed=1, map2 / arr lose values.
+// map1 missed=1 in every run (the deterministic red); map2 and arr hit by
+// chance (a stop inside a copy a few hundred ns wide): red 19 and 12 of 20
+// runs at these sizes. ROUNDS=<r> (perm_handstore.v) repeats an arm for a
+// stronger witness run by hand; the suite keeps one round (4 rounds of arr
+// took ~7 min under load).
 //
 // Run: ./v -gc e -cc cc test bench/parallel-alloc/vgc_perm_handstore_test.v
 module main
@@ -67,7 +71,7 @@ fn test_stores_into_permanent_maps_and_arrays_while_another_thread_collects() {
 		os.rm(exe) or {}
 	}
 	for cm in ['0', '1'] {
-		run_arm(exe, 'ARM=map2 N=20000 ROUNDS=2 VGC_CM=${cm}')
-		run_arm(exe, 'ARM=arr N=2000 ROUNDS=4 VGC_CM=${cm}')
+		run_arm(exe, 'ARM=map2 N=20000 VGC_CM=${cm}')
+		run_arm(exe, 'ARM=arr N=8000 VGC_CM=${cm}')
 	}
 }
