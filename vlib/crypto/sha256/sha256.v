@@ -223,11 +223,15 @@ pub fn sum224(data []u8) []u8 {
 fn block(mut dig Digest, p []u8) {
 	// The ARMv8 cryptography extension where the C compiler has it (every
 	// Apple silicon build): about an order of magnitude faster than the
-	// generic step, byte-identical digests; block_generic everywhere else.
+	// generic step, byte-identical digests; the x86 SHA extensions where
+	// CPUID reports them (sha256block_x86.h); block_generic everywhere else.
 	$if !tinyc {
 		n := p.len / chunk
 		if n > 0 && dig.h.len == 8 {
 			if unsafe { C.v_sha256_block_arm64(&dig.h[0], &p[0], usize(n)) } == 1 {
+				return
+			}
+			if unsafe { C.v_sha256_block_x86(&dig.h[0], &p[0], usize(n)) } == 1 {
 				return
 			}
 		}
