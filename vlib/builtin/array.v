@@ -469,6 +469,11 @@ pub fn (mut a array) ensure_cap(required int) {
 	new_data := a.alloc_array_data_like_uninit(new_size)
 	$if vgc_concurrent ? {
 		if !use_noscan_data {
+			// cx-home/v#120: no second call after the copy (vgc_wb_store_after) is
+			// needed here: the buffer is fresh and named only by the stack, so it is
+			// in the young range or no candidate of a permanent epoch's snapshot, and
+			// vgc_perm_exclude_stack_refs keeps a stack-named object out of a promotion;
+			// the pointers copied were reachable from the old buffer at any stop between.
 			vgc_wb_store_into(new_data) // concurrent-mark barrier: existing elements copied into the grown buffer
 		}
 	}
@@ -1213,6 +1218,8 @@ pub fn (a &array) clone_to_depth(depth int) array {
 	if a.data != 0 && source_capacity_in_bytes > 0 {
 		$if vgc_concurrent ? {
 			if !arr.uses_noscan_data() {
+				// cx-home/v#120: no second call needed — a fresh buffer named only by
+				// the stack (the rule at ensure_cap's copy above)
 				vgc_wb_store_into(arr.data) // concurrent-mark barrier: cloned elements copied into fresh buffer
 			}
 		}
