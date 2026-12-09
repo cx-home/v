@@ -1348,9 +1348,10 @@ __global vgc_headroom_thread_live_x = u64(8)
 // and one of 32 MB or more is bounded by the marked set as before. The 8 MB
 // vgc_headroom_min and the minimum-progress budget follow the adaptive floor
 // down. VGC_HEADROOM_ADAPTIVE_FLOOR=0 restores the fixed floor;
-// VGC_HEADROOM_FLOOR_LO_MB sets the low clamp (decimal MB, default 4).
+// VGC_HEADROOM_FLOOR_LO_MB sets the low clamp (decimal MB, default 2: cx-core-code#368 S2'',
+// with the 25 % small-heap lift base, vgc_one_lift_base_pct; was 4).
 __global vgc_headroom_adaptive_floor = true
-__global vgc_headroom_floor_lo = u64(4) * 1024 * 1024
+__global vgc_headroom_floor_lo = u64(2) * 1024 * 1024
 
 // vgc_several_floor_lo answers the low clamp of the several-thread adaptive floor
 // clamp(2 x marked, lo, live_floor) for a cycle that marked `marked` bytes with `threads`
@@ -1536,7 +1537,11 @@ __global vgc_one_lift_flat = false
 // with K1 (#392) the 50 % base puts the walker rows at Python's peak — kit 40.1 MB, trunk 42.3 MB
 // against Python's 41.3-41.9 (pcore368-w3, one binary x3, issuecomment-7528669440); 100 % read
 // trunk's pre-epoch peak 44.5. VGC_ONE_LIFT_BASE_PCT=<n> (100: the base before the ruling).
-__global vgc_one_lift_base_pct = u64(50)
+// cx-core-code#368 S2'' (design-core368d, issuecomment-7542840741): 25 % (was 50), with the
+// quiet base and a 2 MB low headroom clamp (vgc_headroom_floor_lo) — on today's kit (connector
+// 32573c1) the a-std walk by name reads walker 35.31 / default 35.89 MB against Python's 36.44 at
+// 1.08x / 1.06x instructions (pbm1 x5); the ramp still climbs to 200 % at 64 MB marked.
+__global vgc_one_lift_base_pct = u64(25)
 const vgc_one_lift_ramp_lo = u64(32) << 20
 const vgc_one_lift_ramp_hi = u64(64) << 20
 
@@ -1586,8 +1591,8 @@ __global vgc_quiet_epoch_min = u64(64)
 __global vgc_quiet_epoch_cycles = u32(2)
 // under a load-quiet epoch a collection traces little more than the program's own data, so the
 // small-heap lift is vgc_one_lift_quiet_pct of marked under the ramp (VGC_ONE_LIFT_QUIET_PCT=<n>);
-// 50, as the base before the epoch (RULING 14:45 ET 12-08 (1), vgc_one_lift_base_pct; was 75)
-__global vgc_one_lift_quiet_pct = u64(50)
+// 25, as the base before the epoch (cx-core-code#368 S2'', vgc_one_lift_base_pct; was 50, 75)
+__global vgc_one_lift_quiet_pct = u64(25)
 
 // vgc_note_long_lived counts one long-lived object built after the start-up epoch (see above).
 @[markused]
