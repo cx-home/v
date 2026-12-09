@@ -1858,6 +1858,13 @@ __global vgc_cm_min_ns = u64(1000) * 1000
 // again after them; a probe that loses doubles the backoff (8 .. 64), one
 // that wins resets it. VGC_CM=1 ignores the feedback.
 __global vgc_stw_last_pause_ns = u64(0)
+// https://github.com/cx-home/v/issues/119: the marked set (bytes) of the stop-the-world full
+// whose pause vgc_stw_last_pause_ns holds. A concurrent cycle over a larger marked set is
+// judged against that pause scaled to its own marked set (vgc_cm_stw_ref_ns): in a growing
+// heap the only stop-the-world full may be the program's first collection at ~1 MB, and a
+// 28 MB concurrent full's ~1.3 ms of stops 'lost' to its ~2.5 ms pause, sending the next
+// full stop-the-world over the whole heap (93 ms at 54 MB on ardec-dev3).
+__global vgc_stw_last_marked = u64(0)
 __global vgc_cm_backoff = int(0)
 __global vgc_cm_backoff_len = int(8)
 // cx-private#1910 cut 1: the concurrent middle's births. Every object the
@@ -2263,6 +2270,19 @@ pub fn vgc_full_goal_probe() u64 {
 // cycle's stop is not written there (cx-home/v#56 lever 11).
 pub fn vgc_stw_last_pause_probe() u64 {
 	return vgc_stw_last_pause_ns
+}
+
+// vgc_cm_stw_ref_ns answers the stop-the-world pause a concurrent cycle over
+// `marked` bytes is judged by (https://github.com/cx-home/v/issues/119): the last
+// stop-the-world full's pause, scaled by the marked sets when this one is the
+// larger — a stop-the-world full's mark and sweep grow with what it marks, so
+// a pause taken over 1 MB is no reference for a full over 28 MB. Never below
+// the pause itself: a smaller marked set keeps the reference as it was.
+fn vgc_cm_stw_ref_ns(marked u64) u64 {
+	if vgc_stw_last_marked == 0 || marked <= vgc_stw_last_marked {
+		return vgc_stw_last_pause_ns
+	}
+	return u64(f64(vgc_stw_last_pause_ns) * (f64(marked) / f64(vgc_stw_last_marked)))
 }
 
 // vgc_last_full_probe reports the last FULL cycle's mark (ns: the stop-the-world
