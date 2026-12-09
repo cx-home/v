@@ -3523,6 +3523,11 @@ fn vgc_gc_start_concurrent() {
 		// in floating garbage, the netting takes the rest)
 		if vgc_cm_pause_ns * 2 >= vgc_stw_last_pause_ns {
 			vgc_cm_backoff = vgc_cm_backoff_len
+			// https://github.com/cx-home/v/issues/119: the back-off this cycle sets, on the trace
+			if vgc_gctrace >= 2 {
+				C.fprintf(C.stderr, c'[gc %llu] cm backoff=%d stops=%lluus stw_last=%lluus\n',
+					vgc_heap.gc_cycle, vgc_cm_backoff, vgc_cm_pause_ns / 1000, vgc_stw_last_pause_ns / 1000)
+			}
 			if vgc_cm_backoff_len < 64 {
 				vgc_cm_backoff_len *= 2
 			}
@@ -8172,6 +8177,13 @@ fn vgc_update_trigger() {
 		share = vgc_goal_floor_extra(share, marked, vgc_goal_floor_bytes)
 		if marked + share < goal {
 			goal = marked + share
+		}
+		// https://github.com/cx-home/v/issues/118: the run's next trigger against the full
+		// cycle's goal, in KB (the cycle line prints whole MB)
+		if vgc_gctrace >= 2 {
+			C.fprintf(C.stderr, c'[gc %llu] run full_marked=%lluKB full_goal=%lluKB marked=%lluKB share=%lluKB next=%lluKB\n',
+				vgc_heap.gc_cycle, vgc_full_marked / 1024, vgc_full_goal / 1024, marked / 1024,
+				share / 1024, goal / 1024)
 		}
 	}
 	C.vgc_atomic_store_u64(&vgc_heap.next_gc, goal)
