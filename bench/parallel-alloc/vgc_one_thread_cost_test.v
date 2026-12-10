@@ -31,6 +31,11 @@
 //       heavy_churn_mb: well under a tenth of its time) keeps the quarter — the memory rows the term exists
 //       for (cx-examples#296/#297, cx-home/v#56): the headroom of its last
 //       quarter of collections stays at most 2 x the term.
+//       https://github.com/cx-home/v/issues/116: the last quarter is read over a
+//       steady state — heavy_churn_mb is 64 (about 54 collections at the quarter,
+//       a 14-collection tail), not 16 (7-15 collections, a 2-4 collection tail), so
+//       one expensive reading in the ramp (gc 2-3, the headroom still over the
+//       term) and the cycles the lift holds after it are not the whole tail.
 //   (d) RULING (OPERATOR) 94-CARVE (b), 07:45 ET 11-27: the bounded carve
 //       allowance — an expensive one-thread program (lifted off the quarter:
 //       two readings over the band's tenth in a row) paces up to GOGC=200,
@@ -69,7 +74,7 @@ const node_bytes = 48
 const churn_mb = 768
 const parent_work = 40
 const heavy_work = 8000
-const heavy_churn_mb = 16
+const heavy_churn_mb = 64
 const small_live_bytes = 1024 * 1024
 const small_churn_mb = 256
 
