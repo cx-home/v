@@ -1858,6 +1858,14 @@ __global vgc_cm_min_ns = u64(1000) * 1000
 // again after them; a probe that loses doubles the backoff (8 .. 64), one
 // that wins resets it. VGC_CM=1 ignores the feedback.
 __global vgc_stw_last_pause_ns = u64(0)
+// https://github.com/cx-home/v/issues/119: the marked set (bytes) of the stop-the-world full
+// whose pause vgc_stw_last_pause_ns holds, written beside it by a stop-the-world full only (not
+// a minor). A concurrent cycle over a larger marked set is judged against that pause bounded
+// by what the cycle measured for itself (vgc_cm_ref_ns): in a growing heap the only
+// stop-the-world full may be the program's first collection at ~1 MB, and a 38 MB concurrent
+// cycle's 1 ms of stops 'lost' to its 1.6 ms pause, sending the next full stop-the-world over
+// the whole heap (45 ms at 47 MB on pbm1, 93 ms at 54 MB on ardec-dev3).
+__global vgc_stw_last_marked = u64(0)
 __global vgc_cm_backoff = int(0)
 __global vgc_cm_backoff_len = int(8)
 // cx-private#1910 cut 1: the concurrent middle's births. Every object the
@@ -2263,6 +2271,56 @@ pub fn vgc_full_goal_probe() u64 {
 // cycle's stop is not written there (cx-home/v#56 lever 11).
 pub fn vgc_stw_last_pause_probe() u64 {
 	return vgc_stw_last_pause_ns
+}
+
+// vgc_cm_ref_ns answers the stop-the-world pause a concurrent cycle's stops are judged by
+// (https://github.com/cx-home/v/issues/119, design issuecomment-7570970507): p and m0 the
+// last stop-the-world full's pause and marked set, m this cycle's marked set, own this
+// cycle's two stops plus its own mark (what a stop-the-world full over the same marked set
+// does: roots, count and sweep, plus the mark). Over a marked set no larger than m0 (or with
+// no m0) the measured pause is the reference. Over a larger one the pause scaled by the
+// marked sets, bounded by own — the scaling alone is no measurement (a start-up full costs
+// 1.6 ms a MB against the steady 0.94, so it turned half the pause into about a quarter) —
+// and never under p: a cycle the pause kept concurrent stays concurrent.
+fn vgc_cm_ref_ns(p u64, m0 u64, m u64, own u64) u64 {
+	if m0 == 0 || m <= m0 {
+		return p
+	}
+	scaled := u64(f64(p) * (f64(m) / f64(m0)))
+	mut r := if scaled < own { scaled } else { own }
+	if r < p {
+		r = p
+	}
+	return r
+}
+
+// vgc_cm_ref_selftest checks vgc_cm_ref_ns (bench/parallel-alloc/vgc_cm_ref_rule_test.v):
+// 0 = ok, else the number of the first failed row.
+pub fn vgc_cm_ref_selftest() u32 {
+	us := u64(1000)
+	kb := u64(1024)
+	mb := 1024 * kb
+	// pbm1's red run (pv119c/red-1.out): the scaled pause (~69 ms) is over own
+	if vgc_cm_ref_ns(1570 * us, 879 * kb, 38 * mb, 37008 * us) != 37008 * us {
+		return 1
+	}
+	// a marked set no larger than the reference's keeps the measured pause
+	if vgc_cm_ref_ns(2000 * us, 4 * mb, 3 * mb, 50000 * us) != 2000 * us {
+		return 2
+	}
+	// a grown heap whose scaled pause is under own: the scaled pause
+	if vgc_cm_ref_ns(1000 * us, 1 * mb, 4 * mb, 10000 * us) != 4000 * us {
+		return 3
+	}
+	// own under the measured pause: the measured pause
+	if vgc_cm_ref_ns(2000 * us, 1 * mb, 8 * mb, 1500 * us) != 2000 * us {
+		return 4
+	}
+	// no marked set beside the pause: the measured pause
+	if vgc_cm_ref_ns(2000 * us, 0, 8 * mb, 50000 * us) != 2000 * us {
+		return 5
+	}
+	return 0
 }
 
 // vgc_last_full_probe reports the last FULL cycle's mark (ns: the stop-the-world
