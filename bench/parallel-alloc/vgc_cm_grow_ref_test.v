@@ -8,9 +8,19 @@
 // to it by microseconds: the next full ran stop-the-world over the whole heap
 // (93 ms at 54 MB). young/grow.v under the default regime (VGC_CM 2) and
 // VGC_GCTRACE=2 grows the live set from nothing to 48 MB with 1 MB of young
-// garbage after each 256 KB batch. Red on dd6f9536d0: a stop-the-world full
-// after the first concurrent one (a `backoff cm=` line before it); green: every
-// full after the first concurrent one is concurrent, x5.
+// garbage after each 256 KB batch.
+// The claim (ruling https://github.com/cx-home/v/issues/119#issuecomment-7571782933), over
+// the cycles whose marked set is 4 MB or more (past the start-up full's set and the 1 ms
+// entry rule):
+//   (A) no stale back-off: a `backoff cm=` line with ref= and own= is current when
+//       ref > stw_last or own <= stw_last; a line without ref= (judged against stw_last
+//       itself) is stale when its cycle's own stop1 + middle + stop2 (its `cm` line) is
+//       over stw_last — red on main in every run that sets the back-off, wherever it is set;
+//   (B) every stop-the-world full after the first concurrent cycle sits inside the cm=<n>
+//       cycles of a back-off that passed (A) — a quiet run prints stw_after=[], and a full
+//       a load-lengthened stop sent stop-the-world against a current reference is the
+//       collector working as designed (right_backoff=);
+//   at least one concurrent cycle ran at 4 MB or more.
 module main
 
 import os
@@ -45,6 +55,8 @@ fn test_a_growing_heap_runs_no_stop_the_world_full_after_its_first_concurrent_on
 	mut cm := []int{}
 	mut backoff := []string{}
 	mut pause := map[int]string{}
+	mut marked := map[int]int{}
+	mut own_cm := map[int]int{} // a concurrent cycle's stop1 + middle + stop2, us
 	for line in lines {
 		id := gc_id(line)
 		if id < 0 {
@@ -52,22 +64,63 @@ fn test_a_growing_heap_runs_no_stop_the_world_full_after_its_first_concurrent_on
 		}
 		if line.contains('] marked=') {
 			cycles << id
+			marked[id] = line.all_after(' marked=').all_before('MB').int()
 			pause[id] = line.all_after(' marked=').all_before(' goal=') + ' ' +
 				line.all_after(' pause=').all_before(' ')
 		} else if line.contains('] cm stop1=') {
 			cm << id
+			own_cm[id] = line.all_after(' stop1=').all_before(' ').int() +
+				line.all_after(' middle=').all_before(' ').int() +
+				line.all_after(' stop2=').all_before(' ').int()
 		} else if line.contains('] backoff cm=') {
 			backoff << line
 		}
 	}
 	assert cm.len >= 1, 'no concurrent cycle ran\n${r.output}'
 	first := cm[0]
+	assert cm.filter((marked[it] or { 0 }) >= 4).len >= 1, 'no concurrent cycle ran at 4 MB or more\n${r.output}'
+	// (A)
+	mut stale := []string{}
+	mut right := []string{}
+	mut held := map[int]int{} // a back-off that passed (A): its cycle -> cm=<n>
+	for line in backoff {
+		id := gc_id(line)
+		if (marked[id] or { 0 }) < 4 {
+			continue
+		}
+		stw_last := line.all_after(' stw_last=').all_before('us').int()
+		mut current := false
+		if line.contains(' ref=') && line.contains(' own=') {
+			ref := line.all_after(' ref=').all_before('us').int()
+			own := line.all_after(' own=').all_before('us').int()
+			current = ref > stw_last || own <= stw_last
+		} else {
+			current = (own_cm[id] or { 0 }) <= stw_last
+		}
+		if current {
+			right << line.all_after('] ')
+			held[id] = line.all_after(' backoff cm=').all_before(' ').int()
+		} else {
+			stale << line.all_after('] ')
+		}
+	}
+	// (B)
 	mut stw := []string{}
 	for id in cycles {
-		if id > first && id !in cm {
+		if id <= first || id in cm || (marked[id] or { 0 }) < 4 {
+			continue
+		}
+		mut explained := false
+		for bid, n in held {
+			if bid < id && id - bid <= n {
+				explained = true
+			}
+		}
+		if !explained {
 			stw << 'gc ${id} (${pause[id] or { '?' }})'
 		}
 	}
-	println('vgc_cm_grow_ref: cycles=${cycles.len} cm=${cm.len} first_cm=${first} stw_after=${stw} backoff=${backoff.len} ${done[0]}')
-	assert stw.len == 0, 'stop-the-world fulls after the first concurrent cycle (gc ${first}): ${stw}; back-offs: ${backoff}\n${r.output}'
+	println('vgc_cm_grow_ref: cycles=${cycles.len} cm=${cm.len} first_cm=${first} stw_after=${stw} stale_backoff=${stale.len} right_backoff=${right} ${done[0]}')
+	assert stale.len == 0, '(A) back-offs judged against a stale reference (the last stop-the-world pause over a smaller marked set, under this cycle\'s own stops + mark): ${stale}\n${r.output}'
+	assert stw.len == 0, '(B) stop-the-world fulls after the first concurrent cycle (gc ${first}) with no current back-off behind them: ${stw}; back-offs: ${backoff}\n${r.output}'
 }
