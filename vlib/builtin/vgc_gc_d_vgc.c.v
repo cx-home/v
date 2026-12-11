@@ -7512,19 +7512,19 @@ fn vgc_heap_footprint() u64 {
 }
 
 // vgc_one_lift_tenth_bound is the 10/10 rule's headroom bound for a lifted one-thread pacer
-// (https://github.com/cx-home/cx-core-code/issues/417, DESIGN-417): from the headroom it ran (`hr`,
-// at least the lift's marked-set bound `lift`), up by what the heap's footprint `fp` is under a
-// tenth over `ref` (the footprint at the lift's bound), down by what it is over, never under `lift`.
-// At the lift's bound this is lift + ref / 10; the band raises the headroom toward it while the
-// collections read over a tenth of the mutator's time.
-fn vgc_one_lift_tenth_bound(lift u64, hr u64, fp u64, ref u64) u64 {
-	target := ref + ref / 10
-	mut b := if hr > lift { hr } else { lift }
-	if fp <= target {
-		return b + (target - fp)
+// (https://github.com/cx-home/cx-core-code/issues/417, DESIGN-417): the lift's marked-set bound
+// `lift` plus a tenth of the heap's footprint `fp` (spans in use plus the pool) read without the
+// headroom raised over `lift` (`hr` - `lift`: the dead bytes a larger interval keeps sit in the
+// footprint byte for byte), so a raised headroom does not raise its own bound. The lift raises the
+// headroom while the collections read over a tenth of the mutator's time (the band); this caps
+// what it spends to a tenth of the heap.
+fn vgc_one_lift_tenth_bound(lift u64, fp u64, hr u64) u64 {
+	mut base := fp
+	if hr > lift {
+		extra := hr - lift
+		base = if extra < base { base - extra } else { u64(0) }
 	}
-	over := fp - target
-	return if b > lift + over { b - over } else { lift }
+	return lift + base / 10
 }
 
 // vgc_one_lift_tenth_selftest checks vgc_one_lift_tenth_bound and that the lift's state still
@@ -7532,25 +7532,20 @@ fn vgc_one_lift_tenth_bound(lift u64, hr u64, fp u64, ref u64) u64 {
 // of the first failed case.
 pub fn vgc_one_lift_tenth_selftest() u32 {
 	mb := u64(1024 * 1024)
-	// at the lift's bound (2 MB) over an 8 MB heap: 2.8 MB
-	if vgc_one_lift_tenth_bound(2 * mb, 2 * mb, 8 * mb, 8 * mb) != 2 * mb + 8 * mb / 10 {
+	// a 2 MB lift over an 8 MB heap at the lift: 2.8 MB
+	if vgc_one_lift_tenth_bound(2 * mb, 8 * mb, 2 * mb) != 2 * mb + 8 * mb / 10 {
 		return 1
 	}
-	// raised to 2.8 MB, the heap a tenth over: it holds
-	if vgc_one_lift_tenth_bound(2 * mb, 2 * mb + 8 * mb / 10, 8 * mb + 8 * mb / 10, 8 * mb) != 2 * mb + 8 * mb / 10 {
+	// raised to 2.8 MB, the heap grew by the 0.8 MB: the same bound (no ratchet)
+	if vgc_one_lift_tenth_bound(2 * mb, 8 * mb + 8 * mb / 10, 2 * mb + 8 * mb / 10) != 2 * mb + 8 * mb / 10 {
 		return 2
 	}
-	// the heap grew 0.4 MB past the tenth: the bound comes down 0.4 MB
-	if vgc_one_lift_tenth_bound(2 * mb, 3 * mb, 8 * mb + 8 * mb / 10 + 4 * mb / 10, 8 * mb) != 3 * mb - 4 * mb / 10 {
+	// a headroom under the lift reads the whole footprint; no footprint: the lift
+	if vgc_one_lift_tenth_bound(2 * mb, 8 * mb, mb) != 2 * mb + 8 * mb / 10 {
 		return 7
 	}
-	// far over: never under the lift's own bound
-	if vgc_one_lift_tenth_bound(2 * mb, 3 * mb, 16 * mb, 8 * mb) != 2 * mb {
+	if vgc_one_lift_tenth_bound(2 * mb, 0, 3 * mb) != 2 * mb {
 		return 8
-	}
-	// a headroom under the lift starts from the lift
-	if vgc_one_lift_tenth_bound(2 * mb, mb, 8 * mb, 8 * mb) != 2 * mb + 8 * mb / 10 {
-		return 9
 	}
 	// two readings over a tenth lift; one under a fiftieth ends it
 	mut runs, mut lifted := vgc_one_lift_next(0, false, true, true, false)
@@ -8334,11 +8329,7 @@ fn vgc_update_trigger() {
 				// https://github.com/cx-home/cx-core-code/issues/417: the 10/10 bound
 				// (vgc_one_lift_tenth_bound) where it is over the marked-set one
 				if vgc_one_lift_tenth {
-					fp := vgc_heap_footprint()
-					if vgc_headroom <= lift || vgc_one_lift_fp_ref == 0 {
-						vgc_one_lift_fp_ref = fp
-					}
-					tb := vgc_one_lift_tenth_bound(lift, vgc_headroom, fp, vgc_one_lift_fp_ref)
+					tb := vgc_one_lift_tenth_bound(lift, vgc_heap_footprint(), vgc_headroom)
 					if tb > lift {
 						lift = tb
 					}
@@ -8349,8 +8340,6 @@ fn vgc_update_trigger() {
 				if live_cap < lift {
 					live_cap = lift
 				}
-			} else {
-				vgc_one_lift_fp_ref = 0 // https://github.com/cx-home/cx-core-code/issues/417
 			}
 			if hr_max > live_cap {
 				hr_max = live_cap
