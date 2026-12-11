@@ -1551,7 +1551,7 @@ __global vgc_one_lift_many = false
 __global vgc_one_lift_pct = u64(200)
 // https://github.com/cx-home/cx-core-code/issues/417 (DESIGN-417, the 10/10 rule): a lifted
 // one-thread pacer whose collections read over a tenth of its time may raise its headroom over the
-// lift's marked-set bound until the heap's footprint (spans in use plus the pool, vgc_heap_footprint) is a tenth over
+// lift's marked-set bound until the heap's footprint (spans in use plus the pool) is a tenth over
 // the footprint it had at the lift's bound (vgc_one_lift_tenth_bound; vgc_one_lift_fp_ref is that
 // footprint, read while the headroom is at or under the lift's bound, 0 when not lifted). The
 // footprint is read, not predicted: a larger interval grows it by more than the headroom it adds
