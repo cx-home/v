@@ -12,9 +12,9 @@
 //     every VGC_GCTRACE=2 pace line after the first two collections reads one=1, and its
 //     acct= is 1 (VGC_ACCT_SHARE_DIV=0, the count as it was, reads one=0 on some line, so
 //     the run exercises the rule);
-//   - eight threads with equal shares still read as several: over the middle of the run (after
-//     the first three collections, before the last quarter of the pace lines, while all eight
-//     still churn), one=0 and acct= 6 or more on nine pace lines in ten.
+//   - eight threads with equal shares still read as several: over the middle of their run (from
+//     the third collection after they start, before the last quarter of the pace lines, while
+//     all eight still churn), one=0 and acct= 6 or more on nine pace lines in ten.
 // The pure rule is graded by vgc_acct_share_test.v (vgc_acct_share_selftest).
 //
 // Run: ./v test bench/parallel-alloc/vgc_pace_share_test.v
@@ -119,6 +119,8 @@ fn churner(id int) u64 {
 
 fn child_eight() {
 	live := live_set()
+	gc_collect()
+	println('EIGHT-START') // the pace lines before it are the one-thread build of the live set
 	mut hs := []thread u64{cap: s_eight}
 	for t in 0 .. s_eight {
 		hs << spawn churner(t)
@@ -134,12 +136,12 @@ fn child_eight() {
 	println('CHILD eight kept=${kept} acc=${acc}')
 }
 
-fn run_child(mode string, env string) []PaceLine {
+fn run_child(mode string, env string) string {
 	exe := os.executable()
 	r := os.execute('${env} VGC_PSH_CHILD=${mode} VGC_GCTRACE=2 ${os.quoted_path(exe)}')
 	assert r.exit_code == 0, r.output
 	assert r.output.contains('CHILD ${mode}'), r.output
-	return pace_lines(r.output)
+	return r.output
 }
 
 fn test_a_small_second_allocator_keeps_the_one_thread_headroom() {
@@ -150,7 +152,7 @@ fn test_a_small_second_allocator_keeps_the_one_thread_headroom() {
 	if os.getenv('VGC_PSH_CHILD') != '' {
 		return
 	}
-	lines := run_child('one', '')
+	lines := pace_lines(run_child('one', ''))
 	mut several := 0
 	mut acct_over := 0
 	mut n := 0
@@ -166,7 +168,7 @@ fn test_a_small_second_allocator_keeps_the_one_thread_headroom() {
 			acct_over++
 		}
 	}
-	head := run_child('one', 'VGC_ACCT_SHARE_DIV=0')
+	head := pace_lines(run_child('one', 'VGC_ACCT_SHARE_DIV=0'))
 	mut head_several := 0
 	for p in head {
 		if p.cycle >= 2 && p.one != 1 {
@@ -188,12 +190,12 @@ fn test_eight_equal_threads_still_read_as_several() {
 	if os.getenv('VGC_PSH_CHILD') != '' {
 		return
 	}
-	lines := run_child('eight', '')
+	lines := pace_lines(run_child('eight', '').all_after('EIGHT-START'))
 	mut n := 0
 	mut ok := 0
 	mut seen := []string{}
 	for i, p in lines {
-		if p.cycle < 3 || i * 4 >= lines.len * 3 {
+		if i < 2 || i * 4 >= lines.len * 3 {
 			continue
 		}
 		n++
