@@ -7984,6 +7984,72 @@ fn vgc_one_lift_reading(cost u64, interval u64, lifted bool, k u64, blocked bool
 	return over && !blocked, blocked || (!over && c * vgc_overhead_shrink_div < interval)
 }
 
+// vgc_heap_footprint: the heap's footprint — spans in use plus the pool (the arena bytes carved,
+// vgc_memory_use, less the pooled bytes the trim returned to the OS).
+fn vgc_heap_footprint() u64 {
+	used := u64(vgc_memory_use())
+	t := vgc_heap.pool_trimmed_bytes
+	return if t < used { used - t } else { used }
+}
+
+// vgc_one_lift_tenth_bound is the 10/10 rule's headroom bound for a lifted one-thread pacer
+// (https://github.com/cx-home/cx-core-code/issues/417, DESIGN-417): the lift's marked-set bound
+// `lift` plus a tenth of the heap's footprint `fp` (spans in use plus the pool) read without the
+// headroom raised over `lift` (`hr` - `lift`: the dead bytes a larger interval keeps sit in the
+// footprint byte for byte), so a raised headroom does not raise its own bound. The lift raises the
+// headroom while the collections read over a tenth of the mutator's time (the band); this caps
+// what it spends to a tenth of the heap.
+fn vgc_one_lift_tenth_bound(lift u64, fp u64, hr u64) u64 {
+	mut base := fp
+	if hr > lift {
+		extra := hr - lift
+		base = if extra < base { base - extra } else { u64(0) }
+	}
+	return lift + base / 10
+}
+
+// vgc_one_lift_tenth_selftest checks vgc_one_lift_tenth_bound and that the lift's state still
+// follows the readings (bench/parallel-alloc/vgc_one_lift_tenth_test.v): 0 = ok, else the number
+// of the first failed case.
+pub fn vgc_one_lift_tenth_selftest() u32 {
+	mb := u64(1024 * 1024)
+	// a 2 MB lift over an 8 MB heap at the lift: 2.8 MB
+	if vgc_one_lift_tenth_bound(2 * mb, 8 * mb, 2 * mb) != 2 * mb + 8 * mb / 10 {
+		return 1
+	}
+	// raised to 2.8 MB, the heap grew by the 0.8 MB: the same bound (no ratchet)
+	if vgc_one_lift_tenth_bound(2 * mb, 8 * mb + 8 * mb / 10, 2 * mb + 8 * mb / 10) != 2 * mb + 8 * mb / 10 {
+		return 2
+	}
+	// a headroom under the lift reads the whole footprint; no footprint: the lift
+	if vgc_one_lift_tenth_bound(2 * mb, 8 * mb, mb) != 2 * mb + 8 * mb / 10 {
+		return 7
+	}
+	if vgc_one_lift_tenth_bound(2 * mb, 0, 3 * mb) != 2 * mb {
+		return 8
+	}
+	// two readings over a tenth lift; one under a fiftieth ends it
+	mut runs, mut lifted := vgc_one_lift_next(0, false, true, true, false)
+	runs, lifted = vgc_one_lift_next(runs, lifted, true, true, false)
+	if !lifted {
+		return 3
+	}
+	runs, lifted = vgc_one_lift_next(runs, lifted, true, false, true)
+	if lifted {
+		return 4
+	}
+	// a reading of 1/8 is over the grow line (a tenth); 1/60 is under the shrink line (a fiftieth)
+	exp, cheap := vgc_one_lift_reading(125, 1000, false, 1, false)
+	if !exp || cheap {
+		return 5
+	}
+	exp2, cheap2 := vgc_one_lift_reading(16, 1000, false, 1, false)
+	if exp2 || !cheap2 {
+		return 6
+	}
+	return 0
+}
+
 // vgc_one_lift_k is the lift factor over the quarter at `marked`: the lifted bound's percent of
 // marked (vgc_one_lift_pct_at) over the quarter's (vgc_one_thread_pct), at least 1.
 fn vgc_one_lift_k(marked u64) u64 {
@@ -8740,6 +8806,14 @@ fn vgc_update_trigger() {
 				lift_lo := vgc_one_lift_lo(marked)
 				if lift < lift_lo {
 					lift = lift_lo
+				}
+				// https://github.com/cx-home/cx-core-code/issues/417: the 10/10 bound
+				// (vgc_one_lift_tenth_bound) where it is over the marked-set one
+				if vgc_one_lift_tenth {
+					tb := vgc_one_lift_tenth_bound(lift, vgc_heap_footprint(), vgc_headroom)
+					if tb > lift {
+						lift = tb
+					}
 				}
 				if lift > vgc_headroom_live_floor {
 					lift = vgc_headroom_live_floor
