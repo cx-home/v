@@ -11,7 +11,7 @@
 // bring 2 MB of headroom to a tenth of the time (that needs ~3.7x the interval, ~1.6x the heap);
 // the rule spends its tenth and the collections fall by the interval it buys.
 // Bars (medians of three interleaved rounds; counts, not times, so an untimed box reads them):
-//   - the rule's bound (vgc_one_lift_tenth_selftest): the lift + a tenth of the heap read without
+//   - the rule's bound (vgc_one_lift_tenth_rule_test.v, vgc_one_lift_tenth_selftest): the lift + a tenth of the heap read without
 //     the raised headroom (no ratchet); two readings over a tenth lift, one under a fiftieth ends;
 //   - collections with the rule <= 0.85 x with it off (VGC_ONE_LIFT_TENTH=0; ~0.71 expected);
 //   - peak resident size with the rule <= 1.10 x with it off.
@@ -84,8 +84,6 @@ fn test_one_thread_lift_spends_a_tenth_of_the_heap_on_fewer_collections() {
 		child()
 		return
 	}
-	rc := vgc_one_lift_tenth_selftest()
-	assert rc == 0, 'vgc_one_lift_tenth_selftest check ${rc}'
 	mut ship_w := []u64{}
 	mut base_w := []u64{}
 	mut off_w := []u64{}
