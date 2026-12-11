@@ -7503,12 +7503,12 @@ fn vgc_one_lift_reading(cost u64, interval u64, lifted bool, k u64, blocked bool
 	return over && !blocked, blocked || (!over && c * vgc_overhead_shrink_div < interval)
 }
 
-// vgc_heap_footprint: the heap's footprint — spans in use plus the pool (the arena bytes carved,
-// vgc_memory_use, less the pooled bytes the trim returned to the OS).
+// vgc_heap_footprint: the heap's footprint — spans in use plus the pool, trimmed spans included
+// (the arena bytes carved, vgc_memory_use): on 16 KB-page hardware a lone trimmed 8 KB span returns
+// nothing to the OS (pool_trimmed_bytes doc), and leaving the trimmed bytes out let the 10/10 bound
+// grow the heap 1.35x on dev1.
 fn vgc_heap_footprint() u64 {
-	used := u64(vgc_memory_use())
-	t := vgc_heap.pool_trimmed_bytes
-	return if t < used { used - t } else { used }
+	return u64(vgc_memory_use())
 }
 
 // vgc_one_lift_tenth_bound is the 10/10 rule's headroom bound for a lifted one-thread pacer
