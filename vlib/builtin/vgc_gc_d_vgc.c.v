@@ -7994,17 +7994,15 @@ fn vgc_heap_footprint() u64 {
 
 // vgc_one_lift_tenth_bound is the 10/10 rule's headroom bound for a lifted one-thread pacer
 // (https://github.com/cx-home/cx-core-code/issues/417, DESIGN-417): from the headroom it ran (`hr`,
-// at least the lift's marked-set bound `lift`), up by a quarter of what the heap's footprint `fp`
-// is under a tenth over `ref` (the footprint at the lift's bound), down by what it is over, never
-// under `lift`. The band raises the headroom toward it while the collections read over a tenth of
-// the mutator's time.
+// at least the lift's marked-set bound `lift`), up by what the heap's footprint `fp` is under a
+// tenth over `ref` (the footprint at the lift's bound), down by what it is over, never under `lift`.
+// At the lift's bound this is lift + ref / 10; the band raises the headroom toward it while the
+// collections read over a tenth of the mutator's time.
 fn vgc_one_lift_tenth_bound(lift u64, hr u64, fp u64, ref u64) u64 {
 	target := ref + ref / 10
 	mut b := if hr > lift { hr } else { lift }
 	if fp <= target {
-		// a quarter of the gap a cycle: the footprint follows the headroom a cycle late and by
-		// more than the bytes added (the pool), so a full step overshoots the tenth
-		return b + (target - fp) / 4
+		return b + (target - fp)
 	}
 	over := fp - target
 	return if b > lift + over { b - over } else { lift }
@@ -8015,8 +8013,8 @@ fn vgc_one_lift_tenth_bound(lift u64, hr u64, fp u64, ref u64) u64 {
 // of the first failed case.
 pub fn vgc_one_lift_tenth_selftest() u32 {
 	mb := u64(1024 * 1024)
-	// at the lift's bound (2 MB) over an 8 MB heap: a quarter of the 0.8 MB gap, 2.2 MB
-	if vgc_one_lift_tenth_bound(2 * mb, 2 * mb, 8 * mb, 8 * mb) != 2 * mb + 8 * mb / 10 / 4 {
+	// at the lift's bound (2 MB) over an 8 MB heap: 2.8 MB
+	if vgc_one_lift_tenth_bound(2 * mb, 2 * mb, 8 * mb, 8 * mb) != 2 * mb + 8 * mb / 10 {
 		return 1
 	}
 	// raised to 2.8 MB, the heap a tenth over: it holds
@@ -8032,7 +8030,7 @@ pub fn vgc_one_lift_tenth_selftest() u32 {
 		return 8
 	}
 	// a headroom under the lift starts from the lift
-	if vgc_one_lift_tenth_bound(2 * mb, mb, 8 * mb, 8 * mb) != 2 * mb + 8 * mb / 10 / 4 {
+	if vgc_one_lift_tenth_bound(2 * mb, mb, 8 * mb, 8 * mb) != 2 * mb + 8 * mb / 10 {
 		return 9
 	}
 	// two readings over a tenth lift; one under a fiftieth ends it
