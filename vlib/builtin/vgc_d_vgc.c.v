@@ -1527,16 +1527,20 @@ __global vgc_one_lift_many = false
 // <= 3.3x). The further question (a rule without a fixed allowance) is the Backlog issue
 // https://github.com/cx-home/v/issues/95. VGC_ONE_LIFT_PCT=<n> (100: the lift before the ruling).
 __global vgc_one_lift_pct = u64(200)
-// https://github.com/cx-home/cx-core-code/issues/417 (DESIGN-417, the 10/10 rule): a lifted
-// one-thread pacer whose collections read over a tenth of its time may raise its headroom over the
-// lift's marked-set bound by a tenth of the heap's footprint (spans in use plus the pool), the
-// footprint read without the headroom it raised (vgc_one_lift_tenth_bound), so the bound does not
-// ratchet with the footprint it grows. OFF by default (VGC_ONE_LIFT_TENTH=1 turns it on): on, it
-// lifts the walker shape of https://github.com/cx-home/cx-core-code/issues/368 past its ruled bar
-// (vgc_small_heap_pace_test (g): 5,549 KB against max(0.25 x 14 MB, 2 MB) + 15 % = 4,121 KB), and
-// DESIGN-417 does not trade the walker rows: it waits for step 3
-// (https://github.com/cx-home/cx-core-code/issues/402 slice 1) or a tighter bound.
+// https://github.com/cx-home/cx-core-code/issues/417 (DESIGN-417, the 10/10 rule; base per
+// design-vgc-a 18:11 ET 12-11): a lifted one-thread pacer whose collections read over a tenth of its
+// time may raise its headroom over the lift's marked-set bound while the process's resident size
+// stays within a tenth over the bound's base (vgc_one_lift_tenth_bound): the base is the process's
+// resident size read ONCE, at the end of its first lifted-or-expensive cycle
+// (vgc_one_lift_tenth_base; spans in use + pool where no resident size reads), so a raise never
+// raises its own base. The issue's bar and every memory bar on the report card are the process's
+// peak resident size; a tenth of the heap alone is under a megabyte on the heaps this rule is for.
+// OFF by default (VGC_ONE_LIFT_TENTH=1 turns it on): on, the earlier heap-based bound lifted the
+// https://github.com/cx-home/cx-core-code/issues/368 walker shape past its ruled bar
+// (vgc_small_heap_pace_test (g)), and DESIGN-417 does not trade the walker rows.
+// vgc_one_lift_rss_base: that base, 0 until read.
 __global vgc_one_lift_tenth = false
+__global vgc_one_lift_rss_base = u64(0)
 // RULING (DISPATCHER, DECIDE-1) 08:12 ET 12-08 (1), https://github.com/cx-home/cx-core-code/issues/368
 // C2: the lift is 100 % of marked while marked is under vgc_one_lift_ramp_lo (32 MB), rising
 // linearly to vgc_one_lift_pct (200 %) at vgc_one_lift_ramp_hi (64 MB); above it nothing changes,
