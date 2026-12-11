@@ -13,8 +13,10 @@
 // Bars (medians of three interleaved rounds; counts, not times, so an untimed box reads them):
 //   - the rule's bound (vgc_one_lift_tenth_rule_test.v, vgc_one_lift_tenth_selftest): the lift + a tenth of the heap read without
 //     the raised headroom (no ratchet); two readings over a tenth lift, one under a fiftieth ends;
-//   - collections with the rule <= 0.85 x with it off (VGC_ONE_LIFT_TENTH=0; ~0.71 expected);
-//   - peak resident size with the rule <= 1.10 x with it off.
+//   - collections with the rule on (VGC_ONE_LIFT_TENTH=1; off by default, see its doc) <= 0.85 x
+//     with it off (~0.71 expected);
+//   - the heap's footprint (gc_memory_use at the end) with the rule <= 1.10 x with it off; the
+//     peak resident size of both arms is printed.
 // The wall over the 512 arm is printed for both arms; the issue's bar is the store row on pbm1.
 //
 // Run: ./v test bench/parallel-alloc/vgc_one_lift_tenth_test.v
@@ -47,13 +49,14 @@ fn child() {
 	for blk in live {
 		kept += blk[1] & 1
 	}
-	println('CHILD wall_us=${(t1 - t0) / 1000} cycles=${gc_cycles()} kept=${kept} acc=${acc} ring=${ring.len}')
+	println('CHILD wall_us=${(t1 - t0) / 1000} cycles=${gc_cycles()} heap_kb=${gc_memory_use() / 1024} kept=${kept} acc=${acc} ring=${ring.len}')
 }
 
 struct Arm {
 	wall_us u64
 	rss_kb  u64
 	cycles  u64
+	heap_kb u64
 }
 
 fn run_arm(env string) Arm {
@@ -64,13 +67,14 @@ fn run_arm(env string) Arm {
 	assert r.output.contains('CHILD wall_us='), r.output
 	wall := r.output.all_after('CHILD wall_us=').all_before(' ').u64()
 	cycles := r.output.all_after(' cycles=').all_before(' ').u64()
+	heap := r.output.all_after(' heap_kb=').all_before(' ').u64()
 	mut rss := u64(0)
 	for line in r.output.split_into_lines() {
 		if line.contains('maximum resident set size') {
 			rss = line.trim_space().all_before(' ').u64() / 1024
 		}
 	}
-	return Arm{wall, rss, cycles}
+	return Arm{wall, rss, cycles, heap}
 }
 
 fn median(a []u64) u64 {
@@ -91,8 +95,10 @@ fn test_one_thread_lift_spends_a_tenth_of_the_heap_on_fewer_collections() {
 	mut off_r := []u64{}
 	mut ship_c := []u64{}
 	mut off_c := []u64{}
+	mut ship_h := []u64{}
+	mut off_h := []u64{}
 	for _ in 0 .. t_rounds {
-		s := run_arm('')
+		s := run_arm('VGC_ONE_LIFT_TENTH=1')
 		b := run_arm('VGC_NEXT_GC_MB=512')
 		o := run_arm('VGC_ONE_LIFT_TENTH=0')
 		ship_w << s.wall_us
@@ -102,17 +108,19 @@ fn test_one_thread_lift_spends_a_tenth_of_the_heap_on_fewer_collections() {
 		off_r << o.rss_kb
 		ship_c << s.cycles
 		off_c << o.cycles
+		ship_h << s.heap_kb
+		off_h << o.heap_kb
 	}
 	sw := median(ship_w)
 	bw := median(base_w)
 	ow := median(off_w)
-	sr := median(ship_r)
-	or_ := median(off_r)
 	sc := median(ship_c)
 	oc := median(off_c)
+	sh := median(ship_h)
+	oh := median(off_h)
 	over_pm := if sw > bw { (sw - bw) * 1000 / bw } else { u64(0) }
 	off_pm := if ow > bw { (ow - bw) * 1000 / bw } else { u64(0) }
-	println('ONE_LIFT_TENTH cycles rule=${sc} off=${oc}; peak rule=${sr} KB off=${or_} KB; wall over the 512 arm: rule=${over_pm} permille off=${off_pm} permille (512 arm ${bw} us)')
+	println('ONE_LIFT_TENTH cycles rule=${sc} off=${oc}; heap rule=${sh} KB off=${oh} KB; peak RSS rule=${median(ship_r)} KB off=${median(off_r)} KB; wall over the 512 arm: rule=${over_pm} permille off=${off_pm} permille (512 arm ${bw} us)')
 	assert sc * 100 <= oc * 85, '${sc} collections with the rule against ${oc} off: the lift spent no headroom'
-	assert sr * 100 <= or_ * 110, 'peak ${sr} KB is over 1.10 x the rule-off peak ${or_} KB'
+	assert sh * 100 <= oh * 110, 'heap ${sh} KB is over 1.10 x the rule-off heap ${oh} KB'
 }

@@ -1531,8 +1531,12 @@ __global vgc_one_lift_pct = u64(200)
 // one-thread pacer whose collections read over a tenth of its time may raise its headroom over the
 // lift's marked-set bound by a tenth of the heap's footprint (spans in use plus the pool), the
 // footprint read without the headroom it raised (vgc_one_lift_tenth_bound), so the bound does not
-// ratchet with the footprint it grows. VGC_ONE_LIFT_TENTH=0: the lift's bound as before.
-__global vgc_one_lift_tenth = true
+// ratchet with the footprint it grows. OFF by default (VGC_ONE_LIFT_TENTH=1 turns it on): on, it
+// lifts the walker shape of https://github.com/cx-home/cx-core-code/issues/368 past its ruled bar
+// (vgc_small_heap_pace_test (g): 5,549 KB against max(0.25 x 14 MB, 2 MB) + 15 % = 4,121 KB), and
+// DESIGN-417 does not trade the walker rows: it waits for step 3
+// (https://github.com/cx-home/cx-core-code/issues/402 slice 1) or a tighter bound.
+__global vgc_one_lift_tenth = false
 // RULING (DISPATCHER, DECIDE-1) 08:12 ET 12-08 (1), https://github.com/cx-home/cx-core-code/issues/368
 // C2: the lift is 100 % of marked while marked is under vgc_one_lift_ramp_lo (32 MB), rising
 // linearly to vgc_one_lift_pct (200 %) at vgc_one_lift_ramp_hi (64 MB); above it nothing changes,
