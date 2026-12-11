@@ -8043,12 +8043,15 @@ fn vgc_process_resident() u64 {
 }
 
 // vgc_one_lift_tenth_base is the 10/10 bound's base (design-vgc-a 18:11 ET 12-11: ONE function, so
-// the choice is one line): the process's resident size, read once at the end of its first
-// lifted-or-expensive cycle and kept; spans in use + pool where no resident size reads.
-fn vgc_one_lift_tenth_base() u64 {
-	if vgc_one_lift_rss_base == 0 {
-		r := vgc_process_resident()
-		vgc_one_lift_rss_base = if r > 0 { r } else { vgc_heap_footprint() }
+// the choice is one line): the process's resident size (spans in use + pool where none reads) less
+// the headroom raised over the lift's bound (`raised`), read at the first call and again when
+// `marked` has grown a sixteenth past the marked set of the last read; kept otherwise.
+fn vgc_one_lift_tenth_base(marked u64, raised u64) u64 {
+	if vgc_one_lift_rss_base == 0 || marked > vgc_one_lift_base_marked + vgc_one_lift_base_marked / 16 {
+		mut r := vgc_one_lift_tenth_now()
+		r = if raised < r { r - raised } else { r }
+		vgc_one_lift_rss_base = r
+		vgc_one_lift_base_marked = marked
 	}
 	return vgc_one_lift_rss_base
 }
@@ -8101,16 +8104,20 @@ pub fn vgc_one_lift_tenth_selftest() u32 {
 	if vgc_one_lift_tenth_bound(2 * mb, mb, 8 * mb, 8 * mb) != 2 * mb + 8 * mb / 10 / 8 {
 		return 9
 	}
-	// the base is read once and kept: a second read returns the first, whatever the size now
-	saved := vgc_one_lift_rss_base
-	vgc_one_lift_rss_base = 0
-	b1 := vgc_one_lift_tenth_base()
-	vgc_one_lift_rss_base = b1
-	if b1 == 0 || vgc_one_lift_tenth_base() != b1 {
-		vgc_one_lift_rss_base = saved
+	// the base is kept while the marked set holds (a raise does not move it), re-read when it grew
+	// a sixteenth, less the raised headroom
+	saved, saved_m := vgc_one_lift_rss_base, vgc_one_lift_base_marked
+	vgc_one_lift_rss_base, vgc_one_lift_base_marked = 7 * mb, 3 * mb
+	if vgc_one_lift_tenth_base(3 * mb + 3 * mb / 32, mb) != 7 * mb {
+		vgc_one_lift_rss_base, vgc_one_lift_base_marked = saved, saved_m
 		return 10
 	}
-	vgc_one_lift_rss_base = saved
+	b2 := vgc_one_lift_tenth_base(4 * mb, 0)
+	if b2 == 7 * mb || b2 == 0 || vgc_one_lift_base_marked != 4 * mb {
+		vgc_one_lift_rss_base, vgc_one_lift_base_marked = saved, saved_m
+		return 11
+	}
+	vgc_one_lift_rss_base, vgc_one_lift_base_marked = saved, saved_m
 	// two readings over a tenth lift; one under a fiftieth ends it
 	mut runs, mut lifted := vgc_one_lift_next(0, false, true, true, false)
 	runs, lifted = vgc_one_lift_next(runs, lifted, true, true, false)
@@ -8803,7 +8810,8 @@ fn vgc_update_trigger() {
 			// https://github.com/cx-home/cx-core-code/issues/417: the 10/10 bound's base is read once,
 			// at the end of the first lifted-or-expensive cycle (vgc_one_lift_tenth_base)
 			if vgc_one_lift_tenth && (vgc_one_lifted || lexp) {
-				_ = vgc_one_lift_tenth_base()
+				raised := if vgc_headroom > vgc_one_lift_last { vgc_headroom - vgc_one_lift_last } else { u64(0) }
+				_ = vgc_one_lift_tenth_base(marked, raised)
 			}
 		}
 		// Ceiling = a flat, deliberately SMALL cap (see the vgc_headroom_cap doc:
@@ -8898,8 +8906,10 @@ fn vgc_update_trigger() {
 				// https://github.com/cx-home/cx-core-code/issues/417: the 10/10 bound
 				// (vgc_one_lift_tenth_bound) where it is over the marked-set one
 				if vgc_one_lift_tenth {
+					vgc_one_lift_last = lift
+					raised := if vgc_headroom > lift { vgc_headroom - lift } else { u64(0) }
 					tb := vgc_one_lift_tenth_bound(lift, vgc_headroom, vgc_one_lift_tenth_now(),
-						vgc_one_lift_tenth_base())
+						vgc_one_lift_tenth_base(marked, raised))
 					if tb > lift {
 						lift = tb
 					}
