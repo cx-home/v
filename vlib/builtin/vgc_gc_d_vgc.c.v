@@ -8009,7 +8009,7 @@ fn vgc_one_lift_tenth_bound(lift u64, fp u64, hr u64) u64 {
 }
 
 // vgc_one_lift_tenth_selftest checks vgc_one_lift_tenth_bound and that the lift's state still
-// follows the readings (bench/parallel-alloc/vgc_one_lift_tenth_test.v): 0 = ok, else the number
+// follows the readings (bench/parallel-alloc/vgc_one_lift_tenth_rule_test.v): 0 = ok, else the number
 // of the first failed case.
 pub fn vgc_one_lift_tenth_selftest() u32 {
 	mb := u64(1024 * 1024)
