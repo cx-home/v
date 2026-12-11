@@ -12,8 +12,9 @@
 //     every VGC_GCTRACE=2 pace line after the first two collections reads one=1, and its
 //     acct= is 1 (VGC_ACCT_SHARE_DIV=0, the count as it was, reads one=0 on some line, so
 //     the run exercises the rule);
-//   - eight threads with equal shares still read as several: one=0 and acct= 6 or more on
-//     nine pace lines in ten after the first three.
+//   - eight threads with equal shares still read as several: over the middle of the run (after
+//     the first three collections, before the last quarter of the pace lines, while all eight
+//     still churn), one=0 and acct= 6 or more on nine pace lines in ten.
 // The pure rule is graded by vgc_acct_share_test.v (vgc_acct_share_selftest).
 //
 // Run: ./v test bench/parallel-alloc/vgc_pace_share_test.v
@@ -28,7 +29,7 @@ const s_main_mb = 900 // the writer's churn, ~50 collections of a 16 MB live set
 const s_burst_every = 8 * 1024 * 1024 // a burst for each 8 MB the writer allocates
 const s_burst_allocs = 64 // 64 x 4 KB = 256 KB a burst: ~3 % of the writer's bytes
 const s_eight = 8
-const s_eight_mb = 120 // each of the eight threads' churn
+const s_eight_mb = 400 // each of the eight threads' churn: ~60 collections
 
 struct PaceLine {
 	cycle int
@@ -190,16 +191,18 @@ fn test_eight_equal_threads_still_read_as_several() {
 	lines := run_child('eight', '')
 	mut n := 0
 	mut ok := 0
-	for p in lines {
-		if p.cycle < 3 {
+	mut seen := []string{}
+	for i, p in lines {
+		if p.cycle < 3 || i * 4 >= lines.len * 3 {
 			continue
 		}
 		n++
 		if p.one == 0 && p.acct >= 6 {
 			ok++
 		}
+		seen << '${p.cycle}:nt${p.nt}/a${p.acct}/o${p.one}'
 	}
-	println('EIGHT_EQUAL pace_lines=${n} several_acct6=${ok}')
-	assert n >= 10, 'only ${n} pace lines after the first three collections'
-	assert ok * 10 >= n * 9, '${ok} of ${n} pace lines read eight equal threads as several (acct >= 6)'
+	println('EIGHT_EQUAL pace_lines=${n} several_acct6=${ok} of ${lines.len}')
+	assert n >= 20, 'only ${n} pace lines in the middle of the run'
+	assert ok * 10 >= n * 9, '${ok} of ${n} pace lines read eight equal threads as several (acct >= 6): ${seen}'
 }
