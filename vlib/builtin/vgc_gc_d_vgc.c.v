@@ -8817,13 +8817,17 @@ fn vgc_update_trigger() {
 				// https://github.com/cx-home/cx-core-code/issues/417: the 10/10 bound
 				// (vgc_one_lift_tenth_bound) where it is over the marked-set one
 				if vgc_one_lift_tenth {
+					// the reference is read only at the lift's own bound, never from a heap the
+					// raised headroom grew (no ratchet); without one, no raise
 					fp := vgc_heap_footprint()
-					if vgc_headroom <= lift || vgc_one_lift_fp_ref == 0 {
+					if vgc_headroom <= lift {
 						vgc_one_lift_fp_ref = fp
 					}
-					tb := vgc_one_lift_tenth_bound(lift, vgc_headroom, fp, vgc_one_lift_fp_ref)
-					if tb > lift {
-						lift = tb
+					if vgc_one_lift_fp_ref > 0 {
+						tb := vgc_one_lift_tenth_bound(lift, vgc_headroom, fp, vgc_one_lift_fp_ref)
+						if tb > lift {
+							lift = tb
+						}
 					}
 				}
 				if lift > vgc_headroom_live_floor {
