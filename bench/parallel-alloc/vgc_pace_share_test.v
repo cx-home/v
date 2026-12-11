@@ -25,7 +25,7 @@ import os
 const s_live_bytes = 16 * 1024 * 1024
 const s_block_bytes = 512
 const s_churn_bytes = 4096
-const s_main_mb = 900 // the writer's churn, ~50 collections of a 16 MB live set
+const s_main_mb = 1600 // the writer's churn: 60+ collections of a 16 MB live set in either regime
 const s_burst_every = 8 * 1024 * 1024 // a burst for each 8 MB the writer allocates
 const s_burst_allocs = 64 // 64 x 4 KB = 256 KB a burst: ~3 % of the writer's bytes
 const s_eight = 8
@@ -176,10 +176,10 @@ fn test_a_small_second_allocator_keeps_the_one_thread_headroom() {
 		}
 	}
 	println('ONE_WRITER_PLUS_BURSTS pace_lines=${n} one0=${several} acct_over1=${acct_over} (VGC_ACCT_SHARE_DIV=0: ${head.len} lines, one0=${head_several})')
-	assert n >= 40, 'only ${n} pace lines after the first two collections: the run did not exercise the pacer'
-	assert head_several > 0, 'VGC_ACCT_SHARE_DIV=0 read one=1 on every line: the bursts never reached the 64 KB count'
 	assert several == 0, '${several} of ${n} pace lines read several threads: a ~3 % second allocator took the one-thread headroom'
 	assert acct_over == 0, '${acct_over} of ${n} pace lines counted the ~3 % allocator (acct > 1)'
+	assert n >= 40, 'only ${n} pace lines after the first two collections: the run did not exercise the pacer'
+	assert head_several > 0, 'VGC_ACCT_SHARE_DIV=0 read one=1 on every line: the bursts never reached the 64 KB count'
 }
 
 fn test_eight_equal_threads_still_read_as_several() {
