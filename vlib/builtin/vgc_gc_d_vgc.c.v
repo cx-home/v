@@ -585,11 +585,17 @@ fn vgc_gc_start() {
 	mut fast_idx := -1 // cx-examples#249: the one counted thread's slot (vgc_acct_fast_idx)
 	mut unseen := u64(0) // cx-examples#249: allocated and not flushed at this stop
 	mut unseen_max := u64(0)
+	stop_top := vgc_acct_stop_max() // https://github.com/cx-home/cx-core-code/issues/414
+	vgc_acct_stop_top = stop_top
 	for ci in 0 .. vgc_heap.ncaches {
 		unsafe {
 			// cx-home/v#56: a thread that allocated vgc_acct_flush_min or more
-			// since the last stop counts toward the scaled flush
-			if vgc_cache(ci).gen_bytes + vgc_cache(ci).alloc_delta >= vgc_acct_flush_min {
+			// since the last stop counts toward the scaled flush — when its bytes
+			// are a tenth of the largest thread's or more (cx-core-code#414)
+			stop_bytes := vgc_cache(ci).gen_bytes + vgc_cache(ci).alloc_delta
+			vgc_cache(ci).stop_bytes = stop_bytes
+			if stop_bytes >= vgc_acct_flush_min
+				&& vgc_acct_share(stop_bytes, stop_top, vgc_acct_share_div) {
 				acct_threads++
 				fast_idx = ci
 			}
@@ -3502,11 +3508,17 @@ fn vgc_gc_start_concurrent() {
 	mut fast_idx := -1 // cx-examples#249: the one counted thread's slot (vgc_acct_fast_idx)
 	mut unseen := u64(0) // cx-examples#249: allocated and not flushed at this stop
 	mut unseen_max := u64(0)
+	stop_top := vgc_acct_stop_max() // https://github.com/cx-home/cx-core-code/issues/414
+	vgc_acct_stop_top = stop_top
 	for ci in 0 .. vgc_heap.ncaches {
 		unsafe {
 			// cx-home/v#56: a thread that allocated vgc_acct_flush_min or more
-			// since the last stop counts toward the scaled flush
-			if vgc_cache(ci).gen_bytes + vgc_cache(ci).alloc_delta >= vgc_acct_flush_min {
+			// since the last stop counts toward the scaled flush — when its bytes
+			// are a tenth of the largest thread's or more (cx-core-code#414)
+			stop_bytes := vgc_cache(ci).gen_bytes + vgc_cache(ci).alloc_delta
+			vgc_cache(ci).stop_bytes = stop_bytes
+			if stop_bytes >= vgc_acct_flush_min
+				&& vgc_acct_share(stop_bytes, stop_top, vgc_acct_share_div) {
 				acct_threads++
 				fast_idx = ci
 			}
@@ -7079,7 +7091,9 @@ fn vgc_alloc_threads() int {
 	mut n := 0
 	for i in 0 .. vgc_heap.ncaches {
 		c := unsafe { vgc_cache(i) }
-		if c.registered && c.alloc_gen == u32(vgc_heap.gc_cycle) {
+		// https://github.com/cx-home/cx-core-code/issues/414: and a tenth of the largest thread's bytes
+		if c.registered && c.alloc_gen == u32(vgc_heap.gc_cycle)
+			&& vgc_acct_share(c.stop_bytes, vgc_acct_stop_top, vgc_acct_share_div) {
 			n++
 		}
 	}
@@ -7221,6 +7235,117 @@ fn vgc_pace_due() bool {
 	}
 	vgc_pace_stood_down++
 	return false
+}
+
+// vgc_acct_share says whether a thread whose bytes since the last stop are `bytes` counts as an
+// allocating thread beside the thread that allocated most in that interval (`top`): at least
+// top / div (https://github.com/cx-home/cx-core-code/issues/414). A fold, seal or checkpoint beside
+// one writer allocates a few percent of the interval's bytes and the process keeps the one-thread
+// headroom; eight real mutators are each within a tenth of the largest and still count as eight;
+// a server's few busy threads are compared with each other, not with its parked ones. div 0 =
+// every thread over the floor counts (VGC_ACCT_SHARE_DIV=0). Pacing only: it moves when a
+// collection starts.
+@[inline]
+fn vgc_acct_share(bytes u64, top u64, div u64) bool {
+	return div == 0 || bytes * div >= top
+}
+
+// vgc_acct_stop_max: the most bytes one thread allocated since the last stop (gen_bytes +
+// alloc_delta), read under the stop before its fold zeroes them.
+fn vgc_acct_stop_max() u64 {
+	mut top := u64(0)
+	for ci in 0 .. vgc_heap.ncaches {
+		b := unsafe { vgc_cache(ci).gen_bytes + vgc_cache(ci).alloc_delta }
+		if b > top {
+			top = b
+		}
+	}
+	return top
+}
+
+// vgc_acct_share_count: the threads of b[0..n] over `floor` that vgc_acct_share counts (the
+// stop's count over a list; vgc_acct_share_selftest).
+fn vgc_acct_share_count(b &u64, n int, floor u64, div u64) int {
+	mut top := u64(0)
+	for i in 0 .. n {
+		v := unsafe { b[i] }
+		if v > top {
+			top = v
+		}
+	}
+	mut c := 0
+	for i in 0 .. n {
+		v := unsafe { b[i] }
+		if v >= floor && vgc_acct_share(v, top, div) {
+			c++
+		}
+	}
+	return c
+}
+
+// vgc_acct_share_selftest checks the share rule (bench/parallel-alloc/vgc_acct_share_test.v):
+// 0 = ok, else the number of the first failed case. Bytes in KB, floor 64 KB.
+pub fn vgc_acct_share_selftest() u32 {
+	mut b := [96]u64{}
+	// 100 / 3: the second thread does not count; div 0 counts it as before
+	b[0] = 102400
+	b[1] = 3072
+	if vgc_acct_share_count(&b[0], 2, 64, 10) != 1 {
+		return 1
+	}
+	if vgc_acct_share_count(&b[0], 2, 64, 0) != 2 {
+		return 2
+	}
+	// 100 / 9: under a tenth
+	b[1] = 9216
+	if vgc_acct_share_count(&b[0], 2, 64, 10) != 1 {
+		return 3
+	}
+	// 100 / 11 and exactly a tenth: both count
+	b[1] = 11264
+	if vgc_acct_share_count(&b[0], 2, 64, 10) != 2 {
+		return 4
+	}
+	b[1] = 10240
+	if vgc_acct_share_count(&b[0], 2, 64, 10) != 2 {
+		return 5
+	}
+	// eight equal shares: eight
+	for i in 0 .. 8 {
+		b[i] = 2048
+	}
+	if vgc_acct_share_count(&b[0], 8, 64, 10) != 8 {
+		return 6
+	}
+	// twenty equal shares under the ~1 MB stamp: twenty
+	for i in 0 .. 20 {
+		b[i] = 512
+	}
+	if vgc_acct_share_count(&b[0], 20, 64, 10) != 20 {
+		return 7
+	}
+	// 87 / 2: the small one does not count
+	b[0], b[1] = 87 * 1024, 2 * 1024
+	if vgc_acct_share_count(&b[0], 2, 64, 10) != 1 {
+		return 8
+	}
+	// a server: 2 busy threads of 87, the 85 parked ones under the floor: two
+	for i in 0 .. 87 {
+		b[i] = if i < 2 { u64(1024) } else { u64(8) }
+	}
+	if vgc_acct_share_count(&b[0], 87, 64, 10) != 2 {
+		return 9
+	}
+	// one thread alone, and none over the floor
+	b[0] = 4096
+	if vgc_acct_share_count(&b[0], 1, 64, 10) != 1 {
+		return 10
+	}
+	b[0] = 32
+	if vgc_acct_share_count(&b[0], 1, 64, 10) != 0 {
+		return 11
+	}
+	return 0
 }
 
 fn vgc_scale_threads(nt int, acct int, prev int, last int) int {

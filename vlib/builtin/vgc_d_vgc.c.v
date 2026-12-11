@@ -487,6 +487,9 @@ mut:
 	alloc_flushed u64
 	alloc_gen   u32 // the collection cycle this thread last allocated in (cx-home/v#16: the pacer counts allocating threads)
 	gen_bytes   u64 // flushed bytes this thread allocated since the last stop (alloc_gen's ~1 MB)
+	// https://github.com/cx-home/cx-core-code/issues/414: gen_bytes + alloc_delta as the last stop
+	// read them (the interval it ended); vgc_alloc_threads compares it with vgc_acct_stop_top
+	stop_bytes u64
 	// cx-home/v#77: a thread registered after a stop that left the one-thread
 	// 1 MB flush in force flushes at the cycle's scaled flush instead
 	// (vgc_acct_flush_late) until the next stop.
@@ -3893,6 +3896,12 @@ pub fn vgc_init() {
 	pexit_env := C.getenv(c'VGC_PACE_EXIT_STOPS')
 	if pexit_env != unsafe { nil } {
 		vgc_pace_exit_stops = int(C.atoll(pexit_env))
+	}
+	// https://github.com/cx-home/cx-core-code/issues/414: the share a thread needs to count (0 = off)
+	asd_env := C.getenv(c'VGC_ACCT_SHARE_DIV')
+	if asd_env != unsafe { nil } {
+		asd := C.atoll(asd_env)
+		vgc_acct_share_div = if asd > 0 { u64(asd) } else { u64(0) }
 	}
 	pt_env := C.getenv(c'VGC_HEADROOM_PER_THREAD')
 	if pt_env != unsafe { nil } {
@@ -9343,6 +9352,13 @@ __global vgc_acct_flush_slow_min = u64(4096)
 // -1 — that thread keeps its flush while the others are many slow threads
 // (vgc_acct_flush_slow_for)
 __global vgc_acct_fast_idx = int(-1)
+// https://github.com/cx-home/cx-core-code/issues/414: a thread counts as an allocating thread (the
+// 64 KB count at the stop, vgc_acct_threads, and the ~1 MB stamp, vgc_alloc_threads) only when its
+// bytes since the last stop are at least 1/div of the largest thread's (vgc_acct_share); 0 = every
+// thread over the floor counts, as before (VGC_ACCT_SHARE_DIV). vgc_acct_stop_top: that largest
+// thread's bytes at the last stop.
+__global vgc_acct_share_div = u64(10)
+__global vgc_acct_stop_top = u64(0)
 // cx-examples#249: the bytes the stop's fold found allocated and not flushed (all threads, and
 // the most one thread held) — the allocation the trigger did not see in the interval the stop
 // ended (VGC_GCTRACE=2's unseen line; vgc_acct_unseen_probe)
