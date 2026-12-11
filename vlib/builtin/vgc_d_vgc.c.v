@@ -1527,6 +1527,12 @@ __global vgc_one_lift_many = false
 // <= 3.3x). The further question (a rule without a fixed allowance) is the Backlog issue
 // https://github.com/cx-home/v/issues/95. VGC_ONE_LIFT_PCT=<n> (100: the lift before the ruling).
 __global vgc_one_lift_pct = u64(200)
+// https://github.com/cx-home/cx-core-code/issues/417 (DESIGN-417, the 10/10 rule): a lifted
+// one-thread pacer whose collections read over a tenth of its time may raise its headroom over the
+// lift's marked-set bound by a tenth of the heap's footprint (spans in use plus the pool), the
+// footprint read without the headroom it raised (vgc_one_lift_tenth_bound), so the bound does not
+// ratchet with the footprint it grows. VGC_ONE_LIFT_TENTH=0: the lift's bound as before.
+__global vgc_one_lift_tenth = true
 // RULING (DISPATCHER, DECIDE-1) 08:12 ET 12-08 (1), https://github.com/cx-home/cx-core-code/issues/368
 // C2: the lift is 100 % of marked while marked is under vgc_one_lift_ramp_lo (32 MB), rising
 // linearly to vgc_one_lift_pct (200 %) at vgc_one_lift_ramp_hi (64 MB); above it nothing changes,
@@ -3892,6 +3898,11 @@ pub fn vgc_init() {
 		if pew >= 0 {
 			vgc_pace_enter_window = u64(pew)
 		}
+	}
+	// https://github.com/cx-home/cx-core-code/issues/417: the 10/10 bound of the one-thread lift
+	olt_env := C.getenv(c'VGC_ONE_LIFT_TENTH')
+	if olt_env != unsafe { nil } {
+		vgc_one_lift_tenth = C.atoll(olt_env) != 0
 	}
 	pexit_env := C.getenv(c'VGC_PACE_EXIT_STOPS')
 	if pexit_env != unsafe { nil } {
