@@ -1553,9 +1553,11 @@ __global vgc_one_lift_pct = u64(200)
 // design-vgc-a 18:11 ET 12-11): a lifted one-thread pacer whose collections read over a tenth of its
 // time may raise its headroom over the lift's marked-set bound while the process's resident size
 // stays within a tenth over the bound's base (vgc_one_lift_tenth_bound): the base is the process's
-// resident size read ONCE, at the end of its first lifted-or-expensive cycle
-// (vgc_one_lift_tenth_base; spans in use + pool where no resident size reads), so a raise never
-// raises its own base. The issue's bar and every memory bar on the report card are the process's
+// resident size (spans in use + pool where none reads) less the headroom already raised, read at
+// the end of the first lifted-or-expensive cycle and again only when the marked set has grown a
+// sixteenth past the marked set of the last read (vgc_one_lift_tenth_base): read once, the base
+// was the start-up's size (dev1: the live set still building, the bound never raised, 782 = 782
+// collections); a raise does not grow the marked set, so it never raises its own base. The issue's bar and every memory bar on the report card are the process's
 // peak resident size; a tenth of the heap alone is under a megabyte on the heaps this rule is for.
 // OFF by default (VGC_ONE_LIFT_TENTH=1 turns it on): on, the earlier heap-based bound lifted the
 // https://github.com/cx-home/cx-core-code/issues/368 walker shape past its ruled bar
@@ -1563,6 +1565,8 @@ __global vgc_one_lift_pct = u64(200)
 // vgc_one_lift_rss_base: that base, 0 until read.
 __global vgc_one_lift_tenth = false
 __global vgc_one_lift_rss_base = u64(0)
+__global vgc_one_lift_base_marked = u64(0)
+__global vgc_one_lift_last = u64(0) // the lift's marked-set bound at the last lifted cycle
 // RULING (DISPATCHER, DECIDE-1) 08:12 ET 12-08 (1), https://github.com/cx-home/cx-core-code/issues/368
 // C2: the lift is 100 % of marked while marked is under vgc_one_lift_ramp_lo (32 MB), rising
 // linearly to vgc_one_lift_pct (200 %) at vgc_one_lift_ramp_hi (64 MB); above it nothing changes,
