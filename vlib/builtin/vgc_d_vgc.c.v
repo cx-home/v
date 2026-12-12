@@ -2671,9 +2671,9 @@ __global vgc_pace_one_work = true
 // one allocating thread whose collections the one-thread lift's own state reads as expensive
 // (vgc_one_lifted: over the band's tenth at vgc_one_lift_after readings in a row, ended by its
 // cheap rule) takes the box's free CPUs for its mark whatever the mark's work reads against the
-// pool's line (0 on a busy box), keeps the one-thread floor of markers (four, at most the free
-// CPUs: cx-core-code#324) and keeps it through the mark's back-off (vgc_stop_hot_cpus,
-// vgc_mark_plan_hot_count). vgc_stop_weighed_cpus weighs a one-thread stop only from half the
+// pool's line (0 on a busy box), fields one marker for every vgc_hot_marker_slice_ns of the
+// mark's one-marker work (four at most) and keeps that count through the mark's back-off
+// (vgc_stop_hot_cpus, vgc_hot_markers, vgc_mark_plan_hot_count). vgc_stop_weighed_cpus weighs a one-thread stop only from half the
 // line (2.5 ms of one-marker work), so the store's journal append row (4.5-5 MB live, a 592 us
 // mark in a 676 us collection every 2.1 MB) marked on ONE marker on 275 of 275 collections at
 // 96,000 records: 451.3 ms against 268.5 at a 512 MB goal on pbm1; four markers on every
@@ -2683,6 +2683,16 @@ __global vgc_pace_one_work = true
 // or trigger moves. A one-thread program whose collections are cheap is never lifted and wakes
 // no marker. VGC_ONE_HOT_POOL=0: as before.
 __global vgc_one_hot_pool = true
+// https://github.com/cx-home/v/issues/125 (DESIGN design-vgc-g 13:22 ET 12-12, G1a): the mark
+// work one marker of a hot one-thread stop stands for — the stop fields (work + half a slice)
+// / slice markers, the nearest whole number of slices: one under 225 us, two from 225, three
+// from 375, four (the cap) from 525. Four markers on EVERY hot stop cost the small marks: the
+// https://github.com/cx-home/v/issues/124 walk by name (a 139 us mark) +5.0 % marginal
+// instructions a page (3,313,023 -> 3,477,375: the markers spin on an emptied grey set) and
+// json-codec 1 KB +3.5 % wall, while the store's journal append row (a 592 us mark) gained
+// 21 % and json-codec 1 MB 9 % wall (pbm1 dvgcg/pool.log; on the row three markers read
+// 368.4 ms, four 356.3, six 348.5).
+const vgc_hot_marker_slice_ns = u64(150000)
 // spans in the table before a walk is split; one walker per quarter of it
 __global vgc_walk_rate1 = u64(0)
 // ns per span of the three walks with one walker (a running mean)

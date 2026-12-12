@@ -5595,6 +5595,7 @@ fn vgc_mark_plan() int {
 	}
 	live := int(C.vgc_atomic_load_u32(&vgc_heap.live_threads))
 	mut free_cpus := vgc_stop_weighed_cpus(last_work, vgc_mark_par_min_ns)
+	weighed := free_cpus > 0
 	// https://github.com/cx-home/v/issues/125: a hot one-thread stop takes the pool
 	hot := vgc_one_hot_stop(vgc_one_hot_pool, vgc_paced_one, vgc_one_lifted)
 	if hot && free_cpus == 0 {
@@ -5603,7 +5604,7 @@ fn vgc_mark_plan() int {
 	}
 	total := vgc_mark_plan_hot_count(vgc_mark_workers_cfg, last_work, vgc_mark_par_min_ns,
 		live, free_cpus, vgc_mark_wide && !vgc_mark_workers_env, vgc_mark_n_target,
-		C.vgc_atomic_load_u64(&vgc_heap.heap_marked), !vgc_paced_one, hot)
+		C.vgc_atomic_load_u64(&vgc_heap.heap_marked), !vgc_paced_one, hot, weighed)
 	if total <= 1 {
 		return 1
 	}
@@ -5629,22 +5630,45 @@ fn vgc_stop_hot_cpus(hot bool, weighed int, busy bool, box_free int) int {
 	return if busy || box_free < 0 { 0 } else { box_free }
 }
 
+// vgc_hot_markers answers the markers a hot one-thread stop fields for `work` ns of one-marker
+// mark work (vgc_hot_marker_slice_ns doc, vgc_d_vgc.c.v): the nearest whole number of slices,
+// at least one, at most four, at most the `free` CPUs and the configured count `cfg`.
+fn vgc_hot_markers(work u64, free int, cfg int) int {
+	// test first: four for every hot stop, as 4b9ad02914 (the slices land with the fix)
+	_ = work
+	mut n := 4
+	if n > 4 {
+		n = 4
+	}
+	if n > free {
+		n = free
+	}
+	if n > cfg {
+		n = cfg
+	}
+	return if n < 1 { 1 } else { n }
+}
+
 // vgc_mark_plan_hot_count answers the markers a stop fields: vgc_mark_plan_count's, and for
-// a hot one-thread stop (`hot`, vgc_one_hot_stop; never one paced as `several`) with two or
-// more free CPUs at least the one-thread floor (four, at most the free CPUs and the
-// configured count: cx-core-code#324's floor), which the mark's back-off target
-// (vgc_mark_adapt) does not cut: the back-off judges a probe by its markers' CPU against the
-// wall it saved, and a hot stop's wall is a tenth or more of the one thread's time.
-fn vgc_mark_plan_hot_count(cfg int, work u64, line u64, live int, free int, wide bool, target int, marked u64, several bool, hot bool) int {
+// a hot one-thread stop (`hot`, vgc_one_hot_stop; never one paced as `several`) one marker
+// for every slice of its mark's one-marker `work` (vgc_hot_markers: four at most, one under a
+// slice and a half), which the mark's back-off target (vgc_mark_adapt) does not cut: the
+// back-off judges a probe by its markers' CPU against the wall it saved, and a hot stop's
+// wall is a tenth or more of the one thread's time. `weighed`: the stop's weigh opened
+// (vgc_stop_weighed_cpus answered CPUs: its work times the held threads reached the line) —
+// then the plan is at least vgc_mark_plan_count's, as before; a hot stop the weigh left shut
+// takes the slices' count alone (vgc_mark_plan_count's under-the-line floor of four is the
+// weighed stop's, and four markers on a 139 us mark spin: vgc_hot_marker_slice_ns doc).
+fn vgc_mark_plan_hot_count(cfg int, work u64, line u64, live int, free int, wide bool, target int, marked u64, several bool, hot bool, weighed bool) int {
 	n := vgc_mark_plan_count(cfg, work, line, live, free, wide, target, marked, several)
-	if !hot || several || free < 2 || cfg <= 1 {
+	if !hot || several || cfg <= 1 {
 		return n
 	}
-	mut floor := if free < 4 { free } else { 4 }
-	if floor > cfg {
-		floor = cfg
+	h := vgc_hot_markers(work, free, cfg)
+	if !weighed {
+		return h
 	}
-	return if n < floor { floor } else { n }
+	return if n < h { h } else { n }
 }
 
 // vgc_mark_plan_work answers the previous mark's work the marker plan reads

@@ -657,37 +657,38 @@ pub fn vgc_one_hot_pool_selftest() u32 {
 	us := u64(1000)
 	line := 5000 * us
 	mb := u64(1024 * 1024)
-	// 1: hot, the weigh shut, eight free CPUs on a quiet box: the free CPUs, four markers
-	if vgc_stop_weighs(600 * us, line, 1) || vgc_stop_hot_cpus(true, 0, false, 8) != 8
-		|| vgc_mark_plan_hot_count(8, 600 * us, line, 1, 8, true, 0, 4 * mb, false, true) != 4 {
+	// 1: hot, the weigh shut, eight free CPUs on a quiet box: the free CPUs, and the row's
+	// 592 us mark fields four markers
+	if vgc_stop_weighs(592 * us, line, 1) || vgc_stop_hot_cpus(true, 0, false, 8) != 8
+		|| vgc_mark_plan_hot_count(8, 592 * us, line, 1, 8, true, 0, 4 * mb, false, true, false) != 4 {
 		return 1
 	}
 	// 2: not hot (a one-thread program whose collections are cheap): no CPU, one marker
 	if vgc_stop_hot_cpus(false, 0, false, 8) != 0
-		|| vgc_mark_plan_hot_count(8, 600 * us, line, 1, 0, true, 0, 4 * mb, false, false) != 1 {
+		|| vgc_mark_plan_hot_count(8, 592 * us, line, 1, 0, true, 0, 4 * mb, false, false, false) != 1 {
 		return 2
 	}
 	// 3: hot on a busy box: no CPU, one marker
 	if vgc_stop_hot_cpus(true, 0, true, 8) != 0
-		|| vgc_mark_plan_hot_count(8, 600 * us, line, 1, 0, true, 0, 4 * mb, false, true) != 1 {
+		|| vgc_mark_plan_hot_count(8, 592 * us, line, 1, 0, true, 0, 4 * mb, false, true, false) != 1 {
 		return 3
 	}
-	// 4: the free CPUs bound the floor: three free, three markers; one free, one marker
-	if vgc_mark_plan_hot_count(8, 600 * us, line, 1, 3, true, 0, 4 * mb, false, true) != 3
-		|| vgc_mark_plan_hot_count(8, 600 * us, line, 1, 1, true, 0, 4 * mb, false, true) != 1 {
+	// 4: the free CPUs bound the count: three free, three markers; one free, one marker
+	if vgc_mark_plan_hot_count(8, 592 * us, line, 1, 3, true, 0, 4 * mb, false, true, false) != 3
+		|| vgc_mark_plan_hot_count(8, 592 * us, line, 1, 1, true, 0, 4 * mb, false, true, false) != 1 {
 		return 4
 	}
-	// 5: the back-off's target does not cut a hot stop under its floor; a stop that is not
-	// hot keeps the target, as before
-	if vgc_mark_plan_hot_count(8, 600 * us, line, 1, 8, true, 1, 4 * mb, false, true) != 4
-		|| vgc_mark_plan_hot_count(8, 600 * us, line, 1, 8, true, 2, 4 * mb, false, false) != 2 {
+	// 5: the back-off's target does not cut a hot stop's count; a stop that is not hot keeps
+	// the target, as before
+	if vgc_mark_plan_hot_count(8, 592 * us, line, 1, 8, true, 1, 4 * mb, false, true, false) != 4
+		|| vgc_mark_plan_hot_count(8, 592 * us, line, 1, 8, true, 2, 4 * mb, false, false, true) != 2 {
 		return 5
 	}
 	// 6: a stop paced as several is unchanged, hot or not (the readings vgc_mark_held_selftest takes)
 	big := vgc_headroom_floor_lo * 2
 	ms := u64(1000) * 1000
-	if vgc_mark_plan_hot_count(8, 1300 * us, ms, 20, 28, true, 0, big, true, true) != 5
-		|| vgc_mark_plan_hot_count(8, 1300 * us, ms, 20, 28, true, 2, big, true, true) != 2 {
+	if vgc_mark_plan_hot_count(8, 1300 * us, ms, 20, 28, true, 0, big, true, true, true) != 5
+		|| vgc_mark_plan_hot_count(8, 1300 * us, ms, 20, 28, true, 2, big, true, true, true) != 2 {
 		return 6
 	}
 	// 7: hot is the switch AND paced as one AND the lift's state
@@ -695,20 +696,42 @@ pub fn vgc_one_hot_pool_selftest() u32 {
 		|| vgc_one_hot_stop(true, false, true) || vgc_one_hot_stop(true, true, false) {
 		return 7
 	}
-	// 8: over the line the plan is one marker per line from the floor up, as a weighed
-	// one-thread stop's (cx-core-code#324): 12 ms four markers, 30 ms six
-	if vgc_mark_plan_hot_count(8, 12000 * us, line, 1, 8, true, 0, 4 * mb, false, true) != 4
-		|| vgc_mark_plan_hot_count(8, 30000 * us, line, 1, 8, true, 0, 4 * mb, false, true) != 6 {
+	// 8: a hot stop whose weigh opened (its work reached half the line) plans at least as a
+	// weighed one-thread stop does (cx-core-code#324): 12 ms four markers, 30 ms six
+	if vgc_mark_plan_hot_count(8, 12000 * us, line, 1, 8, true, 0, 4 * mb, false, true, true) != 4
+		|| vgc_mark_plan_hot_count(8, 30000 * us, line, 1, 8, true, 0, 4 * mb, false, true, true) != 6 {
 		return 8
 	}
-	// 9: the configured count bounds the floor: two configured, two markers; one, one
-	if vgc_mark_plan_hot_count(2, 600 * us, line, 1, 8, true, 1, 4 * mb, false, true) != 2
-		|| vgc_mark_plan_hot_count(1, 600 * us, line, 1, 8, true, 0, 4 * mb, false, true) != 1 {
+	// 9: the configured count bounds the count: two configured, two markers; one, one
+	if vgc_mark_plan_hot_count(2, 592 * us, line, 1, 8, true, 1, 4 * mb, false, true, false) != 2
+		|| vgc_mark_plan_hot_count(1, 592 * us, line, 1, 8, true, 0, 4 * mb, false, true, false) != 1 {
 		return 9
 	}
 	// 10: a weighed stop keeps its weighed CPUs, hot or not
 	if vgc_stop_hot_cpus(true, 6, true, 8) != 6 || vgc_stop_hot_cpus(false, 6, false, 8) != 6 {
 		return 10
+	}
+	// 11 (G1a): one marker for every vgc_hot_marker_slice_ns (150 us) of one-marker work, the
+	// nearest whole number: the https://github.com/cx-home/v/issues/124 walk's 139 us mark
+	// stays on one marker
+	if vgc_mark_plan_hot_count(8, 139 * us, line, 1, 8, true, 0, 4 * mb, false, true, false) != 1
+		|| vgc_mark_plan_hot_count(8, 224 * us, line, 1, 8, true, 0, 4 * mb, false, true, false) != 1 {
+		return 11
+	}
+	// 12 (G1a): two from 225 us, three from 375
+	if vgc_mark_plan_hot_count(8, 225 * us, line, 1, 8, true, 0, 4 * mb, false, true, false) != 2
+		|| vgc_mark_plan_hot_count(8, 374 * us, line, 1, 8, true, 0, 4 * mb, false, true, false) != 2
+		|| vgc_mark_plan_hot_count(8, 375 * us, line, 1, 8, true, 0, 4 * mb, false, true, false) != 3 {
+		return 12
+	}
+	// 13 (G1a): four is the cap: 592 us four, 900 us four
+	if vgc_hot_markers(592 * us, 8, 8) != 4 || vgc_hot_markers(900 * us, 8, 8) != 4
+		|| vgc_mark_plan_hot_count(8, 900 * us, line, 1, 8, true, 0, 4 * mb, false, true, false) != 4 {
+		return 13
+	}
+	// 14 (G1a): the slice is 150 us
+	if vgc_hot_marker_slice_ns != 150 * us {
+		return 14
 	}
 	return 0
 }
