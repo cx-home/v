@@ -893,20 +893,19 @@ fn (m &map) exists(key voidptr) bool {
 	return false
 }
 
-// map_zero_slot_bytes clears one key or value slot of the dense array. The
-// common sizes go to C.memset with a constant size, which the C compiler emits
-// as one or two stores (no aliasing question, no cflag needed); vmemset's call
-// and checks cost map.delete ~3 % of a 1,000,000-entry insert/delete loop
-// (cx-home/v#122).
+// map_zero_slot_bytes clears one key or value slot of the dense array
+// (cx-home/v#122). An 8-byte slot (a pointer value, an i64 / u64 / f64 key or
+// value) takes C.memset with the constant size, which the C compiler emits as
+// one store: no typed store, so no reliance on -fno-strict-aliasing. Every
+// other size takes vmemset, as the key clear always did. One constant arm
+// only: with several, clang sinks them into one libc memset call of a selected
+// size, and that call cost the delete loop ~3 %.
 @[inline]
 fn map_zero_slot_bytes(p voidptr, n int) {
-	unsafe {
-		match n {
-			8 { C.memset(p, 0, 8) }
-			16 { C.memset(p, 0, 16) }
-			4 { C.memset(p, 0, 4) }
-			else { C.memset(p, 0, n) }
-		}
+	if n == 8 {
+		unsafe { C.memset(p, 0, 8) }
+	} else {
+		unsafe { vmemset(p, 0, n) }
 	}
 }
 
