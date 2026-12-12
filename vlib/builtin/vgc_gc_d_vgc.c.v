@@ -5623,11 +5623,10 @@ fn vgc_one_hot_stop(on bool, paced_one bool, lifted bool) bool {
 // weigh did not open, the CPUs the rest of the box leaves free (`box_free`,
 // vgc_box_free_cpus) — 0 on a busy box (`busy`, vgc_box_busy), as the weigh answers there.
 fn vgc_stop_hot_cpus(hot bool, weighed int, busy bool, box_free int) int {
-	// test first: as before (the rule lands with the fix)
-	_ = hot
-	_ = busy
-	_ = box_free
-	return weighed
+	if !hot || weighed > 0 {
+		return weighed
+	}
+	return if busy || box_free < 0 { 0 } else { box_free }
 }
 
 // vgc_mark_plan_hot_count answers the markers a stop fields: vgc_mark_plan_count's, and for
@@ -5638,9 +5637,14 @@ fn vgc_stop_hot_cpus(hot bool, weighed int, busy bool, box_free int) int {
 // wall it saved, and a hot stop's wall is a tenth or more of the one thread's time.
 fn vgc_mark_plan_hot_count(cfg int, work u64, line u64, live int, free int, wide bool, target int, marked u64, several bool, hot bool) int {
 	n := vgc_mark_plan_count(cfg, work, line, live, free, wide, target, marked, several)
-	// test first: as before (the rule lands with the fix)
-	_ = hot
-	return n
+	if !hot || several || free < 2 || cfg <= 1 {
+		return n
+	}
+	mut floor := if free < 4 { free } else { 4 }
+	if floor > cfg {
+		floor = cfg
+	}
+	return if n < floor { floor } else { n }
 }
 
 // vgc_mark_plan_work answers the previous mark's work the marker plan reads
