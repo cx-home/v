@@ -1549,24 +1549,20 @@ __global vgc_one_lift_many = false
 // <= 3.3x). The further question (a rule without a fixed allowance) is the Backlog issue
 // https://github.com/cx-home/v/issues/95. VGC_ONE_LIFT_PCT=<n> (100: the lift before the ruling).
 __global vgc_one_lift_pct = u64(200)
-// https://github.com/cx-home/cx-core-code/issues/417 (DESIGN-417, the 10/10 rule; base per
-// design-vgc-a 18:11 ET 12-11): a lifted one-thread pacer whose collections read over a tenth of its
-// time may raise its headroom over the lift's marked-set bound while the process's resident size
-// stays within a tenth over the bound's base (vgc_one_lift_tenth_bound): the base is the process's
-// resident size (spans in use + pool where none reads) less the headroom already raised, read at
-// the end of the first lifted-or-expensive cycle and again only when the marked set has grown a
-// sixteenth past the marked set of the last read (vgc_one_lift_tenth_base): read once, the base
-// was the start-up's size (dev1: the live set still building, the bound never raised, 782 = 782
-// collections); a raise does not grow the marked set, so it never raises its own base. The issue's bar and every memory bar on the report card are the process's
-// peak resident size; a tenth of the heap alone is under a megabyte on the heaps this rule is for.
-// OFF by default (VGC_ONE_LIFT_TENTH=1 turns it on): on, the earlier heap-based bound lifted the
-// https://github.com/cx-home/cx-core-code/issues/368 walker shape past its ruled bar
-// (vgc_small_heap_pace_test (g)), and DESIGN-417 does not trade the walker rows.
-// vgc_one_lift_rss_base: that base, 0 until read.
-__global vgc_one_lift_tenth = false
-__global vgc_one_lift_rss_base = u64(0)
-__global vgc_one_lift_base_marked = u64(0)
-__global vgc_one_lift_last = u64(0) // the lift's marked-set bound at the last lifted cycle
+// https://github.com/cx-home/v/issues/124 (DECIDE-1 of its judge, 04:23 ET 12-12; the one-thread lift
+// of https://github.com/cx-home/cx-core-code/issues/417 with its bound restated): a lifted one-thread
+// pacer's bound is at least HALF its marked set (vgc_one_lift_half_pct; the headroom
+// VGC_ONE_THREAD_PCT=50 gives) where the lift's ramp (vgc_one_lift_pct_at) is under it — under
+// 32 MB marked that ramp is 25 %, the quarter the lift leaves, so the lift did nothing there: 124's
+// walk by name (10 MB marked) paced 38 collections a 500 pages at 2.7 MB of headroom, its
+// collections 12.6 % of its time; at a half they read 6.1 % and the bar read +0.4 % instructions a
+// page at +7.4 % peak RSS. The trigger and the release are the lift's (two readings over a tenth;
+// a reading under a fiftieth, or two quarter-equivalent readings under a tenth, end it), and the
+// quarter-equivalent reading scales by the same bound (vgc_one_lift_k), so a program whose half
+// reads between a twentieth and a tenth stays at the half rather than flapping. Pacing only.
+// VGC_ONE_LIFT_HALF=0: the bound as before (vgc_one_lift_pct_at alone).
+__global vgc_one_lift_half = true
+const vgc_one_lift_half_pct = u64(50)
 // RULING (DISPATCHER, DECIDE-1) 08:12 ET 12-08 (1), https://github.com/cx-home/cx-core-code/issues/368
 // C2: the lift is 100 % of marked while marked is under vgc_one_lift_ramp_lo (32 MB), rising
 // linearly to vgc_one_lift_pct (200 %) at vgc_one_lift_ramp_hi (64 MB); above it nothing changes,
@@ -3814,6 +3810,11 @@ pub fn vgc_init() {
 	if lift_many_env != unsafe { nil } && C.atoll(lift_many_env) != 0 {
 		vgc_one_lift_many = true
 	}
+	// https://github.com/cx-home/v/issues/124: the lift's bound at half the marked set
+	half_env := C.getenv(c'VGC_ONE_LIFT_HALF')
+	if half_env != unsafe { nil } && C.atoll(half_env) == 0 {
+		vgc_one_lift_half = false
+	}
 	lift_env := C.getenv(c'VGC_ONE_THREAD_LIFT')
 	if lift_env != unsafe { nil } && C.atoll(lift_env) == 0 {
 		vgc_one_thread_lift = false
@@ -3933,11 +3934,6 @@ pub fn vgc_init() {
 		if pew >= 0 {
 			vgc_pace_enter_window = u64(pew)
 		}
-	}
-	// https://github.com/cx-home/cx-core-code/issues/417: the 10/10 bound of the one-thread lift
-	olt_env := C.getenv(c'VGC_ONE_LIFT_TENTH')
-	if olt_env != unsafe { nil } {
-		vgc_one_lift_tenth = C.atoll(olt_env) != 0
 	}
 	pexit_env := C.getenv(c'VGC_PACE_EXIT_STOPS')
 	if pexit_env != unsafe { nil } {
