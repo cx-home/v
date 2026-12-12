@@ -4515,7 +4515,14 @@ fn vgc_scan_range(lo usize, hi usize, w int) {
 					vgc_shade(val, w)
 				}
 			} $else {
-				vgc_shade(val, w)
+				// https://github.com/cx-home/v/issues/125: vgc_shade's own first
+				// two tests, here, so a word that names no closure slot and lies
+				// outside the arenas costs no call (a build without -O calls
+				// every function)
+				if val - vgc_closure_lo < vgc_closure_len
+					|| (val >= vgc_arena_lo && val < vgc_arena_hi) {
+					vgc_shade(val, w)
+				}
 			}
 		}
 		addr += sizeof(usize)
