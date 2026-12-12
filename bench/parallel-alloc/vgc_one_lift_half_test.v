@@ -19,12 +19,15 @@
 //       collections paces at a half of marked — median headroom at least 3/8 of marked (the
 //       quarter reads 1/4) and none over half of marked + 15 %.
 //   (b) VGC_ONE_LIFT_HALF=0: the same program stays at the quarter (median at most 5/16).
-//   (c) a mutator whose collections cost under a fiftieth of its time keeps the quarter: its
-//       last quarter's headroom at most 5/16 of marked. Its pause is wall time (a 50 ms sleep a
-//       256 KB of churn): arithmetic between allocations reads the same share on any box only by
-//       luck — 8,000 rounds a 48-byte node read over a tenth at the quarter on dev1 (a real lift).
-//       Its live-set build still lifts it (the build's collections are over a tenth); the
-//       readings under a fiftieth then end the lift.
+//   (c) a mutator whose collections cost under a tenth of its time at the half's
+//       quarter-equivalent reading (a 50 ms sleep a 256 KB of churn, one marker) leaves the lift
+//       its live-set build took (the build's collections are over a tenth) and paces its last
+//       quarter at the quarter: at most 5/16 of marked. One marker (VGC_MARK_WORKERS=1): on
+//       several, the pacer reads the mark as the markers' summed time (vgc_pace_one_cost,
+//       https://github.com/cx-home/cx-core-code/issues/324) — on dev1 ~400 ms a 12 MB cycle
+//       against ~50 ms of the collector's CPU, over a tenth even of a 1.4 s sleeping interval, so
+//       that program stays lifted as the lift is written. Under-a-fiftieth's release is case 7
+//       of vgc_one_lift_half_selftest.
 // Counts and sizes only: an untimed box reads them.
 //
 // Run: ./v test bench/parallel-alloc/vgc_one_lift_half_test.v
@@ -106,12 +109,12 @@ fn test_one_lift_half() {
 	}
 	on := h_run(0, h_churn_mb, '')
 	off := h_run(0, h_churn_mb, 'VGC_ONE_LIFT_HALF=0')
-	cheap := h_run(h_heavy_work, h_heavy_churn_mb, '')
+	cheap := h_run(h_heavy_work, h_heavy_churn_mb, 'VGC_MARK_WORKERS=1')
 	println('vgc_one_lift_half: work 0 shipped ${on.cycles} cycles, last quarter median headroom ${on.tail_med} KB (max ${on.tail_max} KB) over ${on.marked_kb} KB marked; VGC_ONE_LIFT_HALF=0 ${off.cycles} cycles, median ${off.tail_med} KB over ${off.marked_kb} KB; sleeping ${cheap.cycles} cycles, max ${cheap.tail_max} KB over ${cheap.marked_kb} KB')
 	assert on.marked_kb >= 8 * 1024, 'the live set read ${on.marked_kb} KB marked'
 	assert on.tail_med * 8 >= on.marked_kb * 3, '(a) a one-thread mutator whose collections cost over a tenth of its time paced at ${on.tail_med} KB over ${on.marked_kb} KB marked: not lifted to a half'
 	assert on.tail_max * 100 <= on.marked_kb * 50 * 115 / 100, '(a) the lift paced ${on.tail_max} KB over ${on.marked_kb} KB marked: past half of marked + 15 %'
 	assert off.tail_med * 16 <= off.marked_kb * 5, '(b) VGC_ONE_LIFT_HALF=0 paced at ${off.tail_med} KB over ${off.marked_kb} KB marked: not the quarter'
 	assert cheap.cycles >= 8, 'the cheap program collected only ${cheap.cycles} times'
-	assert cheap.tail_max * 16 <= cheap.marked_kb * 5, '(c) a mutator whose collections are cheap paced at ${cheap.tail_max} KB over ${cheap.marked_kb} KB marked: left the quarter'
+	assert cheap.tail_max * 16 <= cheap.marked_kb * 5, '(c) a mutator whose collections cost under a tenth at the half paced at ${cheap.tail_max} KB over ${cheap.marked_kb} KB marked: left the quarter'
 }
