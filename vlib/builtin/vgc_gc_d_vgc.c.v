@@ -7984,168 +7984,81 @@ fn vgc_one_lift_reading(cost u64, interval u64, lifted bool, k u64, blocked bool
 	return over && !blocked, blocked || (!over && c * vgc_overhead_shrink_div < interval)
 }
 
-// vgc_heap_footprint: the heap's footprint — spans in use plus the pool (the arena bytes carved,
-// vgc_memory_use, less the pooled bytes the trim returned to the OS).
-fn vgc_heap_footprint() u64 {
-	used := u64(vgc_memory_use())
-	t := vgc_heap.pool_trimmed_bytes
-	return if t < used { used - t } else { used }
-}
-
-__global vgc_rss_buf = &u64(unsafe { nil })
-
-// vgc_process_resident: the process's resident size in bytes now — macOS proc_pid_rusage
-// (RUSAGE_INFO_V4).ri_resident_size, Linux /proc/self/statm's resident pages; 0 where neither
-// reads. The record goes into an os-allocated block no root scan reads (vgc_instr_buf's reason).
-fn vgc_process_resident() u64 {
-	$if macos {
-		if vgc_rss_buf == unsafe { nil } {
-			vgc_rss_buf = unsafe { &u64(C.vgc_os_alloc(512)) }
-			if vgc_rss_buf == unsafe { nil } {
-				return 0
-			}
-		}
-		if C.proc_pid_rusage(C.getpid(), 4, voidptr(vgc_rss_buf)) != 0 {
-			return 0
-		}
-		return unsafe { vgc_rss_buf[8] } // ri_resident_size
-	} $else $if linux {
-		if vgc_rss_buf == unsafe { nil } {
-			vgc_rss_buf = unsafe { &u64(C.vgc_os_alloc(512)) }
-			if vgc_rss_buf == unsafe { nil } {
-				return 0
-			}
-		}
-		fd := C.open(c'/proc/self/statm', 0)
-		if fd < 0 {
-			return 0
-		}
-		n := int(C.read(fd, voidptr(vgc_rss_buf), 255))
-		C.close(fd)
-		if n <= 0 {
-			return 0
-		}
-		b := unsafe { &u8(vgc_rss_buf) }
-		mut i := 0
-		for i < n && unsafe { b[i] } != ` ` {
-			i++
-		}
-		i++
-		mut pages := u64(0)
-		for i < n && unsafe { b[i] } >= `0` && unsafe { b[i] } <= `9` {
-			pages = pages * 10 + u64(unsafe { b[i] } - `0`)
-			i++
-		}
-		return pages * u64(C.sysconf(C._SC_PAGESIZE))
-	} $else {
-		return 0
-	}
-}
-
-// vgc_one_lift_tenth_base is the 10/10 bound's base (design-vgc-a 18:11 ET 12-11: ONE function, so
-// the choice is one line): the process's resident size (spans in use + pool where none reads) less
-// the headroom raised over the lift's bound (`raised`), read at the first call and again when
-// `marked` has grown a sixteenth past the marked set of the last read; kept otherwise.
-fn vgc_one_lift_tenth_base(marked u64, raised u64) u64 {
-	if vgc_one_lift_rss_base == 0 || marked > vgc_one_lift_base_marked + vgc_one_lift_base_marked / 16 {
-		mut r := vgc_one_lift_tenth_now()
-		r = if raised < r { r - raised } else { r }
-		vgc_one_lift_rss_base = r
-		vgc_one_lift_base_marked = marked
-	}
-	return vgc_one_lift_rss_base
-}
-
-// vgc_one_lift_tenth_now: what the bound compares with its base — the same measure, now.
-fn vgc_one_lift_tenth_now() u64 {
-	r := vgc_process_resident()
-	return if r > 0 { r } else { vgc_heap_footprint() }
-}
-
-// vgc_one_lift_tenth_bound is the 10/10 rule's headroom bound for a lifted one-thread pacer
-// (https://github.com/cx-home/cx-core-code/issues/417, DESIGN-417): from the headroom it ran (`hr`,
-// at least the lift's marked-set bound `lift`), up by an eighth of what the process's size `cur`
-// is under a tenth over the base `base`, down by what it is over, never under `lift`. The size
-// follows the headroom a cycle late and by more than the bytes added (the pool), so the step up is
-// an eighth of the gap. The band raises the headroom toward the bound while the collections read
-// over a tenth of the mutator's time.
-fn vgc_one_lift_tenth_bound(lift u64, hr u64, cur u64, base u64) u64 {
-	target := base + base / 10
-	b := if hr > lift { hr } else { lift }
-	if cur <= target {
-		return b + (target - cur) / 8
-	}
-	over := cur - target
-	return if b > lift + over { b - over } else { lift }
-}
-
-// vgc_one_lift_tenth_selftest checks vgc_one_lift_tenth_bound and that the lift's state still
-// follows the readings (bench/parallel-alloc/vgc_one_lift_tenth_rule_test.v): 0 = ok, else the number
-// of the first failed case.
-pub fn vgc_one_lift_tenth_selftest() u32 {
-	mb := u64(1024 * 1024)
-	// at the lift's bound (2 MB), resident at the base (8 MB): up an eighth of the 0.8 MB gap
-	if vgc_one_lift_tenth_bound(2 * mb, 2 * mb, 8 * mb, 8 * mb) != 2 * mb + 8 * mb / 10 / 8 {
-		return 1
-	}
-	// resident a tenth over the base: the headroom holds
-	if vgc_one_lift_tenth_bound(2 * mb, 3 * mb, 8 * mb + 8 * mb / 10, 8 * mb) != 3 * mb {
-		return 2
-	}
-	// 0.4 MB past the tenth: down 0.4 MB
-	if vgc_one_lift_tenth_bound(2 * mb, 3 * mb, 8 * mb + 8 * mb / 10 + 4 * mb / 10, 8 * mb) != 3 * mb - 4 * mb / 10 {
-		return 7
-	}
-	// far over: never under the lift's own bound
-	if vgc_one_lift_tenth_bound(2 * mb, 3 * mb, 16 * mb, 8 * mb) != 2 * mb {
-		return 8
-	}
-	// a headroom under the lift starts from the lift
-	if vgc_one_lift_tenth_bound(2 * mb, mb, 8 * mb, 8 * mb) != 2 * mb + 8 * mb / 10 / 8 {
-		return 9
-	}
-	// the base is kept while the marked set holds (a raise does not move it), re-read when it grew
-	// a sixteenth, less the raised headroom
-	saved, saved_m := vgc_one_lift_rss_base, vgc_one_lift_base_marked
-	vgc_one_lift_rss_base, vgc_one_lift_base_marked = 7 * mb, 3 * mb
-	if vgc_one_lift_tenth_base(3 * mb + 3 * mb / 32, mb) != 7 * mb {
-		vgc_one_lift_rss_base, vgc_one_lift_base_marked = saved, saved_m
-		return 10
-	}
-	b2 := vgc_one_lift_tenth_base(4 * mb, 0)
-	if b2 == 7 * mb || b2 == 0 || vgc_one_lift_base_marked != 4 * mb {
-		vgc_one_lift_rss_base, vgc_one_lift_base_marked = saved, saved_m
-		return 11
-	}
-	vgc_one_lift_rss_base, vgc_one_lift_base_marked = saved, saved_m
-	// two readings over a tenth lift; one under a fiftieth ends it
-	mut runs, mut lifted := vgc_one_lift_next(0, false, true, true, false)
-	runs, lifted = vgc_one_lift_next(runs, lifted, true, true, false)
-	if !lifted {
-		return 3
-	}
-	runs, lifted = vgc_one_lift_next(runs, lifted, true, false, true)
-	if lifted {
-		return 4
-	}
-	// a reading of 1/8 is over the grow line (a tenth); 1/60 is under the shrink line (a fiftieth)
-	exp, cheap := vgc_one_lift_reading(125, 1000, false, 1, false)
-	if !exp || cheap {
-		return 5
-	}
-	exp2, cheap2 := vgc_one_lift_reading(16, 1000, false, 1, false)
-	if exp2 || !cheap2 {
-		return 6
-	}
-	return 0
+// vgc_one_lift_bound_pct answers the lifted one-thread bound's percent of MARKED: the lift's ramp
+// (vgc_one_lift_pct_at), at least vgc_one_lift_half_pct while vgc_one_lift_half
+// (https://github.com/cx-home/v/issues/124; vgc_one_lift_half doc, vgc_d_vgc.c.v).
+fn vgc_one_lift_bound_pct(marked u64) u64 {
+	p := vgc_one_lift_pct_at(marked)
+	return if vgc_one_lift_half && p < vgc_one_lift_half_pct { vgc_one_lift_half_pct } else { p }
 }
 
 // vgc_one_lift_k is the lift factor over the quarter at `marked`: the lifted bound's percent of
-// marked (vgc_one_lift_pct_at) over the quarter's (vgc_one_thread_pct), at least 1.
+// marked (vgc_one_lift_bound_pct) over the quarter's (vgc_one_thread_pct), at least 1.
 fn vgc_one_lift_k(marked u64) u64 {
 	q := if vgc_one_thread_pct > 0 { vgc_one_thread_pct } else { u64(25) }
-	k := vgc_one_lift_pct_at(marked) / q
+	k := vgc_one_lift_bound_pct(marked) / q
 	return if k < 1 { u64(1) } else { k }
+}
+
+// vgc_one_lift_half_selftest checks the lifted bound at half the marked set and the lift's state
+// at it (bench/parallel-alloc/vgc_one_lift_half_rule_test.v,
+// https://github.com/cx-home/v/issues/124): 0 = ok, else the number of the first failed case.
+pub fn vgc_one_lift_half_selftest() u32 {
+	mb := u64(1024 * 1024)
+	saved_h, saved_q := vgc_one_lift_half, vgc_one_thread_pct
+	defer {
+		vgc_one_lift_half, vgc_one_thread_pct = saved_h, saved_q
+	}
+	vgc_one_thread_pct = 25
+	vgc_one_lift_half = true
+	// under 32 MB marked the ramp is the quarter's 25 %: the bound is a half, the factor 2
+	if vgc_one_lift_pct_at(10 * mb) < vgc_one_lift_half_pct {
+		if vgc_one_lift_bound_pct(10 * mb) != vgc_one_lift_half_pct {
+			return 1
+		}
+		if vgc_one_lift_k(10 * mb) != 2 {
+			return 2
+		}
+	}
+	// a ramp over the half keeps its own percent
+	if vgc_one_lift_pct_at(64 * mb) >= vgc_one_lift_half_pct
+		&& vgc_one_lift_bound_pct(64 * mb) != vgc_one_lift_pct_at(64 * mb) {
+		return 3
+	}
+	// at a half, the walk's 6.1 % reads 12.2 % quarter-equivalent: over the tenth, it stays lifted
+	k := vgc_one_lift_k(10 * mb)
+	exp, cheap := vgc_one_lift_reading(61, 1000, true, k, false)
+	if !exp || cheap {
+		return 4
+	}
+	mut runs, mut lifted := vgc_one_lift_next(0, true, true, exp, cheap)
+	runs, lifted = vgc_one_lift_next(runs, lifted, true, exp, cheap)
+	if !lifted {
+		return 5
+	}
+	// a half reading of 3 % (6 % at the quarter) ends the lift at the second reading; one under a
+	// fiftieth's quarter-equivalent ends it at once
+	e2, c2 := vgc_one_lift_reading(30, 1000, true, k, false)
+	runs, lifted = vgc_one_lift_next(0, true, true, e2, c2)
+	runs, lifted = vgc_one_lift_next(runs, lifted, true, e2, c2)
+	if lifted {
+		return 6
+	}
+	e3, c3 := vgc_one_lift_reading(5, 1000, true, k, false)
+	_, lifted = vgc_one_lift_next(0, true, true, e3, c3)
+	if lifted {
+		return 7
+	}
+	// off: the bound and the factor are the ramp's
+	vgc_one_lift_half = false
+	if vgc_one_lift_bound_pct(10 * mb) != vgc_one_lift_pct_at(10 * mb) {
+		return 8
+	}
+	k_off := vgc_one_lift_pct_at(10 * mb) / 25
+	if vgc_one_lift_k(10 * mb) != (if k_off < 1 { u64(1) } else { k_off }) {
+		return 9
+	}
+	return 0
 }
 
 // vgc_one_lift_history_selftest checks that the one-thread lift's state is a function of the
@@ -8807,12 +8720,6 @@ fn vgc_update_trigger() {
 			vgc_one_lift_runs, vgc_one_lifted = vgc_one_lift_next(vgc_one_lift_runs,
 				vgc_one_lifted, one && vgc_one_thread_small(marked) && vgc_one_thread_lift
 				&& vgc_headroom_adaptive_floor && cpu_read && lift_one, lexp, lcheap)
-			// https://github.com/cx-home/cx-core-code/issues/417: the 10/10 bound's base is read once,
-			// at the end of the first lifted-or-expensive cycle (vgc_one_lift_tenth_base)
-			if vgc_one_lift_tenth && (vgc_one_lifted || lexp) {
-				raised := if vgc_headroom > vgc_one_lift_last { vgc_headroom - vgc_one_lift_last } else { u64(0) }
-				_ = vgc_one_lift_tenth_base(marked, raised)
-			}
 		}
 		// Ceiling = a flat, deliberately SMALL cap (see the vgc_headroom_cap doc:
 		// growing past it measured as pure space burn on every workload probed —
@@ -8898,21 +8805,11 @@ fn vgc_update_trigger() {
 			// the low clamp is vgc_headroom_floor_lo, half of it under the small-live
 			// bound (https://github.com/cx-home/cx-examples/issues/249, vgc_one_lift_lo)
 			if vgc_one_lifted && one && vgc_one_thread_small(marked) && lift_one {
-				mut lift := marked * vgc_one_lift_pct_at(marked) / 100
+				// https://github.com/cx-home/v/issues/124: at least half of marked (vgc_one_lift_bound_pct)
+				mut lift := marked * vgc_one_lift_bound_pct(marked) / 100
 				lift_lo := vgc_one_lift_lo(marked)
 				if lift < lift_lo {
 					lift = lift_lo
-				}
-				// https://github.com/cx-home/cx-core-code/issues/417: the 10/10 bound
-				// (vgc_one_lift_tenth_bound) where it is over the marked-set one
-				if vgc_one_lift_tenth {
-					vgc_one_lift_last = lift
-					raised := if vgc_headroom > lift { vgc_headroom - lift } else { u64(0) }
-					tb := vgc_one_lift_tenth_bound(lift, vgc_headroom, vgc_one_lift_tenth_now(),
-						vgc_one_lift_tenth_base(marked, raised))
-					if tb > lift {
-						lift = tb
-					}
 				}
 				if lift > vgc_headroom_live_floor {
 					lift = vgc_headroom_live_floor
