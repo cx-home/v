@@ -2667,6 +2667,22 @@ __global vgc_mark_one_over_line = true
 // one allocating thread with its mark counted as one marker would have run it, not as the
 // wall time its markers left (vgc_pace_one_cost). VGC_PACE_ONE_WORK=0: the pause, as before.
 __global vgc_pace_one_work = true
+// https://github.com/cx-home/v/issues/125: a HOT one-thread stop takes the pool. A stop paced as
+// one allocating thread whose collections the one-thread lift's own state reads as expensive
+// (vgc_one_lifted: over the band's tenth at vgc_one_lift_after readings in a row, ended by its
+// cheap rule) takes the box's free CPUs for its mark whatever the mark's work reads against the
+// pool's line (0 on a busy box), keeps the one-thread floor of markers (four, at most the free
+// CPUs: cx-core-code#324) and keeps it through the mark's back-off (vgc_stop_hot_cpus,
+// vgc_mark_plan_hot_count). vgc_stop_weighed_cpus weighs a one-thread stop only from half the
+// line (2.5 ms of one-marker work), so the store's journal append row (4.5-5 MB live, a 592 us
+// mark in a 676 us collection every 2.1 MB) marked on ONE marker on 275 of 275 collections at
+// 96,000 records: 451.3 ms against 268.5 at a 512 MB goal on pbm1; four markers on every
+// collection (215 us of mark) 355.8 ms at the same peak (23.7 against 23.5 MB). Pacing is not
+// touched: the band and the lift read the mark as one marker would have run it
+// (vgc_pace_one_cost), so the pool does not end the state that woke it, and no goal, headroom
+// or trigger moves. A one-thread program whose collections are cheap is never lifted and wakes
+// no marker. VGC_ONE_HOT_POOL=0: as before.
+__global vgc_one_hot_pool = true
 // spans in the table before a walk is split; one walker per quarter of it
 __global vgc_walk_rate1 = u64(0)
 // ns per span of the three walks with one walker (a running mean)
@@ -4071,6 +4087,10 @@ pub fn vgc_init() {
 	moo_env := C.getenv(c'VGC_MARK_ONE_OVER_LINE')
 	if moo_env != unsafe { nil } {
 		vgc_mark_one_over_line = C.atoll(moo_env) != 0
+	}
+	ohp_env := C.getenv(c'VGC_ONE_HOT_POOL')
+	if ohp_env != unsafe { nil } {
+		vgc_one_hot_pool = C.atoll(ohp_env) != 0
 	}
 	pow_env := C.getenv(c'VGC_PACE_ONE_WORK')
 	if pow_env != unsafe { nil } {

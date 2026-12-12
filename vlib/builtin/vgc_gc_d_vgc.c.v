@@ -5594,14 +5594,53 @@ fn vgc_mark_plan() int {
 			C.vgc_atomic_load_u64(&vgc_heap.heap_marked), vgc_mark_par_min_ns)
 	}
 	live := int(C.vgc_atomic_load_u32(&vgc_heap.live_threads))
-	free_cpus := vgc_stop_weighed_cpus(last_work, vgc_mark_par_min_ns)
-	total := vgc_mark_plan_count(vgc_mark_workers_cfg, last_work, vgc_mark_par_min_ns,
+	mut free_cpus := vgc_stop_weighed_cpus(last_work, vgc_mark_par_min_ns)
+	// https://github.com/cx-home/v/issues/125: a hot one-thread stop takes the pool
+	hot := vgc_one_hot_stop(vgc_one_hot_pool, vgc_paced_one, vgc_one_lifted)
+	if hot && free_cpus == 0 {
+		free_cpus = vgc_stop_hot_cpus(true, 0, C.vgc_box_busy(vgc_walk_ncpu) != 0, C.vgc_box_free_cpus(vgc_walk_ncpu,
+			live))
+	}
+	total := vgc_mark_plan_hot_count(vgc_mark_workers_cfg, last_work, vgc_mark_par_min_ns,
 		live, free_cpus, vgc_mark_wide && !vgc_mark_workers_env, vgc_mark_n_target,
-		C.vgc_atomic_load_u64(&vgc_heap.heap_marked), !vgc_paced_one)
+		C.vgc_atomic_load_u64(&vgc_heap.heap_marked), !vgc_paced_one, hot)
 	if total <= 1 {
 		return 1
 	}
 	return vgc_pool_ensure(total)
+}
+
+// vgc_one_hot_stop: is this stop a HOT one-thread stop (https://github.com/cx-home/v/issues/125,
+// vgc_one_hot_pool doc) — the switch `on`, the cycle paced as one allocating thread, and the
+// one-thread lift's state (vgc_one_lifted: its collections read expensive).
+@[inline]
+fn vgc_one_hot_stop(on bool, paced_one bool, lifted bool) bool {
+	return on && paced_one && lifted
+}
+
+// vgc_stop_hot_cpus answers the CPUs the pool may take this stop: the `weighed` ones
+// (vgc_stop_weighed_cpus) as before, and for a hot one-thread stop (vgc_one_hot_stop) the
+// weigh did not open, the CPUs the rest of the box leaves free (`box_free`,
+// vgc_box_free_cpus) — 0 on a busy box (`busy`, vgc_box_busy), as the weigh answers there.
+fn vgc_stop_hot_cpus(hot bool, weighed int, busy bool, box_free int) int {
+	// test first: as before (the rule lands with the fix)
+	_ = hot
+	_ = busy
+	_ = box_free
+	return weighed
+}
+
+// vgc_mark_plan_hot_count answers the markers a stop fields: vgc_mark_plan_count's, and for
+// a hot one-thread stop (`hot`, vgc_one_hot_stop; never one paced as `several`) with two or
+// more free CPUs at least the one-thread floor (four, at most the free CPUs and the
+// configured count: cx-core-code#324's floor), which the mark's back-off target
+// (vgc_mark_adapt) does not cut: the back-off judges a probe by its markers' CPU against the
+// wall it saved, and a hot stop's wall is a tenth or more of the one thread's time.
+fn vgc_mark_plan_hot_count(cfg int, work u64, line u64, live int, free int, wide bool, target int, marked u64, several bool, hot bool) int {
+	n := vgc_mark_plan_count(cfg, work, line, live, free, wide, target, marked, several)
+	// test first: as before (the rule lands with the fix)
+	_ = hot
+	return n
 }
 
 // vgc_mark_plan_work answers the previous mark's work the marker plan reads
