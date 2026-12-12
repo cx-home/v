@@ -2862,6 +2862,17 @@ pub fn vgc_perm_young_objs_last() u64 {
 	return vgc_perm_young_objs
 }
 
+// https://github.com/cx-home/v/issues/124: the settled spans' marked bytes
+// (vgc_settled_bytes) and the objects the last promotion left young because a
+// stack, register or spill word named them (vgc_perm_excluded)
+pub fn vgc_perm_settled_bytes() u64 {
+	return C.vgc_atomic_load_u64(&vgc_settled_bytes)
+}
+
+pub fn vgc_perm_excluded_last() u64 {
+	return vgc_perm_excluded
+}
+
 // vgc_perm_exclude_one clears the permanent bit of the object a holds, if a
 // is a word into one this promotion just set (a word that names no object is
 // skipped, as the root scan skips it).
