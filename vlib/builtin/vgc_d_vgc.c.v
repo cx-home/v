@@ -488,8 +488,12 @@ mut:
 	alloc_gen   u32 // the collection cycle this thread last allocated in (cx-home/v#16: the pacer counts allocating threads)
 	gen_bytes   u64 // flushed bytes this thread allocated since the last stop (alloc_gen's ~1 MB)
 	// https://github.com/cx-home/cx-core-code/issues/414: gen_bytes + alloc_delta as the last stop
-	// read them (the interval it ended); vgc_alloc_threads compares it with vgc_acct_stop_top
+	// read them (the interval it ended) plus prev_bytes (https://github.com/cx-home/v/issues/123:
+	// the share reads the last two intervals); vgc_alloc_threads compares it with vgc_acct_stop_top
 	stop_bytes u64
+	// https://github.com/cx-home/v/issues/123: this thread's bytes in the interval before the last
+	// stop's (the fold shifts them), so a short interval reads beside the one before it
+	prev_bytes u64
 	// cx-home/v#77: a thread registered after a stop that left the one-thread
 	// 1 MB flush in force flushes at the cycle's scaled flush instead
 	// (vgc_acct_flush_late) until the next stop.

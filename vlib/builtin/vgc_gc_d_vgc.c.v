@@ -593,9 +593,12 @@ fn vgc_gc_start() {
 			// since the last stop counts toward the scaled flush — when its bytes
 			// are a tenth of the largest thread's or more (cx-core-code#414)
 			stop_bytes := vgc_cache(ci).gen_bytes + vgc_cache(ci).alloc_delta
-			vgc_cache(ci).stop_bytes = stop_bytes
-			if stop_bytes >= vgc_acct_flush_min
-				&& vgc_acct_share(stop_bytes, stop_top, vgc_acct_share_div) {
+			// https://github.com/cx-home/v/issues/123: the share reads this interval and the one
+			// before it (vgc_acct_two), so one short interval beside a helper's burst stays one
+			two := vgc_acct_two(stop_bytes, vgc_cache(ci).prev_bytes)
+			vgc_cache(ci).stop_bytes = two
+			vgc_cache(ci).prev_bytes = stop_bytes
+			if stop_bytes >= vgc_acct_flush_min && vgc_acct_share(two, stop_top, vgc_acct_share_div) {
 				acct_threads++
 				fast_idx = ci
 			}
@@ -3516,9 +3519,12 @@ fn vgc_gc_start_concurrent() {
 			// since the last stop counts toward the scaled flush — when its bytes
 			// are a tenth of the largest thread's or more (cx-core-code#414)
 			stop_bytes := vgc_cache(ci).gen_bytes + vgc_cache(ci).alloc_delta
-			vgc_cache(ci).stop_bytes = stop_bytes
-			if stop_bytes >= vgc_acct_flush_min
-				&& vgc_acct_share(stop_bytes, stop_top, vgc_acct_share_div) {
+			// https://github.com/cx-home/v/issues/123: the share reads this interval and the one
+			// before it (vgc_acct_two), so one short interval beside a helper's burst stays one
+			two := vgc_acct_two(stop_bytes, vgc_cache(ci).prev_bytes)
+			vgc_cache(ci).stop_bytes = two
+			vgc_cache(ci).prev_bytes = stop_bytes
+			if stop_bytes >= vgc_acct_flush_min && vgc_acct_share(two, stop_top, vgc_acct_share_div) {
 				acct_threads++
 				fast_idx = ci
 			}
@@ -7250,12 +7256,24 @@ fn vgc_acct_share(bytes u64, top u64, div u64) bool {
 	return div == 0 || bytes * div >= top
 }
 
-// vgc_acct_stop_max: the most bytes one thread allocated since the last stop (gen_bytes +
-// alloc_delta), read under the stop before its fold zeroes them.
+// vgc_acct_two: a thread's bytes over the last two intervals (https://github.com/cx-home/v/issues/123)
+// — this interval's `cur` and the one before's `prev`; a thread that allocated nothing in this
+// interval reads 0 (it does not count, and an exited thread's old bytes do not raise the top).
+@[inline]
+fn vgc_acct_two(cur u64, prev u64) u64 {
+	if cur == 0 {
+		return 0
+	}
+	return cur + prev
+}
+
+// vgc_acct_stop_max: the most bytes one thread allocated over the last two intervals
+// (vgc_acct_two of gen_bytes + alloc_delta and prev_bytes), read under the stop before its fold
+// zeroes them.
 fn vgc_acct_stop_max() u64 {
 	mut top := u64(0)
 	for ci in 0 .. vgc_heap.ncaches {
-		b := unsafe { vgc_cache(ci).gen_bytes + vgc_cache(ci).alloc_delta }
+		b := unsafe { vgc_acct_two(vgc_cache(ci).gen_bytes + vgc_cache(ci).alloc_delta, vgc_cache(ci).prev_bytes) }
 		if b > top {
 			top = b
 		}
@@ -7345,7 +7363,74 @@ pub fn vgc_acct_share_selftest() u32 {
 	if vgc_acct_share_count(&b[0], 1, 64, 10) != 0 {
 		return 11
 	}
+	// https://github.com/cx-home/v/issues/123, over two intervals (vgc_acct_share_count2; b = this
+	// interval, p = the one before). Short after long (store 158 none, [gc 1105]): the writer 4 MB
+	// then 128 KB, a helper 0 then 96 KB — one interval counts both, two count the writer alone
+	mut p := [96]u64{}
+	b[0] = 128
+	b[1] = 96
+	p[0] = 4096
+	p[1] = 0
+	if vgc_acct_share_count(&b[0], 2, 64, 10) != 2 {
+		return 12
+	}
+	if vgc_acct_share_count2(&b[0], &p[0], 2, 64, 10) != 1 {
+		return 13
+	}
+	// eight equal threads over two intervals still count eight
+	for i in 0 .. 8 {
+		b[i] = 2048
+		p[i] = 2048
+	}
+	if vgc_acct_share_count2(&b[0], &p[0], 8, 64, 10) != 8 {
+		return 14
+	}
+	// a thread that starts this interval (nothing before) at half the writer's counts already
+	b[1] = 2048
+	p[1] = 0
+	if vgc_acct_share_count2(&b[0], &p[0], 2, 64, 10) != 2 {
+		return 15
+	}
+	// the writer idle this interval (0) with 4 MB before reads 0: the helper is the only one
+	b[0] = 0
+	p[0] = 4096
+	b[1] = 96
+	p[1] = 0
+	if vgc_acct_share_count2(&b[0], &p[0], 2, 64, 10) != 1 {
+		return 16
+	}
+	// div 0 = as before: every thread over the floor in this interval counts
+	b[0] = 8
+	b[1] = 96
+	if vgc_acct_share_count2(&b[0], &p[0], 2, 64, 0) != 1 {
+		return 17
+	}
+	b[0] = 80
+	if vgc_acct_share_count2(&b[0], &p[0], 2, 64, 0) != 2 {
+		return 18
+	}
 	return 0
+}
+
+// vgc_acct_share_count2: as vgc_acct_share_count over two intervals (the fold's rule,
+// https://github.com/cx-home/v/issues/123): b[i] this interval, p[i] the one before; the top is the
+// largest vgc_acct_two, a thread counts when b[i] is over `floor` and its vgc_acct_two shares.
+fn vgc_acct_share_count2(b &u64, p &u64, n int, floor u64, div u64) int {
+	mut top := u64(0)
+	for i in 0 .. n {
+		v := unsafe { vgc_acct_two(b[i], p[i]) }
+		if v > top {
+			top = v
+		}
+	}
+	mut c := 0
+	for i in 0 .. n {
+		cur := unsafe { b[i] }
+		if cur >= floor && vgc_acct_share(unsafe { vgc_acct_two(b[i], p[i]) }, top, div) {
+			c++
+		}
+	}
+	return c
 }
 
 fn vgc_scale_threads(nt int, acct int, prev int, last int) int {
