@@ -21,6 +21,11 @@
 //       paced 2 x live (28 MB), the 100 % base 1 x live (14 MB) and the 50 % base 0.5 x (7 MB).
 //   (h) 14 MB live: the program still leaves the quarter (the lift engages): at most
 //       churn / (0.25 x live) x 1.25 + 8 collections.
+//   https://github.com/cx-home/v/issues/124 (DECIDE-1 of its judge, 04:23 ET 12-12): the shipped
+//   lift's bound is half the marked set (vgc_one_lift_half); (g) and (h) are read with
+//   VGC_ONE_LIFT_HALF=0 (the #368 S2'' pacing pinned under the switch), and
+//   (g') shipped: no collection past 0.5 x live + 15 %, the goal <= 1.5 x marked + 15 %, at most
+//       churn / (0.5 x live) x 1.25 + 8 collections.
 //   (i) VGC_ONE_LIFT_PCT=200 in the environment keeps the flat 200 % (the A/B arm): the same run
 //       paces past 1.5 x the live set.
 //   (j) VGC_ONE_LIFT_BASE_PCT=100 (the base before RULING 14:45 (1); the A/B arm) paces past
@@ -127,7 +132,10 @@ fn test_a_small_one_thread_heap_paces_to_its_live_set() {
 		child(os.getenv('VGC_SHP_MB').int(), os.getenv('VGC_SHP_LIVE').int())
 		return
 	}
-	r := run(churn_mb, live_bytes, '')
+	// https://github.com/cx-home/v/issues/124 (DECIDE-1 of its judge): the shipped lift's bound is
+	// half the marked set (vgc_one_lift_half); (g) and (h) read the #368 S2'' quarter with it off,
+	// (g') reads the shipped half
+	r := run(churn_mb, live_bytes, 'VGC_ONE_LIFT_HALF=0')
 	live_kb := u64(live_bytes / 1024)
 	mut allow_kb := live_kb / 4
 	if allow_kb < 2048 {
@@ -140,6 +148,25 @@ fn test_a_small_one_thread_heap_paces_to_its_live_set() {
 	assert r.max_kb <= bound_g, '(g) a one-thread program over ${live_kb} KB live paced ${r.max_kb} KB of headroom (bar max(0.25 x live, 2 MB) + 15 %: ${bound_g} KB)'
 	assert r.max_goal <= bound_goal, '(g) its goal reached ${r.max_goal} MB (bar 1.25 x marked + 15 %: ${bound_goal} MB)'
 	assert f64(r.cycles) <= bound_h, '(h) it stayed at the quarter: ${r.cycles} cycles (bar ${bound_h:.0f})'
+}
+
+// (g') https://github.com/cx-home/v/issues/124: shipped, the lifted walker shape paces at most half
+// its live set (+ 15 %) and its goal stays <= 1.5 x marked + 15 %; it leaves the quarter (at most
+// churn / (0.5 x live) x 1.25 + 8 collections).
+fn test_the_shipped_lift_paces_at_most_half_the_live_set() {
+	if os.getenv('VGC_SHP_CHILD') != '' {
+		return
+	}
+	r := run(churn_mb, live_bytes, '')
+	live_kb := u64(live_bytes / 1024)
+	allow_kb := live_kb / 2
+	bound_kb := u64(f64(allow_kb) * 1.15)
+	bound_goal := u64(f64(live_bytes / (1024 * 1024)) * 1.5 * 1.15)
+	bound_c := f64(churn_mb) / (f64(allow_kb) / 1024.0) * 1.25 + 8
+	println("vgc_small_heap_pace (g'): shipped: ${r.cycles} cycles, steady max headroom ${r.max_kb} KB, max goal ${r.max_goal} MB (bars <= ${bound_kb} KB, goal <= ${bound_goal} MB, <= ${bound_c:.0f} cycles)")
+	assert r.max_kb <= bound_kb, "(g') the shipped lift paced ${r.max_kb} KB over ${live_kb} KB live (bar 0.5 x live + 15 %: ${bound_kb} KB)"
+	assert r.max_goal <= bound_goal, "(g') its goal reached ${r.max_goal} MB (bar 1.5 x marked + 15 %: ${bound_goal} MB)"
+	assert f64(r.cycles) <= bound_c, "(g') it did not take the half: ${r.cycles} cycles (bar ${bound_c:.0f})"
 }
 
 fn test_the_flat_lift_knob_keeps_200() {
