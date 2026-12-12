@@ -519,6 +519,8 @@ pub fn (mut m map) clear() {
 			m.key_values.all_deleted = nil
 		}
 		vmemset(m.key_values.keys, 0, m.key_values.key_bytes * m.key_values.cap)
+		// cx-home/v#122: the values too, or a cleared map keeps them alive
+		vmemset(m.key_values.values, 0, m.key_values.value_bytes * m.key_values.cap)
 		vmemset(m.metas, 0, sizeof(u32) * (m.even_index + 2 + m.extra_metas))
 	}
 	m.key_values.len = 0
@@ -931,6 +933,16 @@ pub fn (mut m map) delete(key voidptr) {
 				m.free_fn(pkey)
 				// Mark key as deleted
 				vmemset(pkey, 0, m.key_bytes)
+				// cx-home/v#122: clear the value with the key. The dense array is
+				// compacted only past 32 slots with half of them deleted, so the
+				// old value word stayed in a slot the collector scans and kept
+				// every deleted value (and all it reaches) alive. Readers skip a
+				// deleted slot by all_deleted / len, never by its value bytes. A
+				// store of 0 over a pointer word needs no barrier: vgc's card
+				// barrier finds pointers added during a concurrent mark
+				// (vgc_rescan_dirty_spans at termination), and a copy of the value
+				// taken before the delete is on a stack or in an object of its own.
+				vmemset(m.key_values.value(kv_index), 0, m.value_bytes)
 			}
 			if m.key_values.len <= 32 {
 				return
