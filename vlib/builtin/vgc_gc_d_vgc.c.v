@@ -3658,6 +3658,9 @@ fn vgc_gctrace_emit() {
 	if vgc_gctrace == 0 {
 		return
 	}
+	// https://github.com/cx-home/v/issues/124: the cycle end (end=) stops here — what
+	// follows is the trace writing its own lines (trace=), not the collector's work
+	vgc_phi[12] = vgc_instr_now()
 	mut pause_us := u64(0)
 	if vgc_gc_last_end > vgc_gc_t0 {
 		pause_us = (vgc_gc_last_end - vgc_gc_t0) / 1000
@@ -3814,7 +3817,9 @@ fn vgc_gctrace_emit() {
 		C.vgc__ws(c' sweep=')
 		C.vgc__wdec(u64(vgc_phi[7] - vgc_phi[6]))
 		C.vgc__ws(c' end=')
-		C.vgc__wdec(u64(vgc_instr_now() - vgc_phi[7]))
+		C.vgc__wdec(u64(vgc_phi[12] - vgc_phi[7]))
+		C.vgc__ws(c' trace=')
+		C.vgc__wdec(u64(vgc_instr_now() - vgc_phi[12]))
 		C.vgc__ws(c'\n')
 		C.vgc_gctrace_phases(u64(vgc_heap.gc_cycle), vgc_ph_us(vgc_gc_t0, vgc_ph[0]), vgc_ph_us(vgc_ph[0],
 			vgc_ph[1]), vgc_ph_us(vgc_ph[1], vgc_ph[2]), vgc_ph_us(vgc_ph[2], vgc_ph[3]), vgc_ph_us(vgc_ph[3],
@@ -4492,15 +4497,35 @@ fn vgc_scan_data_range(lo usize, hi usize, worker int) {
 		usize(voidptr(&vgc_envchk_last)), usize(voidptr(&vgc_cm_pause_ns)),
 		usize(voidptr(&vgc_cm_stop1_ns)), usize(voidptr(&vgc_cm_middle_ns)),
 		usize(voidptr(&vgc_cm_stop2_ns)), usize(voidptr(&vgc_cm_rescan_ns)),
-		usize(voidptr(&vgc_perm_slab_cur)), usize(voidptr(&vgc_perm_slab_end))]!
+		usize(voidptr(&vgc_perm_slab_cur)), usize(voidptr(&vgc_perm_slab_end)),
+		usize(voidptr(&vgc_pool_kind_tally[0])), usize(voidptr(&vgc_pool_kind_bits[0])),
+		usize(voidptr(&vgc_pool_kind_head[0])), usize(voidptr(&vgc_pool_kind_tail[0])),
+		usize(voidptr(&vgc_large_demand[0])), usize(voidptr(&vgc_large_block_demand[0])),
+		usize(voidptr(&vgc_large_block_bits[0])), usize(voidptr(&vgc_large_seen_bits[0])),
+		usize(voidptr(&vgc_own_cand[0])), usize(voidptr(&vgc_own_tally[0])),
+		usize(voidptr(&vgc_rescan_sum[0])), usize(voidptr(&vgc_mark_objs[0])),
+		usize(voidptr(&vgc_mtr_w[0])), usize(voidptr(&vgc_mtr_rs[0])), usize(voidptr(&vgc_mtr_ptr[0]))]!
 	// cx-home/cx-core-code#278: the perm-bits slab's cursor and end (vgc_perm_bits_alloc)
 	// are addresses of the collector's own vgc_os_alloc'd chunk, never references
 	// into the heap — and the end is also the address of whatever the arena
 	// carves next to that chunk: scanned, it rooted cx's prof-052 dropped 2.4 MB
 	// array buffer (vgc_slab_word_selftest)
+	// https://github.com/cx-home/v/issues/124 (DESIGN-402 slice 1 item 2): the pool's
+	// per-kind lists and tallies, the large-demand tallies and bits, the owner-stash
+	// candidates and tallies, and the markers' meters. Integers, or addresses of span
+	// descriptors (vgc_alloc_span_meta's vgc_os_alloc'd slabs, outside every arena):
+	// no word of them is ever a reference to a heap object, and only the collector
+	// and the allocator write them. They were ~200 KB of the ~220 KB a cycle scanned
+	// on a 2 MB heap (340k of the scan's instructions at -O2; 74k without them).
 	own_lens := [spchk_len, spchk_len, spchk_len, spchk_len, usize(8) * w,
 		usize(vgc_walk_sum_len) * w, usize(129) * w, usize(129) * w, w, w, w, w, w, w, w, w, w,
-		w, w, w, w, w, w, w, w, w, w, w, w]!
+		w, w, w, w, w, w, w, w, w, w, w, w, usize(sizeof(vgc_pool_kind_tally)),
+		usize(sizeof(vgc_pool_kind_bits)), usize(sizeof(vgc_pool_kind_head)),
+		usize(sizeof(vgc_pool_kind_tail)), usize(sizeof(vgc_large_demand)),
+		usize(sizeof(vgc_large_block_demand)), usize(sizeof(vgc_large_block_bits)),
+		usize(sizeof(vgc_large_seen_bits)), usize(vgc_own_cap) * w, usize(vgc_own_slots) * 8,
+		usize(sizeof(vgc_rescan_sum)), usize(sizeof(vgc_mark_objs)), usize(sizeof(vgc_mtr_w)),
+		usize(sizeof(vgc_mtr_rs)), usize(sizeof(vgc_mtr_ptr))]!
 	mut cur := lo
 	for cur < hi {
 		// the excluded range that starts first among those ending past cur
