@@ -4710,7 +4710,7 @@ fn vgc_shade(addr usize, w int) {
 		return
 	}
 	// Find which object this address belongs to
-	obj_idx := u32((addr - span.base) / usize(span.elem_size))
+	obj_idx := u32(C.vgc_udiv(addr - span.base, usize(span.elem_size)))
 	if obj_idx >= span.nelems {
 		return
 	}

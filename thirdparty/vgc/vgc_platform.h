@@ -1462,6 +1462,10 @@ static inline void vgc_addr_map_register(uintptr_t base, size_t size, int arena_
     }
 }
 
+// https://github.com/cx-home/v/issues/125: the mark's object index, an
+// unsigned divide with no zero check and no call at -O0 (vgc_shade)
+#define vgc_udiv(a, b) ((uintptr_t)(a) / (uintptr_t)(b))
+
 // Returns arena index or -1
 static inline int vgc_addr_to_arena(uintptr_t addr) {
     uintptr_t idx = addr >> VGC_ADDR_SHIFT;

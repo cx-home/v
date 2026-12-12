@@ -171,6 +171,11 @@ fn C.vgc_stack_candidates(a usize, hi usize, alo usize, ahi usize, out &usize, c
 fn C.vgc_stack_candidates2(a usize, hi usize, alo usize, ahi usize, blo usize, bhi usize, out &usize, cap int, next &usize) int // cx-home/v#105 R5
 fn C.vgc_addr_to_arena(addr usize) int
 
+// https://github.com/cx-home/v/issues/125: an unsigned divide with no zero
+// check (a macro: no call in a build without -O); the divisor is a span's
+// elem_size, never 0 for a span the caller resolved
+fn C.vgc_udiv(a usize, b usize) usize
+
 // ============================================================
 // Constants (translated from Go's runtime constants)
 // ============================================================
@@ -10670,6 +10675,11 @@ __global vgc_find_arena_scans = u64(0)
 // vgc_find_arena resolves addr to the index of the arena it lies in, or -1
 // (the arena resolution of vgc_find_span, which the card barrier shares —
 // cx-home/v#56 step 1).
+// https://github.com/cx-home/v/issues/125: every index of vgc_heap.arenas is
+// checked against narenas (<= vgc_max_arenas) before it is read, so the
+// per-index bounds call V adds (builtin__v_fixed_index, an out-of-line call in
+// a build without -O: the store row's test binary) is left out
+@[direct_array_access]
 fn vgc_find_arena(addr usize) int {
 	// The addr_map is a COARSE 1GB-granularity hint (VGC_ADDR_SHIFT=30) but arenas
 	// are only 64MB (vgc_arena_size), so up to 16 arenas share one chunk and each
@@ -10725,11 +10735,12 @@ fn vgc_find_span(ptr voidptr) &VGC_Span {
 		return unsafe { nil }
 	}
 	a := unsafe { &vgc_heap.arenas[arena_idx] }
-	page_idx := (addr - a.base) / vgc_page_size
+	// https://github.com/cx-home/v/issues/125: a shift, not V's checked divide
+	page_idx := (addr - a.base) >> vgc_page_shift
 	// Bound = the arena's own page count (maps are sized size/vgc_page_size —
 	// cx #282), so interior pointers into an oversized single-object arena
 	// resolve past the first 64 MB too (the old fixed bound returned nil there).
-	if page_idx < a.size / vgc_page_size {
+	if page_idx < a.size >> vgc_page_shift {
 		// ACQUIRE-load the page_span slot (paired with vgc_span_alloc's RELEASE
 		// store). This reader is lock-free (the collector calls it during STW and
 		// the mutator calls it from vgc_free/vgc_realloc), so it cannot take
