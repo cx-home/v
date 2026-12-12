@@ -1268,6 +1268,7 @@ pub fn vgc_test_perm_spans() (u64, u64) {
 pub fn vgc_test_span_born(p voidptr) {
 	span := vgc_find_span(p)
 	if span != unsafe { nil } {
+		vgc_perm_quiet_drop(span)
 		unsafe {
 			C.vgc_atomic_store_u32(&(&VGC_Span(span)).born, 1)
 		}
@@ -1296,6 +1297,12 @@ fn vgc_rescan_dirty_spans(term bool) {
 		vgc_rescan_sum[w * 16 + 6] = 0
 	}
 	vgc_rescan_term = term
+	// https://github.com/cx-home/v/issues/124: the quiet spans stay out of the walk
+	// (vgc_quiet_bits doc); the verifier build reads them instead
+	vgc_rescan_quiet = vgc_quiet_ok && !term && vgc_quiet_bits != unsafe { nil }
+	if vgc_rescan_quiet {
+		vgc_quiet_cards_drop()
+	}
 	C.vgc_atomic_store_u32(&vgc_walk_cursor, 0)
 	// cx-home/v#52: at eight allocating threads the termination re-scan was
 	// one thread walking every span they dirtied or allocated into (2.5 ms of
@@ -1308,6 +1315,8 @@ fn vgc_rescan_dirty_spans(term bool) {
 	} else {
 		vgc_pool_run(vgc_pool_phase_rescan, n)
 	}
+	// every span outside the quiet set was visited and its bit re-taken
+	vgc_quiet_ok = vgc_quiet_bits != unsafe { nil }
 	mut spans := u64(0)
 	mut objs := u64(0)
 	mut young := u64(0)
@@ -1355,6 +1364,8 @@ fn vgc_rescan_walk(w int, n int) {
 	// keeps the whole-span selection on the same bit table
 	plain := vgc_perm_obj_dirty == 1 && !term && !vgc_minor_this_cycle && !vgc_cm_this_cycle
 	nb := u32((vgc_heap.nspans + 7) / 8)
+	quiet_on := vgc_rescan_quiet // https://github.com/cx-home/v/issues/124
+	quiet_set := vgc_quiet_bits != unsafe { nil }
 	mut spans := u64(0)
 	mut objs := u64(0)
 	mut young := u64(0)
@@ -1369,6 +1380,15 @@ fn vgc_rescan_walk(w int, n int) {
 		hi := if w1 < nb { w1 } else { nb }
 		for wi in w0 .. hi {
 			mut bits := unsafe { vgc_heap.inuse_bits[int(wi)] }
+			mut quiet := u8(0)
+			if quiet_set {
+				quiet = unsafe { vgc_quiet_bits[int(wi)] }
+				$if !vgc_cm_verify ? {
+					if quiet_on {
+						bits &= ~quiet
+					}
+				}
+			}
 			for bits != 0 {
 				bi := C.vgc_ctz8(bits)
 				bits &= bits - 1
@@ -1385,7 +1405,20 @@ fn vgc_rescan_walk(w int, n int) {
 					// other young_bits alone) and write nothing back: a few words read
 					if !dirty && !vgc_span_cards_any(span)
 						&& C.vgc_bits_any(vgc_young_bits(span), vgc_young_nbytes(span)) == 0 {
+						if quiet_set && (quiet & u8(1 << bi)) == 0 && vgc_perm_settled(span) {
+							C.vgc_atomic_fetch_or_u8(unsafe { &vgc_quiet_bits[int(wi)] },
+								u8(1 << bi))
+						}
 						continue
+					}
+					if (quiet & u8(1 << bi)) != 0 {
+						$if vgc_cm_verify ? {
+							if quiet_on {
+								C.vgc_say(0x1248, u64(span.base)) // a quiet span the walk had to read
+								C.abort()
+							}
+						}
+						C.vgc_atomic_fetch_and_u8(unsafe { &vgc_quiet_bits[int(wi)] }, ~u8(1 << bi))
 					}
 					if !dirty && plain && span.nelems <= vgc_perm_sel_max {
 						// cx-core-code#392 K1: a plain stop-the-world cycle, the
@@ -1426,7 +1459,23 @@ fn vgc_rescan_walk(w int, n int) {
 					continue
 				}
 				if !dirty {
+					// https://github.com/cx-home/v/issues/124: a settled noscan span — no
+					// barrier or alloc-black hook flags one (both test !noscan) and its
+					// visit reads nothing — is quiet too
+					if quiet_set && span.noscan && (quiet & u8(1 << bi)) == 0
+						&& vgc_perm_settled(span) {
+						C.vgc_atomic_fetch_or_u8(unsafe { &vgc_quiet_bits[int(wi)] }, u8(1 << bi))
+					}
 					continue
+				}
+				if (quiet & u8(1 << bi)) != 0 {
+					$if vgc_cm_verify ? {
+						if quiet_on {
+							C.vgc_say(0x1248, u64(span.base)) // a quiet span the walk had to read
+							C.abort()
+						}
+					}
+					C.vgc_atomic_fetch_and_u8(unsafe { &vgc_quiet_bits[int(wi)] }, ~u8(1 << bi))
 				}
 				// https://github.com/cx-home/v/issues/107 S3: at a full cycle's
 				// termination a dirty or born span scans only its MARKED objects.
@@ -2218,6 +2267,7 @@ fn vgc_perm_promote() {
 					// a marked object born after the epoch stays young, and a
 					// promoted one may point at it: the next stop re-scans the
 					// span's permanent objects and takes young_bits from them
+					vgc_perm_quiet_drop(span)
 					C.vgc_atomic_store_u32(&(&VGC_Span(span)).dirty, 1)
 				} else {
 					// every pointer the span holds was traced by this cycle and
@@ -2261,6 +2311,7 @@ fn vgc_perm_promote() {
 			for i in 0 .. vgc_heap.nspans {
 				span := unsafe { vgc_heap.allspans[i] }
 				if span != unsafe { nil } && span.in_use && span.perm != 0 {
+					vgc_perm_quiet_drop(span)
 					unsafe { C.vgc_atomic_store_u32(&(&VGC_Span(span)).dirty, 1) }
 				}
 			}
@@ -2572,6 +2623,7 @@ fn vgc_perm_deferred_pass() {
 				}
 				// the object's referents may be young: the next stop re-scans the
 				// span's permanent objects and takes young_bits from them
+				vgc_perm_quiet_drop(span)
 				C.vgc_atomic_store_u32(&(&VGC_Span(span)).dirty, 1)
 			}
 			vgc_perm_bytes += u64(span.elem_size)
@@ -2759,6 +2811,7 @@ fn vgc_perm_named_pass() {
 			continue
 		}
 		if unsafe { vgc_perm_named_flag[i] } == 0 {
+			vgc_perm_quiet_drop(span)
 			unsafe { C.vgc_atomic_store_u32(&(&VGC_Span(span)).dirty, 1) }
 			continue
 		}
@@ -3511,6 +3564,10 @@ fn vgc_gc_start_concurrent() {
 		vgc_young_age_note() // cx-home/v#114: the next minor scans what it notes
 	}
 	vgc_wb_set(vgc_wb_regime()) // cx-home/v#15: the permanent regime stays
+	// https://github.com/cx-home/v/issues/124: the middle's barrier set span.dirty with
+	// no card, and a barrier call a mutator was stopped in lands after this stop —
+	// the next re-scan visits every span (vgc_quiet_bits doc)
+	vgc_quiet_ok = false
 	vgc_full_marked = marked
 	vgc_ph[6] = C.vgc_now_ns()
 	vgc_phi[6] = vgc_instr_now()
@@ -7039,6 +7096,72 @@ fn vgc_perm_settled(span &VGC_Span) bool {
 __global vgc_settled_bits = &u8(unsafe { nil })
 __global vgc_settled_bytes = u64(0)
 
+// https://github.com/cx-home/v/issues/124 (the permanent re-scan): the QUIET
+// spans by slot, a subset of vgc_settled_bits — settled spans whose last
+// re-scan visit found their flags clear, no card set and young_bits empty, so
+// the visit selected nothing and wrote nothing. While the bit holds, a re-scan
+// with vgc_quiet_ok walks inuse_bits & ~vgc_quiet_bits and never reads the span:
+// - cards: vgc_quiet_cards_drop walks the carved extent's card tables word by
+//   word before the walk and drops the bit of every span a set card lies in;
+// - young_bits: written only by a visit (the re-scan's permanent-span paths);
+// - born: set only by the alloc-black hook, an allocation in the span, which an
+//   acquisition stamp precedes (vgc_perm_unsettle drops the bit), and by
+//   vgc_test_span_born (drops it);
+// - dirty: set by the collector's promotion, deferred and named passes (each
+//   drops the bit) and by the barrier while wb_enabled bit 0 is on (the
+//   concurrent middle, from stop 1 to stop 2, and a barrier call a mutator was
+//   stopped in lands after stop 2): the termination re-scan skips nothing, and
+//   stop 2 (and a forked child) clears vgc_quiet_ok, so the first re-scan after
+//   it visits every span and re-takes each bit.
+// A visit sets the bit (vgc_perm_settled spans) or clears it; vgc_perm_unsettle
+// clears it with the settled bit. The verifier build reads every quiet span's
+// flags, cards and young_bits instead of skipping it (0x1248).
+__global vgc_quiet_bits = &u8(unsafe { nil })
+__global vgc_quiet_ok = false
+__global vgc_rescan_quiet = false
+
+@[inline]
+fn vgc_perm_quiet_drop(span &VGC_Span) {
+	if vgc_quiet_bits != unsafe { nil } {
+		C.vgc_atomic_fetch_and_u8(unsafe { &vgc_quiet_bits[span.slot >> 3] }, ~u8(1 << (span.slot & 7)))
+	}
+}
+
+// vgc_quiet_cards_drop (the re-scan's set-up, under the stop): every span a set
+// card lies in leaves the quiet set, so the walk visits it and takes its cards.
+fn vgc_quiet_cards_drop() {
+	for i in 0 .. vgc_arenas_count() {
+		base := unsafe { vgc_heap.arenas[i].base }
+		end := base + unsafe { vgc_heap.arenas[i].used }
+		mut a := base
+		for a < end {
+			pe := vgc_cards_piece(a, end)
+			t := C.vgc_chunk_cards_of(a)
+			if t != unsafe { nil } {
+				cbase := a & ~((usize(1) << 26) - 1)
+				lo := (a >> vgc_wb_card_shift) & (vgc_chunk_cards_n - 1)
+				hi := ((pe - 1) >> vgc_wb_card_shift) & (vgc_chunk_cards_n - 1)
+				mut k := lo
+				for k <= hi {
+					if (k & 7) == 0 && k + 7 <= hi
+						&& unsafe { *&u64(voidptr(usize(t) + k)) } == 0 {
+						k += 8
+						continue
+					}
+					if unsafe { t[k] } != 0 {
+						span := vgc_find_span(voidptr(cbase + (k << vgc_wb_card_shift)))
+						if span != unsafe { nil } {
+							vgc_perm_quiet_drop(span)
+						}
+					}
+					k++
+				}
+			}
+			a = pe
+		}
+	}
+}
+
 // vgc_perm_unsettle ends the span's settled state (any thread; the one that
 // takes perm_settled from 1 to 0 clears the bit and the bytes).
 @[inline]
@@ -7048,6 +7171,7 @@ fn vgc_perm_unsettle(span &VGC_Span) {
 	}
 	mut exp := u32(1)
 	if C.vgc_atomic_cas_u32(unsafe { &(&VGC_Span(span)).perm_settled }, &exp, 0) {
+		vgc_perm_quiet_drop(span)
 		C.vgc_atomic_fetch_and_u8(unsafe { &vgc_settled_bits[span.slot >> 3] },
 			~u8(1 << (span.slot & 7)))
 		C.vgc_atomic_sub_u64(&vgc_settled_bytes, u64(span.settled_n) * u64(span.elem_size))

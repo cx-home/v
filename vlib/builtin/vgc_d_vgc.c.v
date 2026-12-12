@@ -3572,6 +3572,7 @@ fn vgc_atfork_child() {
 	// cx-home/v#15: the permanent generation survives the fork (the heap is
 	// the parent's copy), so its barrier regime stays on
 	vgc_wb_set(vgc_wb_regime())
+	vgc_quiet_ok = false // https://github.com/cx-home/v/issues/124: the next re-scan visits every span
 	C.vgc_atomic_store_u32(&vgc_heap.work_lock, 0)
 	vgc_gc_owner = -1
 	// The peers did not survive the fork: their slots are unregistered (their
@@ -7119,6 +7120,7 @@ fn vgc_new_span_desc() &VGC_Span {
 		vgc_heap.allspans = &&VGC_Span(C.vgc_os_alloc(usize(sizeof(voidptr)) * usize(cap)))
 		vgc_heap.inuse_bits = &u8(C.vgc_os_alloc(usize(cap / 8 + 8)))
 		vgc_settled_bits = &u8(C.vgc_os_alloc(usize(cap / 8 + 8))) // https://github.com/cx-home/v/issues/124
+		vgc_quiet_bits = &u8(C.vgc_os_alloc(usize(cap / 8 + 8))) // the re-scan's quiet spans (vgc_quiet_bits)
 		vgc_walk_tag = usize(C.vgc_os_alloc(usize(cap) + 8)) // cx-home/v#16: sweep verdicts
 		vgc_heap.allspans_cap = cap
 	}
