@@ -894,26 +894,18 @@ fn (m &map) exists(key voidptr) bool {
 }
 
 // map_zero_slot_bytes clears one key or value slot of the dense array. The
-// common sizes are a word store or two (a slot of 8 or 16 bytes sits at a
-// multiple of its size in a malloc'd block); vmemset's call and checks cost
-// map.delete ~3 % of a 1,000,000-entry insert/delete loop (cx-home/v#122).
+// common sizes go to C.memset with a constant size, which the C compiler emits
+// as one or two stores (no aliasing question, no cflag needed); vmemset's call
+// and checks cost map.delete ~3 % of a 1,000,000-entry insert/delete loop
+// (cx-home/v#122).
 @[inline]
 fn map_zero_slot_bytes(p voidptr, n int) {
 	unsafe {
 		match n {
-			8 {
-				*(&u64(p)) = 0
-			}
-			16 {
-				*(&u64(p)) = 0
-				*(&u64(&u8(p) + 8)) = 0
-			}
-			4 {
-				*(&u32(p)) = 0
-			}
-			else {
-				C.memset(p, 0, n)
-			}
+			8 { C.memset(p, 0, 8) }
+			16 { C.memset(p, 0, 16) }
+			4 { C.memset(p, 0, 4) }
+			else { C.memset(p, 0, n) }
 		}
 	}
 }
