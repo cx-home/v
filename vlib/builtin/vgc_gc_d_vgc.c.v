@@ -8000,7 +8000,8 @@ fn vgc_one_lift_k(marked u64) u64 {
 	return if k < 1 { u64(1) } else { k }
 }
 
-// vgc_one_lift_half_selftest checks the lifted bound at half the marked set and the lift's state
+// vgc_one_lift_half_selftest checks the lifted bound at the whole marked set (vgc_one_lift_half_pct)
+// and the lift's state
 // at it (bench/parallel-alloc/vgc_one_lift_half_rule_test.v,
 // https://github.com/cx-home/v/issues/124): 0 = ok, else the number of the first failed case.
 pub fn vgc_one_lift_half_selftest() u32 {
@@ -8011,21 +8012,23 @@ pub fn vgc_one_lift_half_selftest() u32 {
 	}
 	vgc_one_thread_pct = 25
 	vgc_one_lift_half = true
-	// under 32 MB marked the ramp is the quarter's 25 %: the bound is a half, the factor 2
+	// under 32 MB marked the ramp is the quarter's 25 %: the bound is vgc_one_lift_half_pct, the factor
+	// that over 25
 	if vgc_one_lift_pct_at(10 * mb) < vgc_one_lift_half_pct {
 		if vgc_one_lift_bound_pct(10 * mb) != vgc_one_lift_half_pct {
 			return 1
 		}
-		if vgc_one_lift_k(10 * mb) != 2 {
+		if vgc_one_lift_k(10 * mb) != vgc_one_lift_half_pct / 25 {
 			return 2
 		}
 	}
-	// a ramp over the half keeps its own percent
+	// a ramp over the bound keeps its own percent
 	if vgc_one_lift_pct_at(64 * mb) >= vgc_one_lift_half_pct
 		&& vgc_one_lift_bound_pct(64 * mb) != vgc_one_lift_pct_at(64 * mb) {
 		return 3
 	}
-	// at a half, the walk's 6.1 % reads 12.2 % quarter-equivalent: over the tenth, it stays lifted
+	// 6.1 % at the bound (the walk at a half) reads k x 6.1 % quarter-equivalent: over the tenth, it
+	// stays lifted
 	k := vgc_one_lift_k(10 * mb)
 	exp, cheap := vgc_one_lift_reading(61, 1000, true, k, false)
 	if !exp || cheap {
@@ -8036,15 +8039,15 @@ pub fn vgc_one_lift_half_selftest() u32 {
 	if !lifted {
 		return 5
 	}
-	// a half reading of 3 % (6 % at the quarter) ends the lift at the second reading; one under a
-	// fiftieth's quarter-equivalent ends it at once
-	e2, c2 := vgc_one_lift_reading(30, 1000, true, k, false)
+	// a reading at the bound of 6 % / k (6 % at the quarter) ends the lift at the second reading; one
+	// of 1 % / k (under a fiftieth's quarter-equivalent) ends it at once
+	e2, c2 := vgc_one_lift_reading(60 / k, 1000, true, k, false)
 	runs, lifted = vgc_one_lift_next(0, true, true, e2, c2)
 	runs, lifted = vgc_one_lift_next(runs, lifted, true, e2, c2)
 	if lifted {
 		return 6
 	}
-	e3, c3 := vgc_one_lift_reading(5, 1000, true, k, false)
+	e3, c3 := vgc_one_lift_reading(10 / k, 1000, true, k, false)
 	_, lifted = vgc_one_lift_next(0, true, true, e3, c3)
 	if lifted {
 		return 7

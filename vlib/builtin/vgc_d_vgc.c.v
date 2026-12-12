@@ -1551,7 +1551,8 @@ __global vgc_one_lift_many = false
 __global vgc_one_lift_pct = u64(200)
 // https://github.com/cx-home/v/issues/124 (DECIDE-1 of its judge, 04:23 ET 12-12; the one-thread lift
 // of https://github.com/cx-home/cx-core-code/issues/417 with its bound restated): a lifted one-thread
-// pacer's bound is at least HALF its marked set (vgc_one_lift_half_pct; the headroom
+// pacer's bound is at least the WHOLE marked set (vgc_one_lift_half_pct = 100; RULING (OPERATOR)
+// 08:02 ET 12-12 (A) on https://github.com/cx-home/v/issues/125: it was HALF, the headroom
 // VGC_ONE_THREAD_PCT=50 gives) where the lift's ramp (vgc_one_lift_pct_at) is under it — under
 // 32 MB marked that ramp is 25 %, the quarter the lift leaves, so the lift did nothing there: 124's
 // walk by name (10 MB marked) paced 38 collections a 500 pages at 2.7 MB of headroom, its
@@ -1562,7 +1563,7 @@ __global vgc_one_lift_pct = u64(200)
 // reads between a twentieth and a tenth stays at the half rather than flapping. Pacing only.
 // VGC_ONE_LIFT_HALF=0: the bound as before (vgc_one_lift_pct_at alone).
 __global vgc_one_lift_half = true
-const vgc_one_lift_half_pct = u64(50)
+const vgc_one_lift_half_pct = u64(100)
 // RULING (DISPATCHER, DECIDE-1) 08:12 ET 12-08 (1), https://github.com/cx-home/cx-core-code/issues/368
 // C2: the lift is 100 % of marked while marked is under vgc_one_lift_ramp_lo (32 MB), rising
 // linearly to vgc_one_lift_pct (200 %) at vgc_one_lift_ramp_hi (64 MB); above it nothing changes,
