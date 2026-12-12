@@ -78,6 +78,10 @@ fn C.vgc_box_free_cpus(ncpu int, own int) int
 fn C.vgc_yield()
 fn C.vgc_perturb_draw(permille u32, seed u64, gen u64) int
 fn C.vgc_popcount8(x u8) int
+fn C.vgc_bits_popcount(p &u8, nbytes u32) u32 // https://github.com/cx-home/v/issues/124
+fn C.vgc_bits_any(p &u8, nbytes u32) int
+fn C.vgc_bits_andnot_any(a &u8, m &u8, nbytes u32) int
+fn C.vgc_bits_eq3(a &u8, b &u8, c &u8, nbytes u32) int
 fn C.vgc_ctz8(x u8) int // lowest set bit of a non-zero byte (cx-home/v#15)
 fn C.vgc_ctz64(x u64) int // lowest set bit of a non-zero word (cx-private#1910: the pool summary)
 fn C.vgc_size_class(size u32) u8
@@ -356,6 +360,20 @@ mut:
 	// permanent. A slot the sweep or vgc_free reclaims leaves the set (its next
 	// occupant is not a candidate); a recycled span has none.
 	perm_cand &u8 = unsafe { nil }
+	// https://github.com/cx-home/v/issues/124: a SETTLED permanent span — at
+	// the sweep of cycle settled_cycle its alloc_bits, perm_bits and mark_bits
+	// were equal (every allocated object permanent and pre-marked, nothing to
+	// free), settled_n slots set. While it holds (vgc_perm_settled) the clear
+	// walk's pre-mark would copy perm_bits over equal mark_bits, the count
+	// would read settled_n and the sweep would free nothing, so each skips the
+	// span's bitmaps (vgc_settled_bits). Taken away (vgc_perm_unsettle) by: an
+	// acquisition, before its stamp (the #58 invariant: a mutator claims slots
+	// only in a span stamped since the last stop), the cache protection's
+	// stamp, an explicit free (vgc_free, before it touches a bit), a promotion
+	// into the span, its return to the pool, its re-initialisation.
+	perm_settled  u32
+	settled_cycle u32
+	settled_n     u32
 	// Linked list pointers — SHARED between the central partial/full lists and the
 	// free_spans recycle list (a span is on at most one at a time).
 	next &VGC_Span = unsafe { nil }
@@ -6898,6 +6916,7 @@ fn vgc_put_free_span_opt(mut span VGC_Span, merge bool) {
 		&& vgc_large_size_recurs(span.npages)
 	span.in_use = false
 	C.vgc_atomic_store_u32(&span.inflight, 0) // cx-home/v#37: pooled, in nobody's flight
+	vgc_perm_unsettle(span) // https://github.com/cx-home/v/issues/124
 	C.vgc_atomic_fetch_and_u8(unsafe { &vgc_heap.inuse_bits[span.slot >> 3] },
 		~u8(1 << (span.slot & 7)))
 	span.class_idx = 0
@@ -7099,6 +7118,7 @@ fn vgc_new_span_desc() &VGC_Span {
 		}
 		vgc_heap.allspans = &&VGC_Span(C.vgc_os_alloc(usize(sizeof(voidptr)) * usize(cap)))
 		vgc_heap.inuse_bits = &u8(C.vgc_os_alloc(usize(cap / 8 + 8)))
+		vgc_settled_bits = &u8(C.vgc_os_alloc(usize(cap / 8 + 8))) // https://github.com/cx-home/v/issues/124
 		vgc_walk_tag = usize(C.vgc_os_alloc(usize(cap) + 8)) // cx-home/v#16: sweep verdicts
 		vgc_heap.allspans_cap = cap
 	}
@@ -7512,6 +7532,7 @@ fn vgc_span_recycled_ready(mut span VGC_Span, cold bool, npages u32) {
 	// "empty" (alloc_count 0) while it is in-flight to the mutator / mid-span_init.
 	// See vgc_sweep_span's sweep_gen guard.
 	unsafe {
+		vgc_perm_unsettle(span) // https://github.com/cx-home/v/issues/124: acquired
 		span.sweep_gen = u32(vgc_heap.gc_cycle)
 		C.vgc_atomic_store_u32(&span.inflight, 1) // cx-home/v#37: in flight until the owner holds it
 	}
@@ -8113,6 +8134,7 @@ fn vgc_span_alloc_once(npages_in u32, floor u32, may_wait bool) (&VGC_Span, bool
 		// Stamp the current GC cycle so that even after in_use flips true, a sweep in
 		// the same cycle won't reclaim it as empty before its first object is
 		// allocated (alloc_count 0). See vgc_sweep_span's sweep_gen guard.
+		vgc_perm_unsettle(span) // https://github.com/cx-home/v/issues/124: acquired
 		span.sweep_gen = u32(vgc_heap.gc_cycle)
 		C.vgc_atomic_store_u32(&span.inflight, 1) // cx-home/v#37: in flight until the owner holds it
 	}
@@ -8172,6 +8194,7 @@ fn vgc_span_alloc_once(npages_in u32, floor u32, may_wait bool) (&VGC_Span, bool
 					extra.slot = eslot
 					extra.base = base2
 					extra.npages = npages
+					vgc_perm_unsettle(extra) // https://github.com/cx-home/v/issues/124: acquired
 					extra.sweep_gen = u32(vgc_heap.gc_cycle)
 				}
 				vgc_span_repoint_pages(idx2, base2, npages, extra)
@@ -8322,6 +8345,7 @@ fn vgc_nursery_alloc(npages u32) &VGC_Span {
 		span.slot = slot
 		span.base = base
 		span.npages = npages
+		vgc_perm_unsettle(span) // https://github.com/cx-home/v/issues/124: acquired
 		span.sweep_gen = u32(vgc_heap.gc_cycle)
 		C.vgc_atomic_store_u32(&span.inflight, 1)
 	}
@@ -8362,6 +8386,7 @@ fn vgc_span_init(mut span VGC_Span, class_idx u8, noscan bool) {
 	span.dirty = 0 // concurrent mark: a recycled span starts clean
 	span.born = 0
 	// cx-home/v#15: a recycled span holds no permanent object (its buffer stays)
+	vgc_perm_unsettle(span) // https://github.com/cx-home/v/issues/124
 	span.perm = 0
 	if span.perm_bits != unsafe { nil } {
 		unsafe { C.memset(span.perm_bits, 0, 272) }
@@ -8708,6 +8733,7 @@ fn vgc_central_get_span(span_class int) &VGC_Span {
 			// Mark as acquired THIS cycle so a concurrent sweep won't reclaim it as
 			// empty while it is in-flight to the mutator (see vgc_sweep_span guard),
 			// and claim it in flight until the owner's slot holds it (cx-home/v#37).
+			vgc_perm_unsettle(span) // https://github.com/cx-home/v/issues/124: acquired
 			span.sweep_gen = u32(vgc_heap.gc_cycle)
 			C.vgc_atomic_store_u32(&span.inflight, 1)
 		}
@@ -9841,6 +9867,7 @@ fn vgc_alloc_large(n usize, noscan bool, zero_fill bool) voidptr {
 		span.noscan = noscan
 		span.is_tiny = false // large spans are never tiny-packed (reset in case of a recycled span)
 		span.dirty = 0 // concurrent mark: recycled large span starts clean
+		vgc_perm_unsettle(span) // https://github.com/cx-home/v/issues/124
 		span.perm = 0 // cx-home/v#15
 		if span.perm_bits != nil {
 			C.memset(span.perm_bits, 0, 272)
@@ -10134,6 +10161,10 @@ fn vgc_free(ptr voidptr) {
 	mask := u8(1) << (obj_idx & 7)
 	byte_ptr := unsafe { &u8(voidptr(usize(span.alloc_bits) + usize(obj_idx >> 3))) }
 	$if vgc_concurrent ? {
+		// https://github.com/cx-home/v/issues/124: the span is no longer
+		// settled, before any bit of it changes (a stop that freezes this
+		// thread after the store walks the span in full)
+		vgc_perm_unsettle(span)
 		// cx-home/v#15: a permanent object freed here leaves the permanent
 		// generation BEFORE its slot can be reused — the slot's next occupant is
 		// an ordinary young object (traced, swept), not a pre-marked one whose
