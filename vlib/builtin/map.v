@@ -893,15 +893,25 @@ fn (m &map) exists(key voidptr) bool {
 	return false
 }
 
-// map_zero_slot_bytes clears one key or value slot of the dense array
-// (cx-home/v#122). An 8-byte slot (a pointer value, an i64 / u64 / f64 key or
-// value) takes C.memset with the constant size, which the C compiler emits as
-// one store: no typed store, so no reliance on -fno-strict-aliasing. Every
-// other size takes vmemset, as the key clear always did. One constant arm
-// only: with several, clang sinks them into one libc memset call of a selected
-// size, and that call cost the delete loop ~3 %.
+// map_zero_key_bytes / map_zero_value_bytes clear one key or value slot of
+// the dense array (cx-home/v#122). Each has ONE constant arm, the slot size
+// most maps use there: a 4-byte key (int / u32 / rune), an 8-byte value (a
+// pointer, an i64 / u64 / f64). C.memset with a constant size is emitted as one
+// store: no typed store, so no reliance on -fno-strict-aliasing. Every other
+// size takes vmemset, as the key clear always did. One arm a helper: with
+// several constant arms in one function clang sinks them into one libc memset
+// call of a selected size, and that call cost the delete loop ~3 %.
 @[inline]
-fn map_zero_slot_bytes(p voidptr, n int) {
+fn map_zero_key_bytes(p voidptr, n int) {
+	if n == 4 {
+		unsafe { C.memset(p, 0, 4) }
+	} else {
+		unsafe { vmemset(p, 0, n) }
+	}
+}
+
+@[inline]
+fn map_zero_value_bytes(p voidptr, n int) {
 	if n == 8 {
 		unsafe { C.memset(p, 0, 8) }
 	} else {
@@ -948,7 +958,7 @@ pub fn (mut m map) delete(key voidptr) {
 				m.metas[index] = 0
 				m.free_fn(pkey)
 				// Mark key as deleted
-				map_zero_slot_bytes(pkey, m.key_bytes)
+				map_zero_key_bytes(pkey, m.key_bytes)
 				// cx-home/v#122: clear the value with the key. The dense array is
 				// compacted only past 32 slots with half of them deleted, so the
 				// old value word stayed in a slot the collector scans and kept
@@ -958,7 +968,7 @@ pub fn (mut m map) delete(key voidptr) {
 				// barrier finds pointers added during a concurrent mark
 				// (vgc_rescan_dirty_spans at termination), and a copy of the value
 				// taken before the delete is on a stack or in an object of its own.
-				map_zero_slot_bytes(m.key_values.value(kv_index), m.value_bytes)
+				map_zero_value_bytes(m.key_values.value(kv_index), m.value_bytes)
 			}
 			if m.key_values.len <= 32 {
 				return
