@@ -1121,6 +1121,56 @@ static inline int vgc_popcount8(uint8_t x) {
     return (x + (x >> 4)) & 0x0f;
 }
 
+// https://github.com/cx-home/v/issues/124: the span walks read a span's
+// bitmaps (at most 136 bytes, inline in the descriptor) a word at a time — a
+// permanent span's count, sweep and re-scan cost a few words, not a call a byte.
+static inline uint64_t vgc_bits_load64(const uint8_t* p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+// The set bits of the first nbytes of p.
+static inline uint32_t vgc_bits_popcount(const uint8_t* p, uint32_t nbytes) {
+    uint32_t n = 0, b = 0;
+    for (; b + 8 <= nbytes; b += 8) {
+#if defined(__GNUC__) || defined(__clang__)
+        n += (uint32_t)__builtin_popcountll(vgc_bits_load64(p + b));
+#else
+        uint64_t x = vgc_bits_load64(p + b);
+        while (x) { x &= x - 1; n++; }
+#endif
+    }
+    for (; b < nbytes; b++) n += (uint32_t)vgc_popcount8(p[b]);
+    return n;
+}
+
+// 1 when any of the first nbytes of p is non-zero.
+static inline int vgc_bits_any(const uint8_t* p, uint32_t nbytes) {
+    uint32_t b = 0;
+    for (; b + 8 <= nbytes; b += 8) {
+        if (vgc_bits_load64(p + b) != 0) return 1;
+    }
+    for (; b < nbytes; b++) if (p[b] != 0) return 1;
+    return 0;
+}
+
+// 1 when the first nbytes of a, b and c are equal.
+static inline int vgc_bits_eq3(const uint8_t* a, const uint8_t* b, const uint8_t* c, uint32_t nbytes) {
+    return memcmp(a, b, nbytes) == 0 && memcmp(b, c, nbytes) == 0;
+}
+
+// 1 when some byte of the first nbytes has a bit set in a and clear in m
+// (an allocated, unmarked slot: the sweep's garbage).
+static inline int vgc_bits_andnot_any(const uint8_t* a, const uint8_t* m, uint32_t nbytes) {
+    uint32_t b = 0;
+    for (; b + 8 <= nbytes; b += 8) {
+        if ((vgc_bits_load64(a + b) & ~vgc_bits_load64(m + b)) != 0) return 1;
+    }
+    for (; b < nbytes; b++) if ((a[b] & (uint8_t)~m[b]) != 0) return 1;
+    return 0;
+}
+
 // ============================================================
 // Size class tables (translated from Go's runtime/sizeclasses.go)
 // 68 classes (0 = unused, 1-67 = actual size classes)

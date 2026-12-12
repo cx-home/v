@@ -1388,6 +1388,14 @@ fn vgc_rescan_walk(w int, n int) {
 				mut dirty := C.vgc_atomic_load_u32(&span.dirty) != 0
 					|| C.vgc_atomic_load_u32(&span.born) != 0
 				if span.perm != 0 && span.perm_bits != unsafe { nil } && !span.noscan {
+					// https://github.com/cx-home/v/issues/124: flags clear, no card set
+					// on its pages and young_bits empty — both paths below select
+					// nothing (the plain one alloc & perm & (dsel | young_bits), the
+					// other young_bits alone) and write nothing back: a few words read
+					if !dirty && !vgc_span_cards_any(span)
+						&& C.vgc_bits_any(vgc_young_bits(span), vgc_young_nbytes(span)) == 0 {
+						continue
+					}
 					if !dirty && plain && span.nelems <= vgc_perm_sel_max {
 						// cx-core-code#392 K1: a plain stop-the-world cycle, the
 						// span's flags clear — its permanent objects that overlap a
@@ -1556,6 +1564,26 @@ fn vgc_cards_take(span &VGC_Span) bool {
 		}
 	}
 	return any
+}
+
+// vgc_span_cards_any: a card set on one of the span's pages (read, not
+// cleared — https://github.com/cx-home/v/issues/124's skip of a clean
+// permanent span; vgc_cards_take clears).
+fn vgc_span_cards_any(span &VGC_Span) bool {
+	for k in 0 .. usize(span.npages) {
+		c := vgc_card_ptr(span.base + k * vgc_page_size)
+		if c != unsafe { nil } && vgc_page_cards_any(c) {
+			return true
+		}
+	}
+	return false
+}
+
+// the bytes of young_bits a span's slots use (young_bits is 136 bytes)
+@[inline]
+fn vgc_young_nbytes(span &VGC_Span) u32 {
+	n := (span.nelems + 7) / 8
+	return if n < u32(vgc_perm_sel_bytes) { n } else { u32(vgc_perm_sel_bytes) }
 }
 
 // vgc_cards_take_sel (cx-core-code#392 K1, a plain stop-the-world cycle's
@@ -2194,6 +2222,7 @@ fn vgc_perm_promote() {
 				}
 				C.memset(vgc_young_bits(span), 0, 136)
 				(&VGC_Span(span)).perm = 1
+				vgc_perm_unsettle(span) // https://github.com/cx-home/v/issues/124
 				if epoch {
 					// a marked object born after the epoch stays young, and a
 					// promoted one may point at it: the next stop re-scans the
@@ -2544,6 +2573,7 @@ fn vgc_perm_deferred_pass() {
 			unsafe {
 				pp := &u8(voidptr(usize(span.perm_bits) + usize(idx >> 3)))
 				*pp = *pp | m
+				vgc_perm_unsettle(span) // https://github.com/cx-home/v/issues/124
 				if span.perm == 0 {
 					C.memset(vgc_young_bits(span), 0, 136)
 					(&VGC_Span(span)).perm = 1
@@ -3913,6 +3943,9 @@ fn vgc_clear_mark_bits() {
 // with one walker (n == 1) that is the whole table in order.
 fn vgc_walk_clear(w int, n int) {
 	nb := u32((vgc_heap.nspans + 7) / 8)
+	// https://github.com/cx-home/v/issues/124: a settled span's mark_bits
+	// already equal perm_bits (the verifier's clear from zero takes them all)
+	skip := !vgc_perm_clear_zero && vgc_settled_bits != unsafe { nil }
 	for {
 		w1 := C.vgc_atomic_add_u32(&vgc_walk_cursor, vgc_walk_chunk)
 		w0 := w1 - vgc_walk_chunk
@@ -3922,6 +3955,9 @@ fn vgc_walk_clear(w int, n int) {
 		hi := if w1 < nb { w1 } else { nb }
 		for wi in w0 .. hi {
 			mut bits := unsafe { vgc_heap.inuse_bits[int(wi)] }
+			if skip {
+				bits &= ~unsafe { vgc_settled_bits[int(wi)] }
+			}
 			for bits != 0 {
 				bi := C.vgc_ctz8(bits)
 				bits &= bits - 1
@@ -3948,7 +3984,11 @@ fn vgc_walk_clear(w int, n int) {
 					// cx-home/v#15: a permanent span's objects start the cycle
 					// marked (the verifier's full re-mark starts from zero)
 					if span.perm != 0 && span.perm_bits != unsafe { nil } && !vgc_perm_clear_zero {
-						unsafe { C.memcpy(span.mark_bits, span.perm_bits, bitmap_size) }
+						// https://github.com/cx-home/v/issues/124: a settled span's
+						// mark_bits already equal perm_bits
+						if !vgc_perm_settled(span) {
+							unsafe { C.memcpy(span.mark_bits, span.perm_bits, bitmap_size) }
+						}
 					} else {
 						unsafe { C.memset(span.mark_bits, 0, bitmap_size) }
 					}
@@ -3973,6 +4013,9 @@ fn vgc_walk_count(w int, n int) {
 		hi := if w1 < nb { w1 } else { nb }
 		for wi in w0 .. hi {
 			mut bits := unsafe { vgc_heap.inuse_bits[int(wi)] }
+			if vgc_settled_bits != unsafe { nil } {
+				bits &= ~unsafe { vgc_settled_bits[int(wi)] } // https://github.com/cx-home/v/issues/124
+			}
 			for bits != 0 {
 				bi := C.vgc_ctz8(bits)
 				bits &= bits - 1
@@ -3980,10 +4023,11 @@ fn vgc_walk_count(w int, n int) {
 				if span == unsafe { nil } || !span.in_use || span.mark_bits == unsafe { nil } {
 					continue
 				}
-				nbytes := (span.nelems + 7) / 8
-				mut count := u32(0)
-				for b in 0 .. nbytes {
-					count += u32(C.vgc_popcount8(unsafe { span.mark_bits[b] }))
+				// https://github.com/cx-home/v/issues/124: a word at a time
+				mut count := if vgc_perm_settled(span) {
+					span.settled_n
+				} else {
+					C.vgc_bits_popcount(span.mark_bits, (span.nelems + 7) / 8)
 				}
 				// Clamp to nelems (last byte may have extra bits)
 				if count > span.nelems {
@@ -4015,6 +4059,9 @@ fn vgc_walk_sweep(w int, n int) {
 		hi := if w1 < nb { w1 } else { nb }
 		for wi in w0 .. hi {
 			mut bits := unsafe { vgc_heap.inuse_bits[int(wi)] }
+			if vgc_settled_bits != unsafe { nil } {
+				bits &= ~unsafe { vgc_settled_bits[int(wi)] } // https://github.com/cx-home/v/issues/124
+			}
 			for bits != 0 {
 				bi := C.vgc_ctz8(bits)
 				bits &= bits - 1
@@ -4098,6 +4145,7 @@ fn vgc_protect_cached_spans() {
 		s := vgc_heap.central[sc].shared
 		if s != unsafe { nil } {
 			unsafe {
+				vgc_perm_unsettle(s)
 				s.sweep_gen = u32(vgc_heap.gc_cycle)
 			}
 		}
@@ -4111,6 +4159,7 @@ fn vgc_protect_cached_spans() {
 			mut s := vgc_cache_span(c, sc)
 			if s != unsafe { nil } {
 				unsafe {
+					vgc_perm_unsettle(s)
 					s.sweep_gen = u32(vgc_heap.gc_cycle)
 				}
 			}
@@ -4126,6 +4175,7 @@ fn vgc_protect_cached_spans() {
 			ts := vgc_find_span(voidptr(c.tiny))
 			if ts != unsafe { nil } {
 				unsafe {
+					vgc_perm_unsettle(ts)
 					(&VGC_Span(ts)).sweep_gen = u32(vgc_heap.gc_cycle)
 				}
 			}
@@ -6797,6 +6847,20 @@ fn vgc_sweep_span_bits(span &VGC_Span) u8 {
 		watch_bit = u8(1) << (w_idx & 7)
 	}
 
+	// https://github.com/cx-home/v/issues/124: a span with no allocated,
+	// unmarked slot (a permanent span's usual state: alloc_bits == perm_bits
+	// == mark_bits) has nothing for the byte loop to do — every byte's garbage
+	// is 0, so it frees nothing, drops no candidate and moves no hint; the
+	// watched object's verdict still takes the loop
+	if watch_byte == u32(0xffffffff) {
+		if vgc_perm_settled(span) {
+			return vgc_sweep_span_tag(span)
+		}
+		if C.vgc_bits_andnot_any(span.alloc_bits, span.mark_bits, nbytes) == 0 {
+			vgc_perm_settle(span, nbytes)
+			return vgc_sweep_span_tag(span)
+		}
+	}
 	for b in 0 .. nbytes {
 		alloc_byte := unsafe { span.alloc_bits[b] }
 		mark_byte := unsafe { span.mark_bits[b] }
@@ -6944,6 +7008,76 @@ fn vgc_sweep_span_bits(span &VGC_Span) u8 {
 	// decommitted); on resume the mutator's span_init memset hits the freed page ->
 	// SIGSEGV. Giving an in-flight span a one-cycle grace closes that window (a span
 	// genuinely emptied this cycle is reclaimed on the next, a bounded delay).
+	return vgc_sweep_span_tag(span)
+}
+
+// vgc_perm_settled: the span is a settled permanent span (VGC_Span.perm_settled,
+// which every acquisition takes away before it stamps the span: see
+// vgc_settled_bits) and is not in flight. (Not its stamp: a released
+// acquisition lowers sweep_gen to gc_cycle - 1, vgc_span_release_acquisition.)
+@[inline]
+fn vgc_perm_settled(span &VGC_Span) bool {
+	return span.perm_settled != 0 && span.perm != 0 && C.vgc_atomic_load_u32(&span.inflight) == 0
+}
+
+// https://github.com/cx-home/v/issues/124: the settled spans by slot (beside
+// inuse_bits): the clear (unless it starts from zero), the count and the sweep
+// walk inuse_bits & ~vgc_settled_bits, and the count adds vgc_settled_bytes,
+// the settled spans' marked bytes. A bit is set only by vgc_perm_settle (the
+// sweep, under the stop) and cleared by vgc_perm_unsettle, which every event
+// that ends the state calls before it changes the span: each acquisition stamp
+// (the #58 invariant: a mutator claims slots only in a span stamped since the
+// last stop), the cache protection's stamp, an explicit free, a promotion into
+// the span, its return to the pool and its re-initialisation.
+__global vgc_settled_bits = &u8(unsafe { nil })
+__global vgc_settled_bytes = u64(0)
+
+// vgc_perm_unsettle ends the span's settled state (any thread; the one that
+// takes perm_settled from 1 to 0 clears the bit and the bytes).
+@[inline]
+fn vgc_perm_unsettle(span &VGC_Span) {
+	if span.perm_settled == 0 {
+		return
+	}
+	mut exp := u32(1)
+	if C.vgc_atomic_cas_u32(unsafe { &(&VGC_Span(span)).perm_settled }, &exp, 0) {
+		C.vgc_atomic_fetch_and_u8(unsafe { &vgc_settled_bits[span.slot >> 3] },
+			~u8(1 << (span.slot & 7)))
+		C.vgc_atomic_sub_u64(&vgc_settled_bytes, u64(span.settled_n) * u64(span.elem_size))
+	}
+}
+
+// vgc_perm_settle (the sweep, a span with nothing to free): a permanent span
+// whose alloc_bits, perm_bits and mark_bits are equal is settled at this cycle.
+fn vgc_perm_settle(span &VGC_Span, nbytes u32) {
+	$if vgc_concurrent ? {
+		if span.perm == 0 || span.perm_bits == unsafe { nil } || vgc_perm_clear_zero {
+			return
+		}
+		if C.vgc_bits_eq3(span.alloc_bits, span.perm_bits, span.mark_bits, nbytes) == 0 {
+			return
+		}
+		if span.class_idx == 0 && span.noscan {
+			return
+		}
+		if span.perm_settled != 0 || vgc_settled_bits == unsafe { nil } {
+			return
+		}
+		unsafe {
+			mut sp := &VGC_Span(span)
+			sp.settled_n = C.vgc_bits_popcount(span.mark_bits, nbytes)
+			sp.settled_cycle = u32(vgc_heap.gc_cycle)
+			C.vgc_atomic_add_u64(&vgc_settled_bytes, u64(sp.settled_n) * u64(span.elem_size))
+			C.vgc_atomic_fetch_or_u8(&vgc_settled_bits[span.slot >> 3], u8(1 << (span.slot & 7)))
+			C.vgc_atomic_store_u32(&sp.perm_settled, 1)
+		}
+	}
+}
+
+// vgc_sweep_span_tag is a swept span's verdict for the serial tail
+// (vgc_sweep_span_apply), from its count after the bit work.
+@[inline]
+fn vgc_sweep_span_tag(span &VGC_Span) u8 {
 	if span.alloc_count == 0 && span.npages > 0 && span.sweep_gen != u32(vgc_heap.gc_cycle) {
 		return vgc_walk_tag_recycle
 	}
@@ -7065,7 +7199,54 @@ fn vgc_count_marked() u64 {
 		large_noscan += vgc_walk_sum[w * 16 + 1]
 	}
 	vgc_marked_large_noscan = large_noscan // https://github.com/cx-home/cx-private/issues/2052
-	return total
+	// https://github.com/cx-home/v/issues/124: the settled spans the walk skipped
+	settled := C.vgc_atomic_load_u64(&vgc_settled_bytes)
+	$if vgc_cm_verify ? {
+		vgc_settled_verify(settled)
+	}
+	return total + settled
+}
+
+// https://github.com/cx-home/v/issues/124, the verifier build: every span the
+// settled bitmap names is still settled by the descriptor's own test (no
+// acquisition stamp past its cycle, none in flight), its alloc_bits, perm_bits
+// and mark_bits are equal, its count is settled_n, and the bytes sum to the
+// running total. A failure says 0x124x and aborts.
+fn vgc_settled_verify(settled u64) {
+	if vgc_settled_bits == unsafe { nil } {
+		return
+	}
+	mut sum := u64(0)
+	for i in 0 .. vgc_heap.nspans {
+		if (unsafe { vgc_settled_bits[i >> 3] } & u8(1 << (i & 7))) == 0 {
+			continue
+		}
+		span := unsafe { vgc_heap.allspans[i] }
+		// stamped since the last stop = acquired: vgc_perm_unsettle ran first
+		if span == unsafe { nil } || !span.in_use || !vgc_perm_settled(span)
+			|| span.sweep_gen == u32(vgc_heap.gc_cycle) {
+			C.vgc_say(0x1241, u64(i))
+			if span != unsafe { nil } {
+				C.vgc_say(0x1245,
+					u64(span.perm_settled) | u64(span.perm) << 8 | u64(span.in_use) << 16 | u64(C.vgc_atomic_load_u32(&span.inflight)) << 24)
+				C.vgc_say(0x1246, u64(span.sweep_gen) << 32 | u64(span.settled_cycle))
+				C.vgc_say(0x1247, u64(vgc_heap.gc_cycle))
+			}
+			C.abort()
+		}
+		nb := (span.nelems + 7) / 8
+		if C.vgc_bits_eq3(span.alloc_bits, span.perm_bits, span.mark_bits, nb) == 0
+			|| C.vgc_bits_popcount(span.mark_bits, nb) != span.settled_n {
+			C.vgc_say(0x1242, u64(span.base))
+			C.abort()
+		}
+		sum += u64(span.settled_n) * u64(span.elem_size)
+	}
+	if sum != settled {
+		C.vgc_say(0x1243, sum)
+		C.vgc_say(0x1244, settled)
+		C.abort()
+	}
 }
 
 // Adaptation thresholds for the #71 adaptive headroom (see the vgc_headroom

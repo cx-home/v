@@ -23,7 +23,8 @@ import os
 
 fn build(extra string) string {
 	src := os.join_path(@DIR, 'permanent', 'perm_cost.v')
-	exe := os.join_path(os.vtmp_dir(), 'vgc_perm_cost_${os.getpid()}${extra.replace(' ', '_').replace('-', '')}')
+	exe := os.join_path(os.vtmp_dir(),
+		'vgc_perm_cost_${os.getpid()}${extra.replace(' ', '_').replace('-', '')}')
 	r :=
 		os.execute('${os.quoted_path(@VEXE)} -gc e -cc cc -cflags "-O2 -fwrapv" ${extra} -o ${os.quoted_path(exe)} ${os.quoted_path(src)}')
 	assert r.exit_code == 0, r.output
