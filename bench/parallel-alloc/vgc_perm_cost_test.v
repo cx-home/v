@@ -91,3 +91,50 @@ fn test_the_verifier_counts_no_miss() {
 		}
 	}
 }
+
+// the median, over the last 30 cycles, of one field of the instr line
+fn instr_field(exe string, mb int, key string) u64 {
+	r := os.execute('MB=${mb} ROUNDS=40 VGC_GCTRACE=2 ${os.quoted_path(exe)}')
+	assert r.exit_code == 0, 'MB=${mb}: ${r.output}'
+	assert r.output.contains(' bad=0'), 'MB=${mb}: ${r.output}'
+	mut vals := []u64{}
+	for line in r.output.split_into_lines() {
+		if !line.contains('] instr clear=') {
+			continue
+		}
+		for f in line.all_after('] instr ').replace('(', '').replace(')', '').split(' ') {
+			if f.all_before('=') == key {
+				vals << f.all_after('=').u64()
+			}
+		}
+	}
+	assert vals.len > 20, 'MB=${mb}: ${vals.len} ${key}= fields'
+	mut last := vals[vals.len - 30..].clone()
+	last.sort()
+	return last[last.len / 2]
+}
+
+// DESIGN-402 slice 1 items 1 and 2: the part of a collection no heap size moves.
+// On a 2 MB heap at -O2 (macOS arm64, 2bb3cc639e) the data-root scan read 340k
+// instructions — about 200 KB of the 222 KB it scanned were the collector's own pool
+// lists, tallies and meters (vgc_pool_kind_*, vgc_large_*demand, vgc_own_*,
+// vgc_mtr_*: integers and span-descriptor addresses, never a heap reference) —
+// and the cycle end read 450k, of which all but ~30k was the VGC_GCTRACE=2
+// trace writing its own lines (walk_adapt, fixup_caches and the trigger cost
+// ~7k between them, each instr stamp ~7.5k). After: the scan skips those
+// tables (~74k) and end= stops where the trace starts (trace= carries the rest).
+fn test_the_fixed_part_reads_no_collector_table_and_no_trace() {
+	exe := build('')
+	defer {
+		os.rm(exe) or {}
+	}
+	data := instr_field(exe, 2, 'data')
+	end := instr_field(exe, 2, 'end')
+	println('perm_cost: MB=2 data=${data} end=${end}')
+	if data == 0 {
+		eprintln('no instruction counter on this platform: the read-back checks only')
+		return
+	}
+	assert data <= 150_000, 'the data-root scan ${data} instr on a 2 MB heap (bar 150k: the collector tables skipped)'
+	assert end <= 100_000, 'the cycle end ${end} instr on a 2 MB heap (bar 100k: the trace counted apart)'
+}
