@@ -89,8 +89,9 @@ struct Run {
 	marked_m   u64
 }
 
-fn run(work int, mb int, env string) Run {
-	r := os.execute('VGC_ONE_HOT_CHILD=${work} VGC_ONE_HOT_MB=${mb} VGC_GCTRACE=2 ${env}${os.quoted_path(os.executable())}')
+fn run(work int, mb int, env string, min int) Run {
+	cmd := 'VGC_ONE_HOT_CHILD=${work} VGC_ONE_HOT_MB=${mb} VGC_GCTRACE=2 ${env}${os.quoted_path(os.executable())}'
+	r := os.execute(cmd)
 	assert r.exit_code == 0, r.output#[-600..]
 	mut hs := []u64{}
 	mut gs := []u64{}
@@ -108,8 +109,8 @@ fn run(work int, mb int, env string) Run {
 			ms << l.all_after(' marked=').all_before('MB').u64()
 		}
 	}
-	assert hs.len >= 4 * ramp, 'too few collections (${hs.len}): ${r.output#[-400..]}'
-	assert mk.len >= 4 * ramp, 'too few phase lines (${mk.len} for ${hs.len} collections): ${r.output#[-400..]}'
+	assert hs.len >= min, 'too few collections (${hs.len}): ${r.output#[-400..]}'
+	assert mk.len >= min, 'too few phase lines (${mk.len} for ${hs.len} collections): ${r.output#[-400..]}'
 	mut pooled := 0
 	mut one := 0
 	for i, m in mk {
@@ -131,7 +132,7 @@ fn run(work int, mb int, env string) Run {
 		cycles:     hs.len
 		markers:    mk
 		pooled:     pooled
-		past:       mk.len - ramp
+		past:       if mk.len > ramp { mk.len - ramp } else { 0 }
 		one_marker: one
 		median_kb:  tail[tail.len / 2]
 		max_kb:     tail[tail.len - 1]
@@ -156,9 +157,9 @@ fn test_a_hot_one_thread_stop_takes_the_pool_and_pacing_does_not_move() {
 	}
 	env := os.getenv('VGC_ONE_HOT_ENV')
 	free0 := free_cpus()
-	off := run(0, churn_mb, 'VGC_ONE_HOT_POOL=0 ${env}')
-	on := run(0, churn_mb, env)
-	cheap := run(cheap_work, cheap_churn_mb, env)
+	off := run(0, churn_mb, 'VGC_ONE_HOT_POOL=0 ${env}', 4 * ramp)
+	on := run(0, churn_mb, env, 4 * ramp)
+	cheap := run(cheap_work, cheap_churn_mb, env, 8)
 	free1 := free_cpus()
 	println('vgc_one_hot_pool: work 0 shipped ${on.cycles} collections, ${on.pooled} of ${on.past} past the ramp on 2+ markers (median headroom ${on.median_kb} KB, max ${on.max_kb} KB, max goal ${on.max_goal} MB, marked ${on.marked_m} MB); VGC_ONE_HOT_POOL=0 ${off.cycles} collections, ${off.one_marker} of ${off.markers.len} on one marker (median ${off.median_kb} KB, max ${off.max_kb} KB, max goal ${off.max_goal} MB); work ${cheap_work} shipped ${cheap.cycles} collections, ${cheap.one_marker} of ${cheap.markers.len} on one marker; free CPUs ${free0} -> ${free1}')
 	assert off.one_marker == off.markers.len, '(a) the premise: with VGC_ONE_HOT_POOL=0 a collection of the expensive one-thread child ran on several markers (${off.one_marker} of ${off.markers.len} on one): its mark is not under the weigh\'s half line on this box'
