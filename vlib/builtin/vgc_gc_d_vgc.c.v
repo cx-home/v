@@ -1390,6 +1390,8 @@ fn vgc_rescan_walk(w int, n int) {
 		for wi in w0 .. hi {
 			mut bits := unsafe { vgc_heap.inuse_bits[int(wi)] }
 			mut quiet := u8(0)
+			mut qset := u8(0) // this byte's bits to set / clear, stored once after it
+			mut qclr := u8(0)
 			if quiet_set {
 				quiet = unsafe { vgc_quiet_bits[int(wi)] }
 				$if !vgc_cm_verify ? {
@@ -1415,8 +1417,7 @@ fn vgc_rescan_walk(w int, n int) {
 					if !dirty && !vgc_span_cards_any(span)
 						&& C.vgc_bits_any(vgc_young_bits(span), vgc_young_nbytes(span)) == 0 {
 						if quiet_set && (quiet & u8(1 << bi)) == 0 && vgc_perm_settled(span) {
-							C.vgc_atomic_fetch_or_u8(unsafe { &vgc_quiet_bits[int(wi)] },
-								u8(1 << bi))
+							qset |= u8(1 << bi)
 						}
 						continue
 					}
@@ -1427,7 +1428,7 @@ fn vgc_rescan_walk(w int, n int) {
 								C.abort()
 							}
 						}
-						C.vgc_atomic_fetch_and_u8(unsafe { &vgc_quiet_bits[int(wi)] }, ~u8(1 << bi))
+						qclr |= u8(1 << bi)
 					}
 					if !dirty && plain && span.nelems <= vgc_perm_sel_max {
 						// cx-core-code#392 K1: a plain stop-the-world cycle, the
@@ -1473,7 +1474,7 @@ fn vgc_rescan_walk(w int, n int) {
 					// visit reads nothing — is quiet too
 					if quiet_set && span.noscan && (quiet & u8(1 << bi)) == 0
 						&& vgc_perm_settled(span) {
-						C.vgc_atomic_fetch_or_u8(unsafe { &vgc_quiet_bits[int(wi)] }, u8(1 << bi))
+						qset |= u8(1 << bi)
 					}
 					continue
 				}
@@ -1484,7 +1485,7 @@ fn vgc_rescan_walk(w int, n int) {
 							C.abort()
 						}
 					}
-					C.vgc_atomic_fetch_and_u8(unsafe { &vgc_quiet_bits[int(wi)] }, ~u8(1 << bi))
+					qclr |= u8(1 << bi)
 				}
 				// https://github.com/cx-home/v/issues/107 S3: at a full cycle's
 				// termination a dirty or born span scans only its MARKED objects.
@@ -1539,6 +1540,12 @@ fn vgc_rescan_walk(w int, n int) {
 							vgc_scan_range(obj_addr, obj_addr + usize(span.elem_size), w)
 						}
 					}
+				}
+			}
+			if (qset | qclr) != 0 {
+				// the walker owns this byte of the table for the stop (its claim of inuse_bits)
+				unsafe {
+					vgc_quiet_bits[int(wi)] = (vgc_quiet_bits[int(wi)] | qset) & ~qclr
 				}
 			}
 		}
@@ -7147,10 +7154,28 @@ fn vgc_perm_quiet_drop(span &VGC_Span) {
 
 // vgc_quiet_cards_drop (the re-scan's set-up, under the stop): every span a set
 // card lies in leaves the quiet set, so the walk visits it and takes its cards.
+// A quiet span is permanent, so only the permanent range [vgc_perm_lo,
+// vgc_perm_hi) is read (the barrier's gate relies on the same bound), and a
+// zero 512-byte block of cards (256 KB of heap) is passed by one memcmp with a
+// zero page.
+__global vgc_zero_cards = &u8(unsafe { nil })
+
 fn vgc_quiet_cards_drop() {
+	if vgc_perm_hi <= vgc_perm_lo {
+		return
+	}
+	if vgc_zero_cards == unsafe { nil } {
+		vgc_zero_cards = &u8(C.vgc_os_alloc(512))
+	}
 	for i in 0 .. vgc_arenas_count() {
-		base := unsafe { vgc_heap.arenas[i].base }
-		end := base + unsafe { vgc_heap.arenas[i].used }
+		mut base := unsafe { vgc_heap.arenas[i].base }
+		mut end := base + unsafe { vgc_heap.arenas[i].used }
+		if base < vgc_perm_lo {
+			base = vgc_perm_lo
+		}
+		if end > vgc_perm_hi {
+			end = vgc_perm_hi
+		}
 		mut a := base
 		for a < end {
 			pe := vgc_cards_piece(a, end)
@@ -7161,6 +7186,11 @@ fn vgc_quiet_cards_drop() {
 				hi := ((pe - 1) >> vgc_wb_card_shift) & (vgc_chunk_cards_n - 1)
 				mut k := lo
 				for k <= hi {
+					if (k & 511) == 0 && k + 511 <= hi && vgc_zero_cards != unsafe { nil }
+						&& unsafe { C.memcmp(voidptr(usize(t) + k), vgc_zero_cards, 512) } == 0 {
+						k += 512
+						continue
+					}
 					if (k & 7) == 0 && k + 7 <= hi
 						&& unsafe { *&u64(voidptr(usize(t) + k)) } == 0 {
 						k += 8
@@ -7170,6 +7200,16 @@ fn vgc_quiet_cards_drop() {
 						span := vgc_find_span(voidptr(cbase + (k << vgc_wb_card_shift)))
 						if span != unsafe { nil } {
 							vgc_perm_quiet_drop(span)
+							// one lookup a span, not one a card: on to the span's end
+							send := span.base + usize(span.npages) * vgc_page_size
+							if send >= pe {
+								break
+							}
+							nk := (send >> vgc_wb_card_shift) & (vgc_chunk_cards_n - 1)
+							if nk > k {
+								k = nk
+								continue
+							}
 						}
 					}
 					k++
