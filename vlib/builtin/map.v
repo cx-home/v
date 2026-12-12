@@ -893,6 +893,31 @@ fn (m &map) exists(key voidptr) bool {
 	return false
 }
 
+// map_zero_slot_bytes clears one key or value slot of the dense array. The
+// common sizes are a word store or two (a slot of 8 or 16 bytes sits at a
+// multiple of its size in a malloc'd block); vmemset's call and checks cost
+// map.delete ~3 % of a 1,000,000-entry insert/delete loop (cx-home/v#122).
+@[inline]
+fn map_zero_slot_bytes(p voidptr, n int) {
+	unsafe {
+		match n {
+			8 {
+				*(&u64(p)) = 0
+			}
+			16 {
+				*(&u64(p)) = 0
+				*(&u64(&u8(p) + 8)) = 0
+			}
+			4 {
+				*(&u32(p)) = 0
+			}
+			else {
+				C.memset(p, 0, n)
+			}
+		}
+	}
+}
+
 @[inline]
 fn (mut d DenseArray) delete(i int) {
 	if i == d.len - 1 {
@@ -932,7 +957,7 @@ pub fn (mut m map) delete(key voidptr) {
 				m.metas[index] = 0
 				m.free_fn(pkey)
 				// Mark key as deleted
-				vmemset(pkey, 0, m.key_bytes)
+				map_zero_slot_bytes(pkey, m.key_bytes)
 				// cx-home/v#122: clear the value with the key. The dense array is
 				// compacted only past 32 slots with half of them deleted, so the
 				// old value word stayed in a slot the collector scans and kept
@@ -942,7 +967,7 @@ pub fn (mut m map) delete(key voidptr) {
 				// barrier finds pointers added during a concurrent mark
 				// (vgc_rescan_dirty_spans at termination), and a copy of the value
 				// taken before the delete is on a stack or in an object of its own.
-				vmemset(m.key_values.value(kv_index), 0, m.value_bytes)
+				map_zero_slot_bytes(m.key_values.value(kv_index), m.value_bytes)
 			}
 			if m.key_values.len <= 32 {
 				return
