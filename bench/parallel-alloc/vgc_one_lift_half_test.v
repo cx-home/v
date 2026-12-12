@@ -13,20 +13,25 @@
 // readings under a tenth) end it.
 //
 // Shape (vgc_one_thread_cost_test's child): a 12 MB live set of 48-byte linked nodes (a mark of
-// pointers) and churn_mb of 48-byte transients, `work` rounds of arithmetic between allocations;
+// pointers) and churn_mb of 48-byte transients (`work` ms slept a 256 KB of them);
 // the headroom and marked set of each collection are read from the VGC_GCTRACE=1 lines.
 //   (a) work 0 (its collections cost far over a tenth of its time): the last quarter of its
 //       collections paces at a half of marked — median headroom at least 3/8 of marked (the
 //       quarter reads 1/4) and none over half of marked + 15 %.
 //   (b) VGC_ONE_LIFT_HALF=0: the same program stays at the quarter (median at most 5/16).
-//   (c) a mutator whose collections cost under a fiftieth of its time (work heavy_work) keeps
-//       the quarter: its last quarter's headroom at most 5/16 of marked.
+//   (c) a mutator whose collections cost under a fiftieth of its time keeps the quarter: its
+//       last quarter's headroom at most 5/16 of marked. Its pause is wall time (a 50 ms sleep a
+//       256 KB of churn): arithmetic between allocations reads the same share on any box only by
+//       luck — 8,000 rounds a 48-byte node read over a tenth at the quarter on dev1 (a real lift).
+//       Its live-set build still lifts it (the build's collections are over a tenth); the
+//       readings under a fiftieth then end the lift.
 // Counts and sizes only: an untimed box reads them.
 //
 // Run: ./v test bench/parallel-alloc/vgc_one_lift_half_test.v
 module main
 
 import os
+import time
 
 struct HNode {
 mut:
@@ -37,8 +42,8 @@ mut:
 const h_live_bytes = 12 * 1024 * 1024
 const h_node_bytes = 48
 const h_churn_mb = 512
-const h_heavy_work = 8000
-const h_heavy_churn_mb = 48
+const h_heavy_work = 50 // ms slept a 256 KB of churn
+const h_heavy_churn_mb = 32
 
 fn h_child(work int, mb int) {
 	mut head := &HNode(unsafe { nil })
@@ -54,9 +59,10 @@ fn h_child(work int, mb int) {
 	for i in 0 .. i64(mb) * 1024 * 1024 / h_node_bytes {
 		mut t := &HNode{}
 		t.pad[1] = u64(i)
-		for _ in 0 .. work {
-			x = x * 6364136223846793005 + 1442695040888963407
+		if work > 0 && i % (256 * 1024 / h_node_bytes) == 0 {
+			time.sleep(time.Duration(work) * time.millisecond)
 		}
+		x = x * 6364136223846793005 + 1442695040888963407
 		sink += (t.pad[1] ^ x) & 1
 	}
 	mut kept := 0
@@ -101,7 +107,7 @@ fn test_one_lift_half() {
 	on := h_run(0, h_churn_mb, '')
 	off := h_run(0, h_churn_mb, 'VGC_ONE_LIFT_HALF=0')
 	cheap := h_run(h_heavy_work, h_heavy_churn_mb, '')
-	println('vgc_one_lift_half: work 0 shipped ${on.cycles} cycles, last quarter median headroom ${on.tail_med} KB (max ${on.tail_max} KB) over ${on.marked_kb} KB marked; VGC_ONE_LIFT_HALF=0 ${off.cycles} cycles, median ${off.tail_med} KB over ${off.marked_kb} KB; work ${h_heavy_work} ${cheap.cycles} cycles, max ${cheap.tail_max} KB over ${cheap.marked_kb} KB')
+	println('vgc_one_lift_half: work 0 shipped ${on.cycles} cycles, last quarter median headroom ${on.tail_med} KB (max ${on.tail_max} KB) over ${on.marked_kb} KB marked; VGC_ONE_LIFT_HALF=0 ${off.cycles} cycles, median ${off.tail_med} KB over ${off.marked_kb} KB; sleeping ${cheap.cycles} cycles, max ${cheap.tail_max} KB over ${cheap.marked_kb} KB')
 	assert on.marked_kb >= 8 * 1024, 'the live set read ${on.marked_kb} KB marked'
 	assert on.tail_med * 8 >= on.marked_kb * 3, '(a) a one-thread mutator whose collections cost over a tenth of its time paced at ${on.tail_med} KB over ${on.marked_kb} KB marked: not lifted to a half'
 	assert on.tail_max * 100 <= on.marked_kb * 50 * 115 / 100, '(a) the lift paced ${on.tail_max} KB over ${on.marked_kb} KB marked: past half of marked + 15 %'
