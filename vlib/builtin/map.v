@@ -900,13 +900,16 @@ fn (m &map) exists(key voidptr) bool {
 // store: no typed store, so no reliance on -fno-strict-aliasing. Every other
 // size takes vmemset, as the key clear always did. One arm a helper: with
 // several constant arms in one function clang sinks them into one libc memset
-// call of a selected size, and that call cost the delete loop ~3 %.
+// call of a selected size, and that call cost the delete loop ~3 %. Every
+// other size goes through map_zero_bytes_slow, which is never inlined: two
+// inlined vmemset bodies made map.delete too big for clang to inline it into
+// its caller, as it does on the base.
 @[inline]
 fn map_zero_key_bytes(p voidptr, n int) {
 	if n == 4 {
 		unsafe { C.memset(p, 0, 4) }
 	} else {
-		unsafe { vmemset(p, 0, n) }
+		map_zero_bytes_slow(p, n)
 	}
 }
 
@@ -915,8 +918,13 @@ fn map_zero_value_bytes(p voidptr, n int) {
 	if n == 8 {
 		unsafe { C.memset(p, 0, 8) }
 	} else {
-		unsafe { vmemset(p, 0, n) }
+		map_zero_bytes_slow(p, n)
 	}
+}
+
+@[noinline]
+fn map_zero_bytes_slow(p voidptr, n int) {
+	unsafe { vmemset(p, 0, n) }
 }
 
 @[inline]
