@@ -6128,7 +6128,9 @@ fn vgc_scan_precise(obj_addr usize, ptrmap u64, ptr_words u8) {
 // shared work_full list and an empty one taken from work_empty (or carved),
 // both under work_lock, so the lock is taken once per 256 objects, not per
 // pointer. One marker pays the same.
-@[inline]
+// https://github.com/cx-home/v/issues/125: w < vgc_max_markers and nobj < 256
+// (refilled at 256) guard every index: no bounds call a word in a build without -O
+@[direct_array_access; inline]
 fn vgc_work_put(addr usize, w int) {
 	mut buf := unsafe { &VGC_WorkBuf(voidptr(vgc_mark_local[w])) }
 	if buf == unsafe { nil } || buf.nobj >= 256 {
@@ -6168,6 +6170,7 @@ fn vgc_work_put(addr usize, w int) {
 // Pop from the marker's buffer; when it is empty, trade it for a full one from
 // the shared list. 0 = nothing local and nothing shared (the marker's empty
 // buffer stays its current one).
+@[direct_array_access]
 fn vgc_work_get(w int) usize {
 	mut buf := unsafe { &VGC_WorkBuf(voidptr(vgc_mark_local[w])) }
 	if buf != unsafe { nil } && buf.nobj > 0 {

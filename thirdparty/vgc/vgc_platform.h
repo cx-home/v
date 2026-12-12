@@ -1062,7 +1062,7 @@ static inline void vgc_alloc_exit(void) { _vgc_alloc_held = 0; }
 // ============================================================
 // Bitmap operations (for mark/alloc bitmaps)
 // ============================================================
-static inline int vgc_bitmap_get(const uint8_t* bits, uint32_t idx) {
+__attribute__((always_inline)) static inline int vgc_bitmap_get(const uint8_t* bits, uint32_t idx) {
     return (bits[idx >> 3] >> (idx & 7)) & 1;
 }
 
@@ -1075,7 +1075,7 @@ static inline void vgc_bitmap_clear(uint8_t* bits, uint32_t idx) {
 }
 
 // Returns 1 if bit was already set, 0 if newly set
-static inline int vgc_bitmap_test_and_set(uint8_t* bits, uint32_t idx) {
+__attribute__((always_inline)) static inline int vgc_bitmap_test_and_set(uint8_t* bits, uint32_t idx) {
     uint8_t mask = (uint8_t)(1u << (idx & 7));
     uint8_t* byte_ptr = &bits[idx >> 3];
     if (*byte_ptr & mask) return 1;
@@ -1087,7 +1087,7 @@ static inline int vgc_bitmap_test_and_set(uint8_t* bits, uint32_t idx) {
 // parallel mark): a plain read-modify-write loses a neighbour's bit set between
 // the read and the write, so a live object would go unmarked. Relaxed pre-check,
 // then an atomic OR; returns 1 if the bit was already set.
-static inline int vgc_bitmap_test_and_set_atomic(uint8_t* bits, uint32_t idx) {
+__attribute__((always_inline)) static inline int vgc_bitmap_test_and_set_atomic(uint8_t* bits, uint32_t idx) {
     uint8_t mask = (uint8_t)(1u << (idx & 7));
     uint8_t* byte_ptr = &bits[idx >> 3];
     if (*byte_ptr & mask) return 1;
@@ -1465,9 +1465,11 @@ static inline void vgc_addr_map_register(uintptr_t base, size_t size, int arena_
 // https://github.com/cx-home/v/issues/125: the mark's object index, an
 // unsigned divide with no zero check and no call at -O0 (vgc_shade)
 #define vgc_udiv(a, b) ((uintptr_t)(a) / (uintptr_t)(b))
+// (and the bitmap and arena-map helpers below are always_inline: the mark
+// calls them for every word, and a build without -O inlines nothing else)
 
 // Returns arena index or -1
-static inline int vgc_addr_to_arena(uintptr_t addr) {
+__attribute__((always_inline)) static inline int vgc_addr_to_arena(uintptr_t addr) {
     uintptr_t idx = addr >> VGC_ADDR_SHIFT;
     if (idx >= VGC_ADDR_MAP_SIZE || vgc_addr_map == 0) return -1;
     int v = (int)vgc_atomic_load_u16(&vgc_addr_map[idx]); // ACQUIRE (pairs with register's RELEASE)
@@ -1476,7 +1478,7 @@ static inline int vgc_addr_to_arena(uintptr_t addr) {
 
 // The chunk's second arena (see vgc_addr_map2), or -1: tried when the first
 // does not contain addr, before the linear scan.
-static inline int vgc_addr_to_arena2(uintptr_t addr) {
+__attribute__((always_inline)) static inline int vgc_addr_to_arena2(uintptr_t addr) {
     uintptr_t idx = addr >> VGC_ADDR_SHIFT;
     if (idx >= VGC_ADDR_MAP_SIZE || vgc_addr_map2 == 0) return -1;
     int v = (int)vgc_atomic_load_u16(&vgc_addr_map2[idx]);
