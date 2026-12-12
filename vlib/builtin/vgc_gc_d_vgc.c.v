@@ -5634,9 +5634,7 @@ fn vgc_stop_hot_cpus(hot bool, weighed int, busy bool, box_free int) int {
 // mark work (vgc_hot_marker_slice_ns doc, vgc_d_vgc.c.v): the nearest whole number of slices,
 // at least one, at most four, at most the `free` CPUs and the configured count `cfg`.
 fn vgc_hot_markers(work u64, free int, cfg int) int {
-	// test first: four for every hot stop, as 4b9ad02914 (the slices land with the fix)
-	_ = work
-	mut n := 4
+	mut n := int((work + vgc_hot_marker_slice_ns / 2) / vgc_hot_marker_slice_ns)
 	if n > 4 {
 		n = 4
 	}
