@@ -4659,6 +4659,9 @@ fn vgc_scan_thread_stack(idx int, lo usize, hi usize, spill_hi usize, w int) {
 
 // Shade marks an object grey (discovered but not yet scanned).
 // Translated from Go's shade() in mgcmark.go.
+// https://github.com/cx-home/v/issues/125: the one array it indexes,
+// vgc_heap.arenas, is indexed only below narenas (<= vgc_max_arenas)
+@[direct_array_access]
 fn vgc_shade(addr usize, w int) {
 	// cx-home/v#105: a closure slot keeps its context. Checked first: the closure
 	// range may lie between two arenas, inside [vgc_arena_lo, vgc_arena_hi).
@@ -4672,7 +4675,22 @@ fn vgc_shade(addr usize, w int) {
 	if addr < vgc_arena_lo || addr >= vgc_arena_hi {
 		return
 	}
-	span := vgc_find_span(voidptr(addr))
+	// https://github.com/cx-home/v/issues/125: vgc_find_span's hit path, here
+	// (the arena map's entry holds addr and the page is inside the arena's
+	// map: the same tests and the same slot it reads); anything else takes the
+	// whole lookup. A build without -O makes each of find_span / find_arena a
+	// call a word.
+	mut span := &VGC_Span(unsafe { nil })
+	ai := C.vgc_addr_to_arena(addr)
+	if ai >= 0 && ai < int(C.vgc_atomic_load_u32(&u32(voidptr(&vgc_heap.narenas))))
+		&& addr >= vgc_heap.arenas[ai].base
+		&& addr < vgc_heap.arenas[ai].base + vgc_heap.arenas[ai].size
+		&& (addr - vgc_heap.arenas[ai].base) >> vgc_page_shift < vgc_heap.arenas[ai].size >> vgc_page_shift {
+		a := unsafe { &vgc_heap.arenas[ai] }
+		span = unsafe { &VGC_Span(voidptr(C.vgc_atomic_load_u64(&u64(voidptr(&a.page_span[(addr - a.base) >> vgc_page_shift]))))) }
+	} else {
+		span = vgc_find_span(voidptr(addr))
+	}
 	$if vgc_cm_verify ? {
 		if vgc_cmv_watch_hi != 0 && addr >= vgc_cmv_watch_lo && addr < vgc_cmv_watch_hi {
 			C.vgc_say(0x1915, u64(addr))

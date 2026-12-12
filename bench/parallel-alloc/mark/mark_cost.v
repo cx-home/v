@@ -50,5 +50,5 @@ fn main() {
 			}
 		}
 	}
-	println('nodes=${n} marked=${marked} bad=${bad}')
+	println('nodes=${n} marked=${marked} bad=${bad} missed=${vgc_cm_verify_missed_count()}')
 }
