@@ -542,6 +542,11 @@ fn vgc_gc_start() {
 			}
 			vgc_quiet_epoch_tick() // cx-core-code#368 P7 (C5)
 		}
+		$if vgc_cm_verify ? {
+			// https://github.com/cx-home/v/issues/124: the settled set after the
+			// promotion, deferred and named passes, before the re-mark's union
+			vgc_settled_verify(C.vgc_atomic_load_u64(&vgc_settled_bytes))
+		}
 		if vgc_perm_on != 0 || vgc_minor_this_cycle {
 			vgc_cm_verify(self_idx)
 		}
@@ -2894,6 +2899,11 @@ fn vgc_perm_exclude_one(a usize) u64 {
 	if (unsafe { *pp } & m) == 0 {
 		return 0
 	}
+	// https://github.com/cx-home/v/issues/124: the bit may be an earlier
+	// promotion's, in a span settled since — the span leaves the settled set
+	// before its bits differ, so the next clear copies the permanent bits over
+	// the mark bits and the object is traced as a young one
+	vgc_perm_unsettle(span)
 	unsafe {
 		*pp = *pp & ~m
 	}
@@ -3558,6 +3568,11 @@ fn vgc_gc_start_concurrent() {
 		vgc_perm_deferred_pass() // cx-home/v#115: the mark is closed, under stop 2
 	}
 	vgc_quiet_epoch_tick() // cx-core-code#368 P7 (C5), under stop 2
+	$if vgc_cm_verify ? {
+		// https://github.com/cx-home/v/issues/124: after the deferred and named
+		// passes, before the re-mark's union
+		vgc_settled_verify(C.vgc_atomic_load_u64(&vgc_settled_bytes))
+	}
 	vgc_cm_verify(self_idx)
 	vgc_ph[5] = C.vgc_now_ns()
 	vgc_phi[5] = vgc_instr_now()
