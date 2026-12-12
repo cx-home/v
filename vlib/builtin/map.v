@@ -983,14 +983,23 @@ pub fn (mut m map) delete(key voidptr) {
 			}
 			// Clean up key_values if too many have been deleted
 			if m.key_values.deletes >= (m.key_values.len >> 1) {
-				m.key_values.zeros_to_end()
-				m.rehash()
+				map_delete_compact(mut m)
 			}
 			return
 		}
 		index += 2
 		meta += probe_inc
 	}
+}
+
+// map_delete_compact is the rare compaction path of map.delete, kept out of
+// line (cx-home/v#122) so map.delete stays small enough for clang to inline
+// into its caller: with the value clear added, the inlined zeros_to_end +
+// rehash bodies made it too big, and the call cost the delete loop ~3 %.
+@[noinline]
+fn map_delete_compact(mut m map) {
+	m.key_values.zeros_to_end()
+	m.rehash()
 }
 
 // keys returns all keys in the map.
