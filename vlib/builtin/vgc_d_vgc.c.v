@@ -1948,7 +1948,8 @@ __global vgc_perm_cand_slab_len = usize(0)
 // between the read and the clear, or racing a vgc_set_permanent on another
 // thread — clears it afterwards, so the end of an epoch never unmaps the
 // rows: the slab is parked and the next epoch takes it (a late clear then
-// costs that epoch one candidate bit: the object stays young). A heap that
+// costs that epoch one candidate bit: the object stays young). The parked
+// slab holds no memory: the drop hands its pages back and keeps the range. A heap that
 // outgrew the parked slab maps one of at least twice its length and retires
 // the old one, still mapped (the retired bytes sum to less than the newest
 // slab's length).
@@ -2550,6 +2551,13 @@ fn vgc_perm_cand_drop() {
 					(&VGC_Span(span)).perm_cand = nil
 				}
 			}
+		}
+		$if !windows {
+			// the rows' pages go back to the OS, the range stays mapped
+			// (vgc_os_decommit replaces it with untouched zero-fill pages; a late
+			// clear touches one of them). Windows' decommit takes the access
+			// away, so the parked pages stay as they are there.
+			C.vgc_os_decommit(voidptr(vgc_perm_cand_slab), vgc_perm_cand_slab_len)
 		}
 		vgc_perm_cand_slab = 0
 		vgc_perm_cand_slab_len = 0
