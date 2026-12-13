@@ -1942,6 +1942,19 @@ __global vgc_perm_promoted_cycle = u64(0)
 __global vgc_perm_epoch = false
 __global vgc_perm_cand_slab = usize(0)
 __global vgc_perm_cand_slab_len = usize(0)
+// https://github.com/cx-home/v/issues/128: the rows' mapping outlives the epoch.
+// vgc_free (and the sweep) clear a bit through span.perm_cand with no lock; a
+// thread that read the field before the epoch's end — suspended by a stop
+// between the read and the clear, or racing a vgc_set_permanent on another
+// thread — clears it afterwards, so the end of an epoch never unmaps the
+// rows: the slab is parked and the next epoch takes it (a late clear then
+// costs that epoch one candidate bit: the object stays young). A heap that
+// outgrew the parked slab maps one of at least twice its length and retires
+// the old one, still mapped (the retired bytes sum to less than the newest
+// slab's length).
+__global vgc_perm_cand_park = usize(0)
+__global vgc_perm_cand_park_len = usize(0)
+__global vgc_perm_cand_retired = usize(0)
 // the address range the permanent spans lie in (vgc_perm_promote): a store
 // outside it cannot target a permanent object, so the barrier returns before
 // the span lookup — nearly every store of a program whose heap grew past its
@@ -2481,9 +2494,19 @@ fn vgc_perm_snapshot() bool {
 			return false
 		}
 		size := usize(n) * 136
-		p := C.vgc_os_alloc(size)
-		if p == unsafe { nil } {
-			return false
+		// https://github.com/cx-home/v/issues/128: the parked slab when the
+		// spans fit it, else a new one (the old one stays mapped)
+		mut p := unsafe { voidptr(vgc_perm_cand_park) }
+		mut plen := vgc_perm_cand_park_len
+		if p == unsafe { nil } || plen < size {
+			plen = if plen * 2 > size { plen * 2 } else { size }
+			p = C.vgc_os_alloc(plen)
+			if p == unsafe { nil } {
+				return false
+			}
+			vgc_perm_cand_retired += vgc_perm_cand_park_len
+			vgc_perm_cand_park = usize(p)
+			vgc_perm_cand_park_len = plen
 		}
 		mut off := usize(0)
 		for i in 0 .. n {
@@ -2503,7 +2526,7 @@ fn vgc_perm_snapshot() bool {
 			}
 		}
 		vgc_perm_cand_slab = usize(p)
-		vgc_perm_cand_slab_len = size
+		vgc_perm_cand_slab_len = plen
 		vgc_perm_epoch = true
 		return true
 	} $else {
@@ -2511,8 +2534,10 @@ fn vgc_perm_snapshot() bool {
 	}
 }
 
-// vgc_perm_cand_drop ends the epoch: no span names a candidate row, and the
-// rows go back to the OS.
+// vgc_perm_cand_drop ends the epoch: no span names a candidate row. The rows
+// stay mapped (the parked slab, vgc_perm_cand_park): a thread that read
+// span.perm_cand before this call may still clear a bit in one
+// (https://github.com/cx-home/v/issues/128).
 fn vgc_perm_cand_drop() {
 	$if vgc_concurrent ? {
 		if vgc_perm_cand_slab == 0 {
@@ -2526,7 +2551,6 @@ fn vgc_perm_cand_drop() {
 				}
 			}
 		}
-		C.vgc_os_free(voidptr(vgc_perm_cand_slab), vgc_perm_cand_slab_len)
 		vgc_perm_cand_slab = 0
 		vgc_perm_cand_slab_len = 0
 		vgc_perm_epoch = false
@@ -10257,11 +10281,17 @@ fn vgc_free(ptr voidptr) {
 					usize(obj_idx >> 3))), ~mask)
 			}
 		}
-		// a freed candidate leaves the epoch: the slot's next occupant is born after it
-		if span.perm_cand != unsafe { nil } {
+		// a freed candidate leaves the epoch: the slot's next occupant is born after it.
+		// https://github.com/cx-home/v/issues/128: the field is read ONCE — the end
+		// of an epoch nils it under this thread (another thread's
+		// vgc_set_permanent, or a stop that suspended this one between a test
+		// and a second read), and the clear then went through nil + the byte's
+		// offset. The row a stale read names stays mapped (vgc_perm_cand_park).
+		cand2 := span.perm_cand
+		if cand2 != unsafe { nil } {
 			unsafe {
-				_ = C.vgc_atomic_fetch_and_u8(&u8(voidptr(usize(span.perm_cand) +
-					usize(obj_idx >> 3))), ~mask)
+				_ = C.vgc_atomic_fetch_and_u8(&u8(voidptr(usize(cand2) + usize(obj_idx >> 3))),
+					~mask)
 			}
 		}
 	}

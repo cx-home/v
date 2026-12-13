@@ -7080,9 +7080,12 @@ fn vgc_sweep_span_bits(span &VGC_Span) u8 {
 		$if vgc_concurrent ? {
 			// cx-home/v#15: a swept candidate leaves the epoch (its slot's next
 			// occupant is born after vgc_set_permanent)
-			if garbage != 0 && span.perm_cand != unsafe { nil } {
+			// https://github.com/cx-home/v/issues/128: the field is read once (a
+			// vgc_set_permanent on another thread nils it under a sweep outside a stop)
+			sweep_cand := span.perm_cand
+			if garbage != 0 && sweep_cand != unsafe { nil } {
 				unsafe {
-					cp := &u8(voidptr(usize(span.perm_cand) + usize(b)))
+					cp := &u8(voidptr(usize(sweep_cand) + usize(b)))
 					*cp = *cp & ~garbage
 				}
 			}
