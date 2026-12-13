@@ -542,6 +542,9 @@ fn vgc_ss_reads_only(body string, pname string, fields []string) bool {
 // several lines) of a type T that can be cut off a word, it appends T's escape
 // for name (vgc_ss_text). `params` are the escapes of the function's by-value
 // parameters; they go to the body's first line.
+// cx-core-code#434 EXPERIMENT: every cuttable local, touched or not (an inlined accessor's field read cuts a local the body only passes whole)
+const vgc_ss_all_locals = true
+
 fn (mut g Gen) vgc_ss_escapes(body string, params []string) string {
 	g.vgc_ss_refresh()
 	touched := vgc_ss_touched(body)
@@ -603,7 +606,7 @@ fn (mut g Gen) vgc_ss_escapes(body string, params []string) string {
 			out << line
 			continue
 		}
-		if line[ns..ne] !in touched {
+		if line[ns..ne] !in touched && !vgc_ss_all_locals {
 			// the function only moves this local (no field of it is named, its
 			// address is not taken): clang has no narrow access to cut it at
 			out << line
