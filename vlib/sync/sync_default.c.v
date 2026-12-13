@@ -99,18 +99,42 @@ pub fn (mut m RwMutex) init() {
 	C.pthread_rwlockattr_setkind_np(&a.attr, C.PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP)
 	C.pthread_rwlock_init(&m.mutex, &a.attr)
 	C.pthread_rwlockattr_destroy(&a.attr) // destroy the attr when done
-	C.atomic_store_u32(&m.inited, 1)
+	C.atomic_store_u32(&m.inited, 2)
 }
 
+// lazy_init makes a zero value lock on its first use. `inited` reads
+// 0 = unmade, 1 = being made by another thread, 2 = made.
+@[inline]
 fn (mut m RwMutex) lazy_init() {
-	if C.atomic_load_u32(&m.inited) == 0 {
-		mut expected := u32(0)
-		if C.atomic_compare_exchange_strong_u32(&m.inited, &expected, 1) {
-			a := RwMutexAttr{}
-			C.pthread_rwlockattr_init(&a.attr)
-			C.pthread_rwlockattr_setkind_np(&a.attr, C.PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP)
-			C.pthread_rwlock_init(&m.mutex, &a.attr)
-			C.pthread_rwlockattr_destroy(&a.attr)
+	if C.atomic_load_u32(&m.inited) != 2 {
+		m.lazy_init_slow()
+	}
+}
+
+// lazy_init_slow makes the lock once: the thread that moves `inited` from 0 to 1
+// makes it and stores 2; every other thread waits for the 2. The maker holds
+// state 1 across three pthread calls that do not block, but it can be
+// descheduled there, so a waiter re-reads 4,000 times (a few microseconds, many
+// times the maker's work) and then sleeps between reads.
+@[noinline]
+fn (mut m RwMutex) lazy_init_slow() {
+	mut expected := u32(0)
+	if C.atomic_compare_exchange_strong_u32(&m.inited, &expected, 1) {
+		a := RwMutexAttr{}
+		C.pthread_rwlockattr_init(&a.attr)
+		C.pthread_rwlockattr_setkind_np(&a.attr, C.PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP)
+		C.pthread_rwlock_init(&m.mutex, &a.attr)
+		C.pthread_rwlockattr_destroy(&a.attr)
+		C.atomic_store_u32(&m.inited, 2)
+		return
+	}
+	mut tries := 0
+	for C.atomic_load_u32(&m.inited) != 2 {
+		tries++
+		if tries > 4000 {
+			C.usleep(20)
+		} else {
+			C.cpu_relax()
 		}
 	}
 }
@@ -189,6 +213,7 @@ pub fn (mut m RwMutex) lock() {
 // If the mutex was already locked, it will return false.
 @[inline]
 pub fn (mut m RwMutex) try_rlock() bool {
+	m.lazy_init()
 	res := C.pthread_rwlock_tryrdlock(&m.mutex)
 	if res == 0 {
 		return true
@@ -203,6 +228,7 @@ pub fn (mut m RwMutex) try_rlock() bool {
 // If the mutex was already locked, it will return false.
 @[inline]
 pub fn (mut m RwMutex) try_wlock() bool {
+	m.lazy_init()
 	res := C.pthread_rwlock_trywrlock(&m.mutex)
 	if res == 0 {
 		return true
