@@ -12,6 +12,11 @@
 //      any instruction (mach thread_suspend, a signal on Linux), also between
 //      the read of the row and the clear, and resumes on the unmapped row
 //   C  control: no frees
+//   D  A with a third thread collecting: the unstopped vgc_set_permanent and
+//      the promotion's drop interleave; the fixture then audits every span's
+//      row (vgc_perm_cand_audit: none outside the live epoch's slab). A probe
+//      of the slab's two writers — 0 of 100 bad on the fix, so no further
+//      change was cut for it
 // free_epoch_drop/drop.v is the fixture; every run is its own process and a
 // run that does not exit 0 is a fault. Red before the fix (dev2, macOS arm64,
 // 28 cpus: A 19 of 20 processes of 2 s, B 8 of 10 of 3 s, C 0 of 20).
@@ -59,7 +64,9 @@ fn test_a_free_beside_the_end_of_an_epoch_never_faults() {
 	c := faults(exe, 'C')
 	a := faults(exe, 'A')
 	b := faults(exe, 'B')
+	d := faults(exe, 'D')
 	assert c == 0, 'control: ${c} processes faulted with no frees'
 	assert a == 0, 'arm A: ${a} processes faulted (the drop with no stop)'
 	assert b == 0, 'arm B: ${b} processes faulted (the drop at a collector stop)'
+	assert d == 0, 'arm D: ${d} processes faulted or named a row outside the epoch (both writers at once)'
 }
