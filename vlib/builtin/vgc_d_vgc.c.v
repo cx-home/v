@@ -2683,6 +2683,9 @@ __global vgc_pace_one_work = true
 // or trigger moves. A one-thread program whose collections are cheap is never lifted and wakes
 // no marker. VGC_ONE_HOT_POOL=0: as before.
 __global vgc_one_hot_pool = true
+// the last full mark's markers were the hot rule's: a hot one-thread stop the weigh left shut
+// fielded two or more (vgc_mark_plan; read by vgc_hot_rate1 at the next plan and by the pacer)
+__global vgc_hot_pooled = false
 // https://github.com/cx-home/v/issues/125 (DESIGN design-vgc-g 13:22 ET 12-12, G1a): the mark
 // work one marker of a hot one-thread stop stands for — the stop fields (work + half a slice)
 // / slice markers, the nearest whole number of slices: one under 225 us, two from 225, three

@@ -5590,6 +5590,8 @@ fn vgc_mark_plan() int {
 				rate1 = vgc_mark_rate1_cm
 			}
 		}
+		// https://github.com/cx-home/v/issues/125: after a pool the hot rule fielded
+		rate1 = vgc_hot_rate1(rate1, vgc_mark_rate1, vgc_mark_rate1_cm, vgc_hot_pooled)
 		last_work = vgc_mark_plan_work(last_work, vgc_mark_nworkers_cur, rate1,
 			C.vgc_atomic_load_u64(&vgc_heap.heap_marked), vgc_mark_par_min_ns)
 	}
@@ -5605,6 +5607,9 @@ fn vgc_mark_plan() int {
 	total := vgc_mark_plan_hot_count(vgc_mark_workers_cfg, last_work, vgc_mark_par_min_ns,
 		live, free_cpus, vgc_mark_wide && !vgc_mark_workers_env, vgc_mark_n_target,
 		C.vgc_atomic_load_u64(&vgc_heap.heap_marked), !vgc_paced_one, hot, weighed)
+	if !vgc_minor_this_cycle {
+		vgc_hot_pooled = hot && !weighed && total > 1
+	}
 	if total <= 1 {
 		return 1
 	}
@@ -5621,9 +5626,22 @@ fn vgc_one_hot_stop(on bool, paced_one bool, lifted bool) bool {
 
 // vgc_hot_rate1 answers the one-marker mark rate (ns per KB) the plan and the pacer estimate
 // a parallel mark's one-marker work from (vgc_mark_plan_work, vgc_pace_one_cost): `rate`,
-// the rate of the cycle's own kind (`stw` vgc_mark_rate1, `cm` vgc_mark_rate1_cm).
+// the rate of the cycle's own kind (`stw` vgc_mark_rate1, `cm` vgc_mark_rate1_cm) — and,
+// when that kind has none yet and the mark's markers were the hot rule's (`hot_pooled`,
+// vgc_hot_pooled: a hot one-thread stop the weigh left shut), the other kind's. A rate is
+// learned on one-marker marks only (vgc_mark_adapt), and a program lifted by its start-up
+// runs its first concurrent mark on the hot rule's markers: with no rate the plan and the
+// pacer read the markers' summed wall (3,808 us for a 1.8 ms mark on pbm1), which opened
+// the weigh — four markers for the rest of the run, the lift long ended — and read the
+// cycle at twice its one-marker cost. A stop-the-world mark is the faster per KB of the
+// two (cx-private#1910), so its rate under-reads a concurrent mark by a tenth: the weigh
+// and the band read the mark near what one marker takes, not four times its wall. A
+// weighed stop's pool reads as before.
 fn vgc_hot_rate1(rate u64, stw u64, cm u64, hot_pooled bool) u64 {
-	return rate
+	if rate > 0 || !hot_pooled {
+		return rate
+	}
+	return if stw > 0 { stw } else { cm }
 }
 
 // vgc_stop_hot_cpus answers the CPUs the pool may take this stop: the `weighed` ones
@@ -5662,8 +5680,11 @@ fn vgc_hot_markers(work u64, free int, cfg int) int {
 // wall is a tenth or more of the one thread's time. `weighed`: the stop's weigh opened
 // (vgc_stop_weighed_cpus answered CPUs: its work times the held threads reached the line) —
 // then the plan is at least vgc_mark_plan_count's, as before; a hot stop the weigh left shut
-// takes the slices' count alone (vgc_mark_plan_count's under-the-line floor of four is the
-// weighed stop's, and four markers on a 139 us mark spin: vgc_hot_marker_slice_ns doc).
+// takes the slices' count (vgc_mark_plan_count's under-the-line floor of four is the
+// weighed stop's, and four markers on a 139 us mark spin: vgc_hot_marker_slice_ns doc), at
+// least the plan that stop had before the pool — vgc_mark_plan_count's with no free CPU: on
+// a busy box a mark over the line keeps its one marker per line of work, and line 0
+// (VGC_MARK_PAR_MIN_US=0) the configured count.
 fn vgc_mark_plan_hot_count(cfg int, work u64, line u64, live int, free int, wide bool, target int, marked u64, several bool, hot bool, weighed bool) int {
 	n := vgc_mark_plan_count(cfg, work, line, live, free, wide, target, marked, several)
 	if !hot || several || cfg <= 1 {
@@ -5671,7 +5692,10 @@ fn vgc_mark_plan_hot_count(cfg int, work u64, line u64, live int, free int, wide
 	}
 	h := vgc_hot_markers(work, free, cfg)
 	if !weighed {
-		return h
+		// the stop's plan before the pool: no free CPU (a busy box, or work under the
+		// weigh) — one marker per line of work over the line, the configured count at line 0
+		n0 := vgc_mark_plan_count(cfg, work, line, live, 0, wide, target, marked, several)
+		return if n0 < h { h } else { n0 }
 	}
 	return if n < h { h } else { n }
 }
@@ -8667,6 +8691,8 @@ fn vgc_update_trigger() {
 						rate1 = vgc_mark_rate1_cm
 					}
 				}
+				// https://github.com/cx-home/v/issues/125: this mark's markers were the hot rule's
+				rate1 = vgc_hot_rate1(rate1, vgc_mark_rate1, vgc_mark_rate1_cm, vgc_hot_pooled)
 				est1 = rate1 * (marked / 1024 + 1)
 			}
 			cost = vgc_pace_one_cost(pause, mwall, vgc_mark_nworkers_cur, mwork, est1, one,
