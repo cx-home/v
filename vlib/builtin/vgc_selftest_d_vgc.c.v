@@ -733,6 +733,35 @@ pub fn vgc_one_hot_pool_selftest() u32 {
 	if vgc_hot_marker_slice_ns != 150 * us {
 		return 14
 	}
+	// 15: a hot stop the weigh left shut plans at least as the stop did before the pool (the
+	// plan with no free CPU): on a busy box a 12 ms mark keeps its one marker per line of
+	// work (two), and line 0 (VGC_MARK_PAR_MIN_US=0) keeps the configured count —
+	// vgc_mark_balance_test's forced cycles read one marker for two and for four at load 14
+	// on dev1, the first forced cycle after a lifted start
+	if vgc_mark_plan_count(8, 12000 * us, line, 1, 0, true, 0, 4 * mb, false) != 2
+		|| vgc_mark_plan_hot_count(8, 12000 * us, line, 1, 0, true, 0, 4 * mb, false, true, false) != 2
+		|| vgc_mark_plan_hot_count(4, 12000 * us, 0, 1, 0, true, 0, 4 * mb, false, true, false) != 4 {
+		return 15
+	}
+	// 16: the mark after a hot stop's pool reads its work as one marker would have run it.
+	// The cheap child of vgc_one_hot_pool_test on pbm1: lifted by its start-up, its first
+	// concurrent mark ran on the hot rule's four markers (986 us of wall, recorded as
+	// 3,808 us) before any one-marker concurrent mark had set that kind's rate, so the plan
+	// read the recorded work, 3,808 us x 2 reached the 5 ms line, the weigh opened and the
+	// stop kept the weighed floor of four for the whole run (22 of 24 collections, a
+	// collection every 77 ms; with VGC_ONE_HOT_POOL=0 26 of 26 on one marker, a 1.8 ms
+	// mark). After a pool the hot rule fielded, a kind with no rate of its own reads the
+	// other kind's (604 ns per KB x 2,774 KB = 1.68 ms: the weigh stays shut)
+	if vgc_hot_rate1(0, 604, 0, true) != 604 || vgc_hot_rate1(0, 0, 650, true) != 650
+		|| vgc_hot_rate1(0, 604, 0, false) != 0 || vgc_hot_rate1(700, 604, 700, true) != 700 {
+		return 16
+	}
+	raw := 3808 * us
+	w16 := vgc_mark_plan_work(raw, 4, vgc_hot_rate1(0, 604, 0, true), 2774 * 1024, line)
+	if !vgc_stop_weighs(raw, line, 1) || vgc_stop_weighs(w16, line, 1) || w16 >= 1700 * us
+		|| vgc_mark_plan_work(raw, 4, vgc_hot_rate1(0, 604, 0, false), 2774 * 1024, line) != raw {
+		return 16
+	}
 	return 0
 }
 

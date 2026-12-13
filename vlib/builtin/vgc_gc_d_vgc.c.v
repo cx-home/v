@@ -5619,6 +5619,13 @@ fn vgc_one_hot_stop(on bool, paced_one bool, lifted bool) bool {
 	return on && paced_one && lifted
 }
 
+// vgc_hot_rate1 answers the one-marker mark rate (ns per KB) the plan and the pacer estimate
+// a parallel mark's one-marker work from (vgc_mark_plan_work, vgc_pace_one_cost): `rate`,
+// the rate of the cycle's own kind (`stw` vgc_mark_rate1, `cm` vgc_mark_rate1_cm).
+fn vgc_hot_rate1(rate u64, stw u64, cm u64, hot_pooled bool) u64 {
+	return rate
+}
+
 // vgc_stop_hot_cpus answers the CPUs the pool may take this stop: the `weighed` ones
 // (vgc_stop_weighed_cpus) as before, and for a hot one-thread stop (vgc_one_hot_stop) the
 // weigh did not open, the CPUs the rest of the box leaves free (`box_free`,

@@ -34,9 +34,14 @@
 //       2 % + 2 of it. (The two runs are two processes: the count of a concurrent
 //       collector's cycles differs by a cycle run to run on one binary, so the read is the
 //       settled state's figures, not a line-by-line diff of the traces.)
-//   (d) a one-thread program whose collections are cheap is never hot: the cheap child's
-//       collections on one marker, shipped, are as many as with VGC_ONE_HOT_POOL=0 (less
-//       one at most).
+//   (d) a one-thread program whose collections are cheap does not keep the pool: past the
+//       lift's ramp the cheap child's collections on two or more markers, shipped, are as
+//       many as with VGC_ONE_HOT_POOL=0 (one more at most). Its start-up (the live set
+//       built with no work between allocations) lifts the pacer as any expensive program
+//       does, so a hot stop or two inside the ramp take the pool; the lift's own readings
+//       end it there. (The first read on a quiet box, pbm1: one hot stop on four markers
+//       recorded four times its wall as the mark's work, the weigh opened on it and 22 of
+//       24 collections ran on four markers against 0 of 26 with the switch off.)
 //   (e) G1a (DESIGN design-vgc-g 13:22 ET 12-12): one marker for every 150 us of the
 //       mark's one-marker work, the nearest whole number, four at most. For the expensive
 //       and the small child, the marker count most collections past the ramp ran on,
@@ -216,10 +221,10 @@ fn test_a_hot_one_thread_stop_takes_the_pool_and_pacing_does_not_move() {
 	on_lo, on_hi := rule(off.mark_us * 3 / 4), rule(off.mark_us * 5 / 4)
 	sm_lo, sm_hi := rule(small_off.mark_us * 3 / 4), rule(small_off.mark_us * 5 / 4)
 	println('vgc_one_hot_pool: expensive (work 0 over ${live_bytes / 1024} KB) shipped ${on.cycles} collections, ${on.pooled} of ${on.past} past the ramp on 2+ markers, most on ${on.modal} (mean mark ${on.mark_us} us; median headroom ${on.median_kb} KB, max ${on.max_kb} KB, max goal ${on.max_goal} MB); VGC_ONE_HOT_POOL=0 ${off.cycles} collections, ${off.one_marker} of ${off.markers.len} on one marker (mean mark ${off.mark_us} us: the rule ${on_lo}-${on_hi} markers; median ${off.median_kb} KB, max ${off.max_kb} KB, max goal ${off.max_goal} MB)')
-	println('vgc_one_hot_pool: small (work 0 over ${small_live_bytes / 1024} KB) shipped ${small.cycles} collections, most on ${small.modal} marker(s) (mean mark ${small.mark_us} us); VGC_ONE_HOT_POOL=0 ${small_off.one_marker} of ${small_off.markers.len} on one marker (mean mark ${small_off.mark_us} us: the rule ${sm_lo}-${sm_hi}); cheap (work ${cheap_work}) shipped ${cheap.one_marker} of ${cheap.markers.len} on one marker, VGC_ONE_HOT_POOL=0 ${cheap_off.one_marker} of ${cheap_off.markers.len}; free CPUs ${free0} -> ${free1}')
-	cheap_as_before := cheap.one_marker + 1 >= cheap_off.one_marker
+	println('vgc_one_hot_pool: small (work 0 over ${small_live_bytes / 1024} KB) shipped ${small.cycles} collections, most on ${small.modal} marker(s) (mean mark ${small.mark_us} us); VGC_ONE_HOT_POOL=0 ${small_off.one_marker} of ${small_off.markers.len} on one marker (mean mark ${small_off.mark_us} us: the rule ${sm_lo}-${sm_hi}); cheap (work ${cheap_work}) shipped ${cheap.pooled} of ${cheap.past} past the ramp on 2+ markers (${cheap.one_marker} of ${cheap.markers.len} on one), VGC_ONE_HOT_POOL=0 ${cheap_off.pooled} of ${cheap_off.past} (${cheap_off.one_marker} of ${cheap_off.markers.len}); free CPUs ${free0} -> ${free1}')
+	cheap_as_before := cheap.pooled <= cheap_off.pooled + 1
 		&& cheap.markers.len <= cheap_off.markers.len + 2
-	assert cheap_as_before, '(d) a one-thread program whose collections are cheap woke the pool: ${cheap.one_marker} of ${cheap.markers.len} collections on one marker shipped against ${cheap_off.one_marker} of ${cheap_off.markers.len} with VGC_ONE_HOT_POOL=0'
+	assert cheap_as_before, '(d) a one-thread program whose collections are cheap kept the pool: ${cheap.pooled} of ${cheap.past} collections past the ramp on two or more markers shipped against ${cheap_off.pooled} of ${cheap_off.past} with VGC_ONE_HOT_POOL=0'
 	lo := if on.cycles < off.cycles { on.cycles } else { off.cycles }
 	hi := if on.cycles < off.cycles { off.cycles } else { on.cycles }
 	assert f64(hi) <= f64(lo) * 1.02 + 2, '(c) the pool moved the pacing: ${on.cycles} collections shipped against ${off.cycles} with VGC_ONE_HOT_POOL=0'
