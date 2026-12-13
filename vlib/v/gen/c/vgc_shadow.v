@@ -585,10 +585,12 @@ fn (mut g Gen) vgc_ss_escapes(body string, params []string) string {
 		for i < line.len && (line[i] == `\t` || line[i] == ` `) {
 			i++
 		}
-		if i == 0 {
-			out << line
-			continue
-		}
+		// cx-core-code#434: a declaration at column 0 is read as well — an `if` /
+		// `match` expression's branch writes its unwrap temp (`_result_T _tN = f();`)
+		// with no indent, and that temp, left without its escape, was cut by SROA
+		// with the element pointer at an unaligned stack offset (sp+0x7c7) that the
+		// aligned-only stack scan never read. The type and touched checks below
+		// decide, as for an indented line.
 		te := vgc_ss_ident_end(line, i)
 		if te == i || te >= line.len || line[te] != ` ` {
 			out << line
