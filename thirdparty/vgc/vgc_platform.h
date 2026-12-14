@@ -1356,6 +1356,15 @@ static inline uint64_t vgc_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 #endif
+// https://github.com/cx-home/v/issues/125 V1 (VGC_GCTRACE=2): a cycle's data-scan bytes, the pages
+// asked of mincore, its calls and the time in vgc_touched_ranges; reset by the trace each cycle
+static uint64_t vgc_dsc[24]; // bytes, asked, calls, ns, range ns, scan ns, segs, gaps, stop: wait, sweep_finish, locks, suspend ns, want, suspends, gated entries, region calls
+static inline void vgc_dsc_add(uint64_t b) { __atomic_fetch_add(&vgc_dsc[0], b, __ATOMIC_RELAXED); }
+static inline void vgc_dsc_addk(int k, uint64_t b) { __atomic_fetch_add(&vgc_dsc[k < 24 ? k : 0], b, __ATOMIC_RELAXED); }
+static inline uint64_t vgc_dsc_get(int k) { return __atomic_load_n(&vgc_dsc[k < 24 ? k : 0], __ATOMIC_RELAXED); }
+static inline void vgc_dsc_reset(void) { for (int k = 0; k < 24; k++) __atomic_store_n(&vgc_dsc[k], 0, __ATOMIC_RELAXED); }
+static inline void vgc_dsc_spin_note(void) { __atomic_fetch_add(&vgc_dsc[16], 1, __ATOMIC_RELAXED); }
+static inline void vgc_dsc_time_note(int k, uint64_t ns) { __atomic_fetch_add(&vgc_dsc[k < 24 ? k : 0], ns, __ATOMIC_RELAXED); }
 
 // cx-home/v#42: the calling thread's CPU time, the pacer's measure of what a
 // collection cost. Wall time counts the cycles a busy box keeps the collector
@@ -2698,7 +2707,9 @@ static inline int vgc_thread_regs(int idx, uintptr_t* sp_out, uintptr_t* regs, i
       // target is observed off-CPU it cannot be dispatched again until resume.
       // Unbounded for a live thread (never scan a maybe-running mutator), loud
       // if abnormally long; a port that dies mid-settle is a gone thread.
+      const uint64_t vgc_st0 = vgc_now_ns(); // https://github.com/cx-home/v/issues/125 V1 diagnostic
       for (uint64_t spins = 1;; spins++) {
+          vgc_dsc_spin_note();
           struct thread_basic_info info;
           mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
           kern_return_t kr = thread_info((thread_act_t)t, THREAD_BASIC_INFO, (thread_info_t)&info, &cnt);
@@ -2715,6 +2726,8 @@ static inline int vgc_thread_regs(int idx, uintptr_t* sp_out, uintptr_t* regs, i
       }
       int c = 0;
       uintptr_t sp = 0;
+      const uint64_t vgc_st1 = vgc_now_ns();
+      vgc_dsc_time_note(17, vgc_st1 - vgc_st0);
     #if defined(__arm64__) || defined(__aarch64__)
       arm_thread_state64_t st;
       mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
@@ -4114,13 +4127,6 @@ static int vgc_tc_nwindows;
 // taking one new window wrote two bases into it, and a slice then read another
 // window's page bits as its own: untouched .bss pages faulted in).
 static volatile uint32_t vgc_tc_lock;
-// https://github.com/cx-home/v/issues/125 V1 (VGC_GCTRACE=2): a cycle's data-scan bytes, the pages
-// asked of mincore, its calls and the time in vgc_touched_ranges; reset by the trace each cycle
-static uint64_t vgc_dsc[16]; // bytes, asked, calls, ns, range ns, scan ns, segs, gaps, stop: wait, sweep_finish, locks, suspend ns, want, suspends, gated entries, region calls
-static inline void vgc_dsc_add(uint64_t b) { __atomic_fetch_add(&vgc_dsc[0], b, __ATOMIC_RELAXED); }
-static inline void vgc_dsc_addk(int k, uint64_t b) { __atomic_fetch_add(&vgc_dsc[k & 15], b, __ATOMIC_RELAXED); }
-static inline uint64_t vgc_dsc_get(int k) { return __atomic_load_n(&vgc_dsc[k & 15], __ATOMIC_RELAXED); }
-static inline void vgc_dsc_reset(void) { for (int k = 0; k < 16; k++) __atomic_store_n(&vgc_dsc[k], 0, __ATOMIC_RELAXED); }
 static inline int vgc_static_tables(uintptr_t* los, uintptr_t* his) {
     // cx-home/v#69: the address maps and the chunk card tables are mapped
     // (vgc_addr_tables_init), outside the data segments; their pointers are left out
