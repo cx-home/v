@@ -240,6 +240,29 @@ fn test_under_the_poison_strict_zero_keeps_the_exit_code() {
 	assert !r.output.contains(' verdict real: '), r.output
 }
 
+// JUDGE-129 (3), the hole: exit 86 fails a test only when the test reads its
+// child's exit code as a failure; a test that expects its child to fail takes
+// 86 as the failure it wanted. ua/poison_run.sh is the step that runs a suite
+// under the poison: it also fails on any use line in the audit log, so a real
+// hit fails the suite even when the child's 86 was swallowed.
+fn test_the_poison_step_fails_on_a_use_whose_exit_code_was_swallowed() {
+	exe := build()
+	step := os.join_path(@DIR, 'ua', 'poison_run.sh')
+	log := os.join_path(os.vtmp_dir(), 'vgc_ua_step_${os.getpid()}.log')
+	defer {
+		os.rm(exe) or {}
+		os.rm(log) or {}
+	}
+	// the child exits 86; `|| true` stands for a test that expected it to fail
+	r := os.execute('VGC_CM=0 MODE=real OFF=3 bash ${os.quoted_path(step)} ${os.quoted_path(log)} sh -c ${os.quoted_path(os.quoted_path(exe) + ' || true')}')
+	assert r.exit_code == 86, r.output
+	assert r.output.contains('poison_run: rc=0 verdict_real=1 '), r.output
+	// a clean run of the same program passes the step with its counts
+	ok := os.execute('VGC_CM=0 MODE=stale OFF=3 bash ${os.quoted_path(step)} ${os.quoted_path(log)} ${os.quoted_path(exe)}')
+	assert ok.exit_code == 0, ok.output
+	assert ok.output.contains('poison_run: rc=0 verdict_real=0 wit_write=0 wit_free=0 '), ok.output
+}
+
 // ... and a free of a poisoned object is a use too (the program held it).
 fn test_under_the_poison_a_free_of_an_unaligned_only_object_is_real() {
 	exe := build()
