@@ -38,6 +38,7 @@ __global vgc_stat_mach_suspends = u64(0)
 // mach-o data segments x 2 images, or the writable ELF PT_LOADs of both.
 __global vgc_seg_lo = [8]usize{}
 __global vgc_seg_hi = [8]usize{}
+__global vgc_stw_plan_ns = u64(0)
 __global vgc_nseg = int(0)
 
 // cx #973: derive + cache the data-segment root ranges. Called from vgc_init
@@ -48,6 +49,7 @@ __global vgc_nseg = int(0)
 fn vgc_cache_data_segments() {
 	vgc_nseg = C.vgc_data_segments(&vgc_seg_lo[0], &vgc_seg_hi[0], 8)
 	vgc_nnoscan = C.vgc_noscan_ranges(&vgc_noscan_lo[0], &vgc_noscan_hi[0], 2)
+	C.vgc_tc_init() // https://github.com/cx-home/v/issues/125 V1: VGC_TC_GATE, read before any second thread
 }
 
 // cx-home/cx-core-code#278: the vnoscan section — the storage cgen gives every
@@ -349,6 +351,7 @@ fn vgc_gc_start() {
 	// resume loop. cx-home/v#28: every suspend is two passes — request for all,
 	// then settle (ack) for all — so N parked stragglers cost one scheduling
 	// latency per cycle, not N.
+	vgc_stw_plan_ns = C.vgc_now_ns() - vgc_gc_t0 // https://github.com/cx-home/v/issues/125 V1
 	vgc_stw_stop(self_idx)
 
 	// Clear mark bits on all spans (prepare for new cycle); a minor cycle keeps
@@ -809,6 +812,8 @@ fn vgc_stw_stop(self_idx int) {
 		// wait short (just long enough for allocating threads to hit their next poll) so the
 		// per-GC cost stays negligible. (20M spun ~tens of ms EVERY GC because an idle
 		// listener thread never parks -> ~1.8x single-reactor slowdown; 200k is ~100x less.)
+		sw0 := C.vgc_now_ns() // https://github.com/cx-home/v/issues/125 V1 diagnostic: the stop's parts
+		C.vgc_dsc_addk(12, u64(want))
 		$if vgc_wait_full ? {
 			// #145 DIAGNOSTIC DISCRIMINATOR (quiescence wait): give EVERY running
 			// mutator unbounded time to self-park (self-spill) instead of being
@@ -882,8 +887,12 @@ fn vgc_stw_stop(self_idx int) {
 		}
 		// Now safe to take allocator locks (parkers hold none at the poll site) + finish
 		// any lazy sweep from the previous cycle.
+		sw1 := C.vgc_now_ns()
+		C.vgc_dsc_addk(8, sw1 - sw0)
 		C.vgc_mutex_lock(&vgc_heap.free_spans_lock)
 		vgc_sweep_finish()
+		sw2 := C.vgc_now_ns()
+		C.vgc_dsc_addk(9, sw2 - sw1)
 		C.vgc_mutex_lock(&vgc_heap.lock)
 		for i in 0 .. 136 {
 			C.vgc_mutex_lock(&vgc_heap.central[i].lock)
@@ -903,6 +912,9 @@ fn vgc_stw_stop(self_idx int) {
 		// remove/add hold ONLY this lock, never allocate, never poll, so no
 		// frozen holder exists (acquired before any suspension, like the rest).
 		C.vgc_mutex_lock(&vgc_spawn_root_lock)
+		sw3 := C.vgc_now_ns()
+		C.vgc_dsc_addk(10, sw3 - sw2)
+		susp0 := vgc_stat_mach_suspends
 		// Mach-suspend only stragglers (registered, not self, not self-parked). Allocator
 		// locks are held first, so a straggler cannot be frozen holding one.
 		// Pass 1 (v#28): decide, and REQUEST every suspend (no ack waited here).
@@ -960,6 +972,8 @@ fn vgc_stw_stop(self_idx int) {
 			}
 		}
 		vgc_wait_cpu_end(wcpu2)
+		C.vgc_dsc_addk(11, C.vgc_now_ns() - sw3)
+		C.vgc_dsc_addk(13, u64(vgc_stat_mach_suspends - susp0))
 	} $else {
 		C.vgc_atomic_store_u32(&vgc_heap.gc_stop_flag, 0) // OS-suspend, not cooperative
 
@@ -3942,6 +3956,7 @@ fn vgc_gc_start_concurrent() {
 	C.vgc_trace(5, self_idx, u64(vgc_heap.gc_cycle), u64(vgc_heap.ncaches)) // GC_BEG
 
 	// ===== STOP 1: the snapshot of the roots =====
+	vgc_stw_plan_ns = C.vgc_now_ns() - vgc_gc_t0 // https://github.com/cx-home/v/issues/125 V1: the stw phase's plan / stop split (a duration: a scanned global)
 	vgc_stw_stop(self_idx)
 	vgc_ph[0] = C.vgc_now_ns()
 	vgc_phi[0] = vgc_instr_now()
@@ -4434,6 +4449,49 @@ fn vgc_gctrace_emit() {
 			}
 		}
 	}
+	// https://github.com/cx-home/v/issues/125 V1: the fixed cost's parts — the cycle's last trace line
+	// (after its cm line: vgc_cm_born_test pairs a cm line with the marked= line at most 8 lines above it)
+	if vgc_gctrace >= 2 {
+		C.vgc__ws(c'[gc ')
+		C.vgc__wdec(u64(vgc_heap.gc_cycle))
+		C.vgc__ws(c'] fixed plan=')
+		C.vgc__wdec(vgc_stw_plan_ns / 1000)
+		C.vgc__ws(c' stop=')
+		C.vgc__wdec(vgc_ph_us(vgc_gc_t0 + vgc_stw_plan_ns, vgc_ph[0]))
+		C.vgc__ws(c'us ncaches=')
+		C.vgc__wdec(u64(vgc_heap.ncaches))
+		C.vgc__ws(c' rootsn=')
+		C.vgc__wdec(u64(vgc_roots_par_n))
+		C.vgc__ws(c' dscan=')
+		C.vgc__wdec(C.vgc_dsc_get(0) / 1024)
+		C.vgc__ws(c'KB asked=')
+		C.vgc__wdec(C.vgc_dsc_get(1))
+		C.vgc__ws(c' calls=')
+		C.vgc__wdec(C.vgc_dsc_get(2))
+		C.vgc__ws(c' | stop wait=')
+		C.vgc__wdec(C.vgc_dsc_get(8) / 1000)
+		C.vgc__ws(c' sfin=')
+		C.vgc__wdec(C.vgc_dsc_get(9) / 1000)
+		C.vgc__ws(c' locks=')
+		C.vgc__wdec(C.vgc_dsc_get(10) / 1000)
+		C.vgc__ws(c' susp=')
+		C.vgc__wdec(C.vgc_dsc_get(11) / 1000)
+		C.vgc__ws(c'us want=')
+		C.vgc__wdec(C.vgc_dsc_get(12))
+		C.vgc__ws(c' suspends=')
+		C.vgc__wdec(C.vgc_dsc_get(13))
+		C.vgc__ws(c' settle_polls=')
+		C.vgc__wdec(C.vgc_dsc_get(16))
+		C.vgc__ws(c' settle_wait=')
+		C.vgc__wdec(C.vgc_dsc_get(17) / 1000)
+		C.vgc__ws(c'us')
+		C.vgc__ws(c' | gated=')
+		C.vgc__wdec(C.vgc_dsc_get(14))
+		C.vgc__ws(c' regq=')
+		C.vgc__wdec(C.vgc_dsc_get(15))
+		C.vgc__ws(c'\n')
+		C.vgc_dsc_reset()
+	}
 }
 
 // Scan the roots of every suspended mutator: refresh its stack range from its
@@ -4843,6 +4901,32 @@ fn vgc_roots_plan() int {
 	if n <= 1 || vgc_mark_pool_n == 0 || vgc_watch_addr != 0 || !vgc_roots_par {
 		return 1
 	}
+	// https://github.com/cx-home/v/issues/125 V1: a small stop's roots stay on the collector. With few
+	// threads and a small touched data segment the pool's two dispatches cost more than they split:
+	// on the store journal-append row (one allocating thread and a fold worker, 125 KB of touched
+	// data, the hot rule's four markers) the data phase read 28 us a collection on the pool and 20 on
+	// the collector, the stacks 11 and 7 (VGC_ROOTS_PAR=0 on the same binary). The http server of
+	// cx-home/v#56 (27 threads, 1.58 MB) keeps the pool.
+	if vgc_data_scan_last <= vgc_roots_small_data && vgc_live_threads() <= vgc_roots_small_threads {
+		return 1
+	}
+	return n
+}
+
+// the bytes the last root scan read in the data segments (vgc_mark_roots) and the bounds of a small
+// stop (vgc_roots_plan)
+__global vgc_data_scan_last = u64(0)
+const vgc_roots_small_data = u64(512 * 1024)
+const vgc_roots_small_threads = 4
+
+fn vgc_live_threads() int {
+	mut n := 0
+	for i in 0 .. vgc_heap.ncaches {
+		c := unsafe { vgc_cache(i) }
+		if c.registered && !c.finished {
+			n++
+		}
+	}
 	return n
 }
 
@@ -4886,6 +4970,10 @@ fn vgc_mark_roots() {
 	if vgc_nseg == 0 {
 		vgc_cache_data_segments()
 	}
+	// https://github.com/cx-home/v/issues/125 V1: a new root scan for the untouched-page gate
+	// (vgc_tc_entry_for, vgc_platform.h): its entries' sums are read once a scan
+	C.vgc_tc_cycle()
+	data_b0 := C.vgc_dsc_get(0)
 	nseg := vgc_nseg
 	$if vgc_rootdiag ? {
 		vgc_rd_begin_cycle()
@@ -4924,6 +5012,7 @@ fn vgc_mark_roots() {
 			}
 		}
 	}
+	vgc_data_scan_last = C.vgc_dsc_get(0) - data_b0
 	// The per-thread cache slots, to the high-water mark only (cx-home/v#27): the
 	// tiny cursor and the in-flight mcache spans are load-bearing roots during
 	// thread create/exit churn (see above); the slots live in vgc_os_alloc'd
@@ -4939,7 +5028,7 @@ fn vgc_mark_roots() {
 		}
 		n := if left < vgc_cache_chunk_slots { left } else { vgc_cache_chunk_slots }
 		base := usize(C.vgc_cache_chunk(ci))
-		vgc_scan_range(base, base + usize(n) * usize(sizeof(VGC_Cache)), 0)
+		vgc_scan_data_words(base, base + usize(n) * usize(sizeof(VGC_Cache)), 0)
 		left -= n
 	}
 	// The suspend records are NOT scanned as a range (cx-home/cx-platform-store#74):
@@ -5178,6 +5267,13 @@ fn vgc_scan_data_range(lo usize, hi usize, worker int) {
 // zeroed page in, so the scan kept the whole data segment resident and spent
 // about half its time on zero pages. Off darwin (or on any mincore failure)
 // the range is scanned whole, as before.
+fn C.vgc_dsc_add(b u64)
+fn C.vgc_tc_cycle()
+fn C.vgc_tc_init()
+fn C.vgc_dsc_get(k int) u64
+fn C.vgc_dsc_reset()
+fn C.vgc_dsc_addk(k int, b u64)
+
 fn vgc_scan_touched(lo usize, hi usize, w int) {
 	mut los := [usize(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 		0, 0, 0, 0, 0, 0, 0, 0]!
@@ -5185,9 +5281,37 @@ fn vgc_scan_touched(lo usize, hi usize, w int) {
 		0, 0, 0, 0, 0, 0, 0, 0]!
 	n := C.vgc_touched_ranges(lo, hi, &los[0], &his[0], 32)
 	for k in 0 .. n {
-		vgc_scan_range(los[k], his[k], w)
+		vgc_scan_data_words(los[k], his[k], w)
+		C.vgc_dsc_add(u64(his[k] - los[k]))
 	}
 }
+
+// https://github.com/cx-home/v/issues/125 V1: vgc_scan_data_words scans a root range (the data
+// segments' touched pages, the per-thread cache records) as vgc_scan_range does, but reads the words
+// in C (vgc_word_candidates, vgc_platform.h): eight aligned words a pass, one unsigned compare each
+// against the arenas' bounds and the closure range — vgc_shade's own first two tests — and only the
+// words that pass are shaded. On the store journal-append row the touched data was 125 KB of mostly
+// small integers and addresses outside the heap: shading every non-zero word cost 14 us a collection.
+// The mark's object scans keep vgc_scan_range.
+fn vgc_scan_data_words(lo usize, hi usize, w int) {
+	$if vgc_rootdiag ? {
+		vgc_scan_range(lo, hi, w)
+		return
+	}
+	mut hits := [64]usize{}
+	mut addr := (lo + sizeof(usize) - 1) & ~(usize(sizeof(usize)) - 1)
+	for addr + sizeof(usize) <= hi {
+		mut next := hi
+		n := C.vgc_word_candidates(addr, hi, vgc_arena_lo, vgc_arena_hi, vgc_closure_lo, vgc_closure_lo +
+			vgc_closure_len, &hits[0], 64, &next)
+		for k in 0 .. n {
+			vgc_shade(C.vgc_load_word(hits[k]), w)
+		}
+		addr = next
+	}
+}
+
+fn C.vgc_word_candidates(a usize, hi usize, alo usize, ahi usize, blo usize, bhi usize, out &usize, cap int, next &usize) int
 
 // Scan a memory range conservatively, looking for pointers into the GC heap.
 // Each word-aligned value that looks like a heap pointer is treated as a root
