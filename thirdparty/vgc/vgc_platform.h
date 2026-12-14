@@ -4223,12 +4223,18 @@ static uint64_t vgc_tc_epoch = 1; // a root scan's number (vgc_tc_cycle)
 static uint64_t vgc_tc_asked_total; // the pages asked about since exec (vgc_data_touched_test)
 static inline uint64_t vgc_tc_asked_pages(void) { return vgc_tc_asked_total; }
 static inline void vgc_tc_cycle(void) { vgc_tc_epoch++; }
+static int vgc_tc_gate_on = 1; // VGC_TC_GATE=0: every unseen page is asked about on every scan, as before
+static inline void vgc_tc_init(void) {
+    const char* e = getenv("VGC_TC_GATE");
+    if (e != 0 && e[0] == '0') vgc_tc_gate_on = 0;
+}
 // the gate's entry for page address a, its skip decided once a scan (under vgc_tc_lock); 0 = ask
 static inline vgc_tc_entry* vgc_tc_entry_for(uintptr_t a) {
     vgc_tc_entry* e = 0;
     for (int i = 0; i < vgc_tc_nentries; i++) {
         if (a >= vgc_tc_entries[i].lo && a < vgc_tc_entries[i].hi) { e = &vgc_tc_entries[i]; break; }
     }
+    if (!vgc_tc_gate_on) return 0;
     if (e && e->epoch == vgc_tc_epoch) return e;
     mach_vm_address_t ra = (mach_vm_address_t)a;
     mach_vm_size_t rs = 0;
@@ -4264,6 +4270,7 @@ static inline vgc_tc_entry* vgc_tc_entry_for(uintptr_t a) {
 }
 #else
 static inline void vgc_tc_cycle(void) {}
+static inline void vgc_tc_init(void) {}
 static inline uint64_t vgc_tc_asked_pages(void) { return 0; }
 #endif
 #if defined(__APPLE__) && defined(MINCORE_PAGED_OUT)

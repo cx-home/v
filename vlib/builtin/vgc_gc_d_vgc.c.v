@@ -49,6 +49,7 @@ __global vgc_nseg = int(0)
 fn vgc_cache_data_segments() {
 	vgc_nseg = C.vgc_data_segments(&vgc_seg_lo[0], &vgc_seg_hi[0], 8)
 	vgc_nnoscan = C.vgc_noscan_ranges(&vgc_noscan_lo[0], &vgc_noscan_hi[0], 2)
+	C.vgc_tc_init() // https://github.com/cx-home/v/issues/125 V1: VGC_TC_GATE, read before any second thread
 }
 
 // cx-home/cx-core-code#278: the vnoscan section — the storage cgen gives every
@@ -4731,6 +4732,7 @@ fn vgc_scan_data_range(lo usize, hi usize, worker int) {
 // the range is scanned whole, as before.
 fn C.vgc_dsc_add(b u64)
 fn C.vgc_tc_cycle()
+fn C.vgc_tc_init()
 fn C.vgc_dsc_get(k int) u64
 fn C.vgc_dsc_reset()
 fn C.vgc_dsc_addk(k int, b u64)
