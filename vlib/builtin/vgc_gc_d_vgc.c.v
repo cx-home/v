@@ -4895,18 +4895,19 @@ fn vgc_asan_follow(idx int, val usize, w int, depth int) bool {
 // check at every full cycle, a promotion's exclusion, the young regime's
 // note), which on a deep stack cost more than the root scan itself (16,000
 // levels of a cx recursion: 8.35 M words, 198 M instructions for the scan and
-// 264 M for the second walk). Those steps act only on a word inside the
-// arena bounds, and a deep stack holds few distinct ones (81 there), so the
-// root scan logs each such word once and the steps read the log.
+// 264 M for the second walk). Those steps act only on a word that names a
+// slot of a span in use, and a deep stack holds few distinct ones (81
+// there), so the root scan logs each such word once and the steps read the
+// log.
 //   - one log a root-scan marker slot (the stack scan runs on several
-//     markers, vgc_roots_stacks_slice); a 1,024-entry direct-mapped table of
-//     the values last seen drops repeats (a repeat that slips through is
-//     harmless: the steps are idempotent a word);
+//     markers, vgc_roots_stacks_slice); a 1,024-entry table of the values
+//     last seen, two a bucket, drops repeats (a repeat that slips through
+//     is harmless: the steps are idempotent a word);
 //   - vgc_mark_roots empties the logs before it scans the stacks and marks
 //     them ready after; a stop's end, and a concurrent cycle's first stop,
 //     mark them not ready, so a step only ever reads the log its own stop's
 //     root scan built over the ranges the step itself would walk;
-//   - a slot whose stacks hold more distinct arena words than the log
+//   - a slot whose stacks hold more distinct such words than the log
 //     (vgc_srl_cap) overflows, and the steps walk the stacks as before; so do
 //     the builds whose stack scan is not the aligned-word scan (rootdiag, the
 //     unaligned audit, the byte scan).
@@ -4917,10 +4918,11 @@ const vgc_srl_cap = u32(16384)
 
 struct VGC_StackRefLog {
 mut:
-	tab   &usize = unsafe { nil } // the values last logged, by hash
+	tab   &usize = unsafe { nil } // the values last seen, two a bucket
 	words &usize = unsafe { nil }
 	n     u32
 	over  bool
+	dirty bool // the table was written since it was last cleared
 }
 
 __global vgc_srl = [vgc_max_markers]VGC_StackRefLog{}
@@ -4965,33 +4967,38 @@ pub fn vgc_stack_refs_missed() u64 {
 }
 
 // vgc_srl_begin (STW, vgc_mark_roots before the stacks): empties the logs of
-// the n slots this scan uses; a slot whose buffers the OS refuses overflows.
+// the n slots this scan uses. A slot's buffers are taken at its first logged
+// word (vgc_srl_slot_init), and its table is cleared only if the last scan
+// wrote it, so a slot that logs nothing costs nothing.
 fn vgc_srl_begin(n int) {
 	vgc_srl_ready = false
 	vgc_srl_slots = n
 	for w in 0 .. n {
 		mut l := unsafe { &vgc_srl[w] }
-		if l.tab == unsafe { nil } {
-			t := C.vgc_os_alloc(usize(vgc_srl_tab_n) * sizeof(usize))
-			b := C.vgc_os_alloc(usize(vgc_srl_cap) * sizeof(usize))
-			if t == unsafe { nil } || b == unsafe { nil } {
-				if t != unsafe { nil } {
-					C.vgc_os_free(t, usize(vgc_srl_tab_n) * sizeof(usize))
-				}
-				if b != unsafe { nil } {
-					C.vgc_os_free(b, usize(vgc_srl_cap) * sizeof(usize))
-				}
-				l.n = 0
-				l.over = true
-				continue
-			}
-			l.tab = unsafe { &usize(t) }
-			l.words = unsafe { &usize(b) }
+		if l.dirty {
+			unsafe { C.memset(l.tab, 0, usize(vgc_srl_tab_n) * sizeof(usize)) }
+			l.dirty = false
 		}
-		unsafe { C.memset(l.tab, 0, usize(vgc_srl_tab_n) * sizeof(usize)) }
 		l.n = 0
 		l.over = false
 	}
+}
+
+// vgc_srl_slot_init: the slot's table and log, one region from the OS (not
+// scanned as a root: the words in it are stale after the stop). False when
+// the OS refuses: the slot overflows and the steps walk the stacks.
+@[noinline]
+fn vgc_srl_slot_init(w int) bool {
+	mut l := unsafe { &vgc_srl[w] }
+	tb := usize(vgc_srl_tab_n) * sizeof(usize)
+	m := C.vgc_os_alloc(tb + usize(vgc_srl_cap) * sizeof(usize))
+	if m == unsafe { nil } {
+		l.over = true
+		return false
+	}
+	l.tab = unsafe { &usize(m) }
+	l.words = unsafe { &usize(voidptr(usize(m) + tb)) }
+	return true
 }
 
 // vgc_srl_usable: the steps may read the logs (the last root scan of this stop
@@ -5009,7 +5016,10 @@ fn vgc_srl_usable() bool {
 }
 
 // vgc_scan_stack_words is vgc_scan_range for a thread's stack range under the
-// aligned-word scan, and logs each word inside the arena bounds once (above).
+// aligned-word scan, and logs each word that names a slot of a span in use
+// once (above). A word outside the arena bounds and the closure range is
+// dropped here, as vgc_shade's first two tests would drop it, without the
+// call: on a deep cx stack that is five words in six of the non-zero ones.
 fn vgc_scan_stack_words(lo usize, hi usize, w int) {
 	$if vgc_rootdiag ? {
 		vgc_scan_range(lo, hi, w)
@@ -5017,29 +5027,42 @@ fn vgc_scan_stack_words(lo usize, hi usize, w int) {
 	}
 	mut l := unsafe { &vgc_srl[w] }
 	if w >= vgc_srl_slots || l.over {
-		if w < vgc_max_markers {
-			l.over = true
-		}
+		l.over = true
 		vgc_scan_range(lo, hi, w)
 		return
 	}
 	alo := vgc_arena_lo
 	alen := vgc_arena_hi - vgc_arena_lo
+	clo := vgc_closure_lo
+	clen := vgc_closure_len
 	mut n := l.n
 	mut addr := (lo + sizeof(usize) - 1) & ~(usize(sizeof(usize)) - 1)
 	for addr + sizeof(usize) <= hi {
 		val := C.vgc_load_word(addr)
-		if val != 0 {
-			if val - alo < alen {
-				h := ((val >> 4) ^ (val >> 14)) & usize(vgc_srl_tab_n - 1)
-				if unsafe { l.tab[h] } != val {
+		addr += sizeof(usize)
+		if val == 0 {
+			continue
+		}
+		if val - alo < alen {
+			if l.tab == unsafe { nil } && !l.over {
+				vgc_srl_slot_init(w)
+			}
+			if l.tab != unsafe { nil } {
+				// two entries a bucket: two values that alternate down the
+				// stack do not push each other out
+				h := (((val >> 4) ^ (val >> 14)) & usize(vgc_srl_tab_n / 2 - 1)) << 1
+				t0 := unsafe { l.tab[h] }
+				if t0 != val && unsafe { l.tab[h + 1] } != val {
 					unsafe {
+						l.tab[h + 1] = t0
 						l.tab[h] = val
 					}
-					// a word that names no slot of a span in use does nothing in
-					// any of the steps (each one's first test): not logged. The
-					// arena bounds can span a thread's stack, and then every
-					// saved frame pointer of a deep recursion is such a word.
+					l.dirty = true
+					// a word that names no slot of a span in use does nothing
+					// in any of the steps (each one's first test): not logged.
+					// The arena bounds can span a thread's stack, and then
+					// every saved frame pointer of a deep recursion is such a
+					// word.
 					sp := vgc_find_span(voidptr(val))
 					if sp == unsafe { nil } || !sp.in_use || sp.elem_size == 0 || val < sp.base {
 						// not logged
@@ -5054,8 +5077,9 @@ fn vgc_scan_stack_words(lo usize, hi usize, w int) {
 				}
 			}
 			vgc_shade(val, w)
+		} else if val - clo < clen {
+			vgc_shade(val, w)
 		}
-		addr += sizeof(usize)
 	}
 	l.n = n
 }
