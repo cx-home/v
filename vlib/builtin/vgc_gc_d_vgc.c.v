@@ -3321,6 +3321,45 @@ fn vgc_srl_flag_sum() u64 {
 // elem size), so the cycle's root scan and the verifier's are compared on
 // the one word: whether the cycle's scan presents it at all, and what state
 // turned it away.
+// -d vgc_cm_verify, https://github.com/cx-home/v/issues/132: a miss names what
+// the re-mark followed (vgc_bl_run). With the world still stopped, every root
+// word and every word of every object the cycle's own mark had marked is read
+// once more, and each one that names a missed object is an edge from (the roots
+// + the cycle's marked set) into the missed set. The pass marks nothing and
+// changes no count; VGC_VERIFY_FATAL=1 aborts after it. First, one line a
+// registered thread:
+//   0x194c  its cache index | flags << 8 | its stack range's size << 16; flags:
+//           1 cov_safe, 2 stopped, 4 parked at this stop (park_seq ==
+//           gc_stop_seq), 8 the collecting thread, 16 safe
+// then for each edge (the first 40 of a miss):
+//   0x1940  kind | flags << 8. kind: 1 a data-segment word, 2 a word of the
+//           thread caches, 3 a suspended thread's register, 4 a safe-region
+//           thread's register spill, 5 a word of a thread's stack range, 6 a
+//           pin, 7 a spawn root, 8 a word of a heap object the cycle marked (a
+//           heap parent). flags: kinds 3-5, the thread's as in 0x194c; kind 8,
+//           1 the parent's span permanent, 2 the parent's perm bit, 4 its span
+//           dirty, 8 its span born, and the parent's elem size from bit 16 of
+//           the value; kinds 1, 2, 6, 7: 0
+//   0x1941  kinds 3-5: the thread's cache index; 6 / 7: the pin's / the spawn
+//           root's index; 8: the parent object's address; 1, 2: 0
+//   0x1942  kind 5: the word's offset below stack_hi; 8: its offset in the
+//           parent; else 0
+//   0x1943  the missed object's address
+//   0x1944  the word's value
+//   0x1945  the missed object's span: 1 noscan, 2 permanent, 4 born, 8 dirty, 16
+//           swept this cycle (sweep_gen == gc_cycle), 32 large_born | elem size
+//           << 8
+//   0x1946 / 0x1947  kind 1: the address of a data word holding the value (up
+//           to four a segment) and vgc_heap's address: nm on the binary names
+//           the symbol at that offset from vgc_heap
+//   0x1948  kind 2: the cache index << 32 | the word's offset in the cache
+// and last 0x194a / 0x194b, the root and the heap edge totals. Both 0: no word
+// names a missed object any more, the word the re-mark followed changed after it
+// read it (vgc_mtr_defer did, 28 of 28 misses in four cx tests). A kind-8 edge
+// is a pointer a heap object the cycle marked holds and the cycle did not trace
+// (a store no barrier covered); a data word is an integer the scan should not
+// read. 0x194f: a span of more than 1088 objects (a side-table row) is not read
+// as a parent; the value is its object count.
 __global vgc_cmv_watch_lo = usize(0)
 __global vgc_cmv_watch_hi = usize(0)
 __global vgc_cmv_in_verify = u32(0)
@@ -3462,6 +3501,278 @@ fn vgc_survivor_rows_kb() u64 {
 	return total / 1024
 }
 
+// The verifier's blame pass (vgc_bl_run, notes 0x1940-0x194f: the doc above
+// vgc_cmv_watch_lo). vgc_bl_on turns vgc_shade into a reader (vgc_bl_hit): a
+// word naming a missed object is reported under the kind and the 0x1941 /
+// 0x1942 values (vgc_bl_a, vgc_bl_b) the pass set before the scan that presents
+// it. vgc_bl_side: the verifier's side table, the missed bits by allspans slot;
+// vgc_bl_root_edges / vgc_bl_heap_edges: 0x194a / 0x194b; vgc_bl_said: the edges
+// printed for this miss (at most 40); vgc_bl_self: the collecting thread's cache.
+__global vgc_bl_on = u32(0)
+__global vgc_bl_kind = u32(0)
+__global vgc_bl_a = u64(0)
+__global vgc_bl_b = u64(0)
+__global vgc_bl_side = usize(0)
+__global vgc_bl_root_edges = u64(0)
+__global vgc_bl_heap_edges = u64(0)
+__global vgc_bl_said = u64(0)
+__global vgc_bl_self = int(0)
+
+fn vgc_bl_hit(addr usize, span &VGC_Span) {
+	$if vgc_cm_verify ? {
+		if span == unsafe { nil } || !span.in_use || span.elem_size == 0
+			|| span.mark_bits == unsafe { nil } {
+			return
+		}
+		oi := u32((addr - span.base) / usize(span.elem_size))
+		if oi >= span.nelems || oi >= 1088 {
+			return
+		}
+		mb := unsafe { *(&u8(voidptr(vgc_bl_side + usize(span.slot) * 136 + usize(oi / 8)))) }
+		if (mb & (u8(1) << (oi % 8))) == 0 {
+			return
+		}
+		if vgc_bl_kind == 8 {
+			vgc_bl_heap_edges++
+		} else {
+			vgc_bl_root_edges++
+		}
+		if vgc_bl_said >= 40 {
+			return
+		}
+		vgc_bl_said++
+		mut fl := u64(0)
+		if vgc_bl_kind >= 3 && vgc_bl_kind <= 5 {
+			c := unsafe { vgc_cache(int(vgc_bl_a)) }
+			if c.cov_safe {
+				fl |= 1
+			}
+			if C.vgc_atomic_load_u32(&c.stopped) != 0 {
+				fl |= 2
+			}
+			if c.park_seq == C.vgc_atomic_load_u32(&vgc_heap.gc_stop_seq) {
+				fl |= 4
+			}
+			if int(vgc_bl_a) == vgc_bl_self {
+				fl |= 8
+			}
+			if C.vgc_atomic_load_u32(&c.safe) != 0 {
+				fl |= 16
+			}
+		} else if vgc_bl_kind == 8 {
+			ps := vgc_find_span(voidptr(usize(vgc_bl_a)))
+			if ps != unsafe { nil } {
+				poi := u32((usize(vgc_bl_a) - ps.base) / usize(ps.elem_size))
+				if ps.perm != 0 {
+					fl |= 1
+				}
+				if ps.perm_bits != unsafe { nil } && poi < ps.nelems
+					&& C.vgc_bitmap_get(ps.perm_bits, poi) != 0 {
+					fl |= 2
+				}
+				if ps.dirty != 0 {
+					fl |= 4
+				}
+				if ps.born != 0 {
+					fl |= 8
+				}
+				fl |= u64(ps.elem_size) << 8
+			}
+		}
+		mut tf := u64(0)
+		if span.noscan {
+			tf |= 1
+		}
+		if span.perm != 0 {
+			tf |= 2
+		}
+		if span.born != 0 {
+			tf |= 4
+		}
+		if span.dirty != 0 {
+			tf |= 8
+		}
+		if span.sweep_gen == u32(vgc_heap.gc_cycle) {
+			tf |= 16
+		}
+		if span.large_born {
+			tf |= 32
+		}
+		C.vgc_say(0x1940, u64(vgc_bl_kind) | fl << 8)
+		C.vgc_say(0x1941, vgc_bl_a)
+		C.vgc_say(0x1942, vgc_bl_b)
+		C.vgc_say(0x1943, u64(span.base + usize(oi) * usize(span.elem_size)))
+		C.vgc_say(0x1944, u64(addr))
+		C.vgc_say(0x1945, tf | u64(span.elem_size) << 8)
+		if vgc_bl_kind == 1 {
+			// which data word: its offset from vgc_heap (nm gives the symbol)
+			for k in 0 .. vgc_nseg {
+				mut a := (vgc_seg_lo[k] + 7) & ~usize(7)
+				mut said := 0
+				for a + 8 <= vgc_seg_hi[k] && said < 4 {
+					if C.vgc_load_word(a) == addr {
+						C.vgc_say(0x1946, u64(a))
+						C.vgc_say(0x1947, u64(usize(voidptr(&vgc_heap))))
+						said++
+					}
+					a += 8
+				}
+			}
+		} else if vgc_bl_kind == 2 {
+			mut left := vgc_heap.ncaches
+			mut ci0 := 0
+			for ci in 0 .. C.vgc_ncache_chunks() {
+				if left <= 0 {
+					break
+				}
+				n := if left < vgc_cache_chunk_slots { left } else { vgc_cache_chunk_slots }
+				base := usize(C.vgc_cache_chunk(ci))
+				mut a := base
+				for a + 8 <= base + usize(n) * usize(sizeof(VGC_Cache)) {
+					if C.vgc_load_word(a) == addr {
+						off := a - base
+						csz := usize(sizeof(VGC_Cache))
+						C.vgc_say(0x1948, u64(ci0 + int(off / csz)) << 32 | u64(off % csz))
+					}
+					a += 8
+				}
+				left -= n
+				ci0 += n
+			}
+		}
+	}
+}
+
+fn vgc_bl_run(self_idx int, side &u8, nsp int) {
+	$if vgc_cm_verify ? {
+		vgc_bl_side = usize(voidptr(side))
+		vgc_bl_root_edges = 0
+		vgc_bl_heap_edges = 0
+		vgc_bl_said = 0
+		vgc_bl_self = self_idx
+		saved_par := vgc_roots_par_n
+		saved_n := vgc_mark_nworkers_cur
+		vgc_roots_par_n = 1
+		vgc_mark_nworkers_cur = 1
+		// the threads as this stop holds them
+		for i in 0 .. vgc_heap.ncaches {
+			c := unsafe { vgc_cache(i) }
+			if !c.registered || c.finished {
+				continue
+			}
+			mut fl := u64(0)
+			if c.cov_safe {
+				fl |= 1
+			}
+			if C.vgc_atomic_load_u32(&c.stopped) != 0 {
+				fl |= 2
+			}
+			if c.park_seq == C.vgc_atomic_load_u32(&vgc_heap.gc_stop_seq) {
+				fl |= 4
+			}
+			if i == self_idx {
+				fl |= 8
+			}
+			if C.vgc_atomic_load_u32(&c.safe) != 0 {
+				fl |= 16
+			}
+			C.vgc_say(0x194c, u64(i) | fl << 8 | u64(c.stack_hi - c.stack_lo) << 16)
+		}
+		vgc_bl_on = 1
+		vgc_bl_b = 0
+		vgc_scan_suspended_roots(self_idx) // kinds 3 and 4
+		vgc_bl_kind = 1
+		vgc_bl_a = 0
+		for k in 0 .. vgc_nseg {
+			if vgc_seg_lo[k] > 0 && vgc_seg_hi[k] > vgc_seg_lo[k] {
+				vgc_scan_data_range(vgc_seg_lo[k], vgc_seg_hi[k], 0)
+			}
+		}
+		vgc_bl_kind = 2
+		mut left := vgc_heap.ncaches
+		for ci in 0 .. C.vgc_ncache_chunks() {
+			if left <= 0 {
+				break
+			}
+			n := if left < vgc_cache_chunk_slots { left } else { vgc_cache_chunk_slots }
+			base := usize(C.vgc_cache_chunk(ci))
+			vgc_scan_range(base, base + usize(n) * usize(sizeof(VGC_Cache)), 0)
+			left -= n
+		}
+		vgc_bl_kind = 5
+		for i in 0 .. vgc_heap.ncaches {
+			c := unsafe { vgc_cache(i) }
+			if !c.registered || c.finished {
+				continue
+			}
+			if c.stack_lo > 0 && c.stack_hi > c.stack_lo {
+				vgc_bl_a = u64(i)
+				mut a := (c.stack_lo + 7) & ~usize(7)
+				for a + 8 <= c.stack_hi {
+					val := C.vgc_load_word(a)
+					if val != 0 {
+						vgc_bl_b = u64(c.stack_hi - a)
+						vgc_shade(val, 0)
+					}
+					a += 8
+				}
+			}
+		}
+		vgc_bl_b = 0
+		vgc_bl_kind = 6
+		for k in 0 .. vgc_npins {
+			vgc_bl_a = u64(k)
+			vgc_shade(usize(unsafe { vgc_pins[k] }), 0)
+		}
+		vgc_bl_kind = 7
+		for i in 0 .. vgc_nspawn_roots {
+			// the root word itself: the words of the object it names are
+			// kind 8 when the cycle marked it, and missed objects otherwise
+			vgc_bl_a = u64(i)
+			vgc_shade(usize(unsafe { vgc_spawn_roots[i] }), 0)
+		}
+		vgc_bl_kind = 8
+		for i in 0 .. nsp {
+			span := unsafe { vgc_heap.allspans[i] }
+			if span == unsafe { nil } || !span.in_use || span.mark_bits == unsafe { nil }
+				|| span.alloc_bits == unsafe { nil } || span.noscan || span.elem_size == 0 {
+				continue
+			}
+			if span.nelems > 1088 {
+				C.vgc_say(0x194f, u64(span.nelems))
+				continue
+			}
+			for oi in 0 .. span.nelems {
+				if C.vgc_bitmap_get(span.mark_bits, oi) == 0
+					|| C.vgc_bitmap_get(span.alloc_bits, oi) == 0 {
+					continue
+				}
+				mb := unsafe { *(&u8(voidptr(usize(side) + usize(i) * 136 + usize(oi / 8)))) }
+				if (mb & (u8(1) << (oi % 8))) != 0 {
+					continue // a missed object: its own words are inside the missed set
+				}
+				obj := span.base + usize(oi) * usize(span.elem_size)
+				vgc_bl_a = u64(obj)
+				mut a := obj
+				for a + 8 <= obj + usize(span.elem_size) {
+					val := C.vgc_load_word(a)
+					if val != 0 {
+						vgc_bl_b = u64(a - obj)
+						vgc_shade(val, 0)
+					}
+					a += 8
+				}
+			}
+		}
+		vgc_bl_on = 0
+		vgc_bl_kind = 0
+		vgc_roots_par_n = saved_par
+		vgc_mark_nworkers_cur = saved_n
+		C.vgc_say(0x194a, vgc_bl_root_edges)
+		C.vgc_say(0x194b, vgc_bl_heap_edges)
+	}
+}
+
 fn vgc_cm_verify(self_idx int) {
 	$if vgc_cm_verify ? {
 		nsp := vgc_heap.nspans
@@ -3525,12 +3836,14 @@ fn vgc_cm_verify(self_idx int) {
 				// the union: what the concurrent mark marked stays marked
 				unsafe {
 					span.mark_bits[b] = full | old
+					*(&u8(voidptr(usize(side) + usize(i) * 136 + usize(b)))) = miss
 				}
 			}
 		}
 		if missed != 0 {
 			C.vgc_say(0x1910, missed)
 			vgc_cm_verify_missed += missed
+			vgc_bl_run(self_idx, side, nsp)
 			if vgc_verify_fatal {
 				C.abort() // cx-home/v#130: VGC_VERIFY_FATAL=1, a suite run reads a miss as a failed test
 			}
@@ -4095,6 +4408,10 @@ fn vgc_scan_suspended_roots(self_idx int) {
 			// see it (the enter frame died and the blocking call reused its
 			// addresses; that is exactly why the spill is off-stack).
 			if c.cov_safe {
+				$if vgc_cm_verify ? {
+					vgc_bl_kind = 4
+					vgc_bl_a = u64(i)
+				}
 				for k in 0 .. vgc_safe_spill_words {
 					vgc_shade(unsafe { vgc_cache(i).safe_regs[k] }, 0)
 					if C.vgc_asan_on() != 0 {
@@ -4111,6 +4428,10 @@ fn vgc_scan_suspended_roots(self_idx int) {
 		n := C.vgc_thread_regs(i, &sp, &regs[0], 95)
 		C.vgc_trace(8, i, u64(sp), u64(n)) // SCAN (sp + reg count actually captured)
 		if n > 0 && sp != 0 {
+			$if vgc_cm_verify ? {
+				vgc_bl_kind = 3
+				vgc_bl_a = u64(i)
+			}
 			vgc_refresh_stack_range_for_sp(i, sp) // [sp, stack_base]
 			for k in 0 .. n {
 				vgc_shade(regs[k], 0) // register-resident roots
@@ -5177,6 +5498,10 @@ fn vgc_shade(addr usize, w int) {
 	}
 	span := vgc_find_span(voidptr(addr))
 	$if vgc_cm_verify ? {
+		if vgc_bl_on != 0 {
+			vgc_bl_hit(addr, span)
+			return
+		}
 		if vgc_cmv_watch_hi != 0 && addr >= vgc_cmv_watch_lo && addr < vgc_cmv_watch_hi {
 			C.vgc_say(0x1915, u64(addr))
 			if span == unsafe { nil } {

@@ -10,10 +10,11 @@
 // and reads every record back after cycles. The teeth: built with
 // -d vgc_cm_nobarrier (the re-scan skipped) the same program reclaims live
 // records. The verifier build (-d vgc_cm_verify) re-marks every cycle from
-// zero and must count no miss.
+// zero and must count no miss; the teeth built with the verifier must name a
+// heap parent for its misses (https://github.com/cx-home/v/issues/132).
 //
-// Six process runs (T=4 under every VGC_CM, the verifier under VGC_CM=1, the
-// teeth, VGC_PERM=0): the FreeBSD CI VM (4 vCPU) runs the suite's walks-forced
+// Eight process runs (T=4 under every VGC_CM, the verifier under VGC_CM=1, the
+// teeth, the teeth under the verifier twice, VGC_PERM=0): the FreeBSD CI VM (4 vCPU) runs the suite's walks-forced
 // pass one test at a time, and ten runs of the fixture at a cycle per eighth
 // step ran that pass past the job's hour.
 //
@@ -75,6 +76,45 @@ fn test_without_the_rescan_the_records_are_reclaimed() {
 	}
 	r := os.execute('T=4 STEPS=20000 ${os.quoted_path(exe)}')
 	assert r.exit_code != 0 || !r.output.contains(' bad=0'), 'no teeth: ${r.output}'
+}
+
+// https://github.com/cx-home/v/issues/132: the verifier names what its re-mark
+// followed. The teeth build under -d vgc_cm_verify misses the records stored
+// into permanent objects (the re-scan skipped), and the pass that follows each
+// 0x1910 finds the edge: a word of a heap object the cycle marked — the
+// pre-marked permanent parent — a 0x1940 note of kind 8 (its low byte), and
+// the root / heap edge totals 0x194a / 0x194b, the heap total not 0. Under
+// VGC_VERIFY_FATAL=1 the run still aborts at the miss, after its edges.
+fn tag_vals(out string, tag string) []u64 {
+	mut vals := []u64{}
+	key := 'tag=0x${tag} v=0x'
+	for l in out.split_into_lines() {
+		if l.contains(key) {
+			vals << l.all_after(key).all_before(']').parse_uint(16, 64) or { 0 }
+		}
+	}
+	return vals
+}
+
+fn test_the_verifier_names_the_heap_parent_of_a_miss() {
+	exe := build('-d vgc_cm_nobarrier -d vgc_cm_verify')
+	defer {
+		os.rm(exe) or {}
+	}
+	r := os.execute('VGC_VERIFY_FATAL=0 VGC_CM=1 T=4 STEPS=20000 ${os.quoted_path(exe)}')
+	misses := tag_vals(r.output, '0000000000001910')
+	assert misses.len > 0, 'no miss, no teeth: ${r.output#[-2000..]}'
+	kinds := tag_vals(r.output, '0000000000001940').map(it & 0xff)
+	assert 8 in kinds, 'no heap-parent edge (kinds ${kinds}): ${r.output#[-2000..]}'
+	root_tot := tag_vals(r.output, '000000000000194a')
+	heap_tot := tag_vals(r.output, '000000000000194b')
+	assert root_tot.len == misses.len && heap_tot.len == misses.len, 'misses ${misses.len}, totals ${root_tot.len} / ${heap_tot.len}'
+	assert heap_tot.any(it > 0), 'heap edge totals ${heap_tot}'
+	println('blame: misses=${misses.len} kinds=${kinds.len} heap edges=${heap_tot}')
+	f := os.execute('VGC_VERIFY_FATAL=1 VGC_CM=1 T=4 STEPS=20000 ${os.quoted_path(exe)}')
+	assert f.exit_code != 0, 'a miss under VGC_VERIFY_FATAL=1 did not abort: ${f.output#[-2000..]}'
+	assert tag_vals(f.output, '0000000000001910').len == 1, f.output#[-2000..]
+	assert tag_vals(f.output, '000000000000194b').len == 1, f.output#[-2000..]
 }
 
 fn test_vgc_perm_0_turns_the_generation_off() {
