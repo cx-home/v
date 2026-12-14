@@ -39,5 +39,6 @@ static inline int vgc_dt_resident_in(void** tab, size_t slots) {
 #endif
 }
 static inline int vgc_dt_resident_pages(void) { return vgc_dt_resident_in(vgc_dt_big, VGC_DT_SLOTS); }
+static inline int vgc_dt_table_pages(void) { return (int)(VGC_DT_SLOTS * sizeof(void*) / (size_t)getpagesize()); }
 static inline int vgc_dt_huge_resident_pages(void) { return vgc_dt_resident_in(vgc_dt_huge, VGC_DT_HUGE_SLOTS); }
 #endif
