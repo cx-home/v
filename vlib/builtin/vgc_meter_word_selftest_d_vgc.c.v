@@ -17,6 +17,15 @@ module builtin
 // vgc_cmv_watch_lo is the verifier's watch, set at a miss to the missed span's
 // base, which is its first object's address. The three words now sit in
 // vgc_scan_data_range's own list.
+// vgc_perm_len is the permanent range's length, hi - lo, and vgc_wb_len the
+// barrier gate's copy of it. With permanent spans in a low arena and in the
+// high ones the length is itself a value inside the high arenas' addresses:
+// scanned, the two words kept whatever object lay there, and a deferred
+// promotion that widened the range between a cycle's root scan and the
+// verifier's made the verifier count that object as missed (0x1910, one edge
+// from a data word: cx's fused_stmt_scratch_test, 1 run in 8). Their
+// neighbours vgc_perm_lo, vgc_perm_hi and vgc_wb_lo were out of the scan
+// already (cx-home/v#15); the two lengths now are too.
 //
 // The check: a 4 MB noscan block is allocated in a frame of its own, its
 // address written into each probe word in turn (the value saved and restored),
@@ -34,6 +43,8 @@ module builtin
 //   3 = vgc_mtr_defer[1] naming the block kept it alive
 //   4 = vgc_mtr_defer[0] naming the block kept it alive
 //   5 = vgc_cmv_watch_lo naming the block kept it alive
+//   6 = vgc_perm_len naming the block kept it alive
+//   7 = vgc_wb_len naming the block kept it alive
 
 const vgc_meter_word_block = 4 * 1024 * 1024
 
@@ -44,6 +55,8 @@ fn vgc_meter_word_carve(which int) {
 		1 { vgc_mtr_defer[1] = u64(p) }
 		2 { vgc_mtr_defer[0] = u64(p) }
 		3 { vgc_cmv_watch_lo = usize(p) }
+		4 { vgc_perm_len = usize(p) }
+		5 { vgc_wb_len = usize(p) }
 		else {}
 	}
 }
@@ -66,10 +79,14 @@ pub fn vgc_meter_word_selftest() u32 {
 	d0 := vgc_mtr_defer[0]
 	d1 := vgc_mtr_defer[1]
 	wlo := vgc_cmv_watch_lo
+	plen := vgc_perm_len
+	wlen := vgc_wb_len
 	defer {
 		vgc_mtr_defer[0] = d0
 		vgc_mtr_defer[1] = d1
 		vgc_cmv_watch_lo = wlo
+		vgc_perm_len = plen
+		vgc_wb_len = wlen
 	}
 	half := u64(vgc_meter_word_block / 2)
 	if vgc_meter_word_live(0) >= half {
@@ -86,5 +103,20 @@ pub fn vgc_meter_word_selftest() u32 {
 	if vgc_meter_word_live(3) >= half {
 		return 5
 	}
+	vgc_cmv_watch_lo = wlo
+	// the two lengths: a stop's end stores the gate's length again
+	// (vgc_wb_set), from vgc_perm_len in the permanent regime — both are put
+	// back here and once more by the defer, and a last collection lets the
+	// stop write the gate's own value
+	if vgc_meter_word_live(4) >= half {
+		return 6
+	}
+	vgc_perm_len = plen
+	if vgc_meter_word_live(5) >= half {
+		return 7
+	}
+	vgc_perm_len = plen
+	vgc_wb_len = wlen
+	vgc_force_collect()
 	return 0
 }
