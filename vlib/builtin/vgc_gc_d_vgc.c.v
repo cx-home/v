@@ -1961,9 +1961,27 @@ fn vgc_scan_perm_obj(lo usize, hi usize, w int) bool {
 	mut young := false
 	start := (lo + sizeof(usize) - 1) & ~(usize(sizeof(usize)) - 1)
 	mut addr := start
+	// -d vgc_cm_verify: each word's value into the span's shadow, 1 for a word
+	// that names a young object (vgc_cmv_shadow_of doc; nil in other builds)
+	mut sh := &usize(unsafe { nil })
+	$if vgc_cm_verify ? {
+		if vgc_cmv_in_verify == 0 && vgc_bl_on == 0 {
+			hsp := vgc_find_span(voidptr(lo))
+			if hsp != unsafe { nil } && hi <= hsp.base + usize(hsp.npages) * vgc_page_size {
+				sh = vgc_cmv_shadow_of(hsp, start, true)
+			}
+		}
+	}
+	mut k := -1
 	for addr + sizeof(usize) <= hi {
 		mut val := C.vgc_load_word(addr)
 		addr += sizeof(usize)
+		k++
+		if sh != unsafe { nil } {
+			unsafe {
+				sh[k] = val
+			}
+		}
 		if val - vgc_closure_lo < vgc_closure_len {
 			// cx-home/v#105: a permanent object holding a closure holds its context
 			val = vgc_closure_ctx_of(val)
@@ -1988,6 +2006,11 @@ fn vgc_scan_perm_obj(lo usize, hi usize, w int) bool {
 			continue // a permanent object: black already
 		}
 		young = true
+		if sh != unsafe { nil } {
+			unsafe {
+				sh[k] = 1
+			}
+		}
 		vgc_shade(val, w)
 	}
 	return young
@@ -3321,6 +3344,10 @@ fn vgc_srl_flag_sum() u64 {
 // elem size), so the cycle's root scan and the verifier's are compared on
 // the one word: whether the cycle's scan presents it at all, and what state
 // turned it away.
+// -d vgc_cm_verify, https://github.com/cx-home/v/issues/132 (the second cause):
+// the re-mark does not follow a permanent object's word that is older than the
+// object it names (vgc_cmv_shadow_of doc, vgc_d_vgc.c.v); 0x191d: the number
+// of such words the re-mark left, when not 0.
 // -d vgc_cm_verify, https://github.com/cx-home/v/issues/132: a miss names what
 // the re-mark followed (vgc_bl_run). With the world still stopped, every root
 // word and every word of every object the cycle's own mark had marked is read
@@ -3363,6 +3390,13 @@ fn vgc_srl_flag_sum() u64 {
 __global vgc_cmv_watch_lo = usize(0)
 __global vgc_cmv_watch_hi = usize(0)
 __global vgc_cmv_in_verify = u32(0)
+// https://github.com/cx-home/v/issues/132 (the second cause): set while the
+// re-mark presents a permanent object's word that equals its shadow
+// (vgc_cmv_shadow_of doc) — vgc_shade then follows it only to a permanent
+// object; vgc_cmv_stale counts the words it left (note 0x191d at the re-mark's
+// end, when not 0).
+__global vgc_cmv_perm_only = u32(0)
+__global vgc_cmv_stale = u64(0)
 __global vgc_cmv_pinned = u32(0)
 
 // vgc_cm_verify_watch sets the watch to the whole span holding p (a test
@@ -3798,9 +3832,13 @@ fn vgc_cm_verify(self_idx int) {
 		saved_n := vgc_mark_nworkers_cur
 		vgc_mark_nworkers_cur = 1
 		vgc_cmv_in_verify = 1
+		vgc_cmv_stale = 0
 		vgc_cm_roots(self_idx)
 		vgc_drain_mark_work(0)
 		vgc_cmv_in_verify = 0
+		if vgc_cmv_stale != 0 {
+			C.vgc_say(0x191d, vgc_cmv_stale)
+		}
 		vgc_mark_nworkers_cur = saved_n
 		mut missed := u64(0)
 		for i in 0 .. nsp {
@@ -5557,6 +5595,17 @@ fn vgc_shade(addr usize, w int) {
 	if span.alloc_bits == unsafe { nil } || C.vgc_bitmap_get(span.alloc_bits, obj_idx) == 0 {
 		return
 	}
+	$if vgc_cm_verify ? {
+		// https://github.com/cx-home/v/issues/132: a permanent object's word,
+		// unchanged since a scan at which it named no young object, names an
+		// object outside the permanent generation — the word is older than the
+		// object (vgc_cmv_shadow_of doc): not followed
+		if vgc_cmv_perm_only != 0 && (span.perm == 0 || span.perm_bits == unsafe { nil }
+			|| C.vgc_bitmap_get(span.perm_bits, obj_idx) == 0) {
+			vgc_cmv_stale++
+			return
+		}
+	}
 	// Mark it (grey -> will be scanned). More than one marker this cycle: the
 	// bit is set atomically (cx-home/v#16).
 	if span.mark_bits != unsafe { nil } {
@@ -6946,6 +6995,38 @@ fn vgc_mark_scan_obj(obj_addr usize, w int) {
 					C.vgc_say(0x191c, u64(a - obj_addr))
 				}
 				a += sizeof(usize)
+			}
+		}
+	}
+	$if vgc_cm_verify ? {
+		// https://github.com/cx-home/v/issues/132: the re-mark (one marker) at a
+		// permanent object with a shadow — a word equal to its shadow is followed
+		// only to a permanent object (vgc_cmv_shadow_of doc)
+		if vgc_cmv_in_verify != 0 && span.perm != 0 && span.perm_bits != unsafe { nil }
+			&& span.elem_size != 0 && obj_addr >= span.base {
+			oi := u32((obj_addr - span.base) / usize(span.elem_size))
+			if oi < span.nelems && C.vgc_bitmap_get(span.perm_bits, oi) != 0 {
+				start := (obj_addr + sizeof(usize) - 1) & ~(usize(sizeof(usize)) - 1)
+				sh := vgc_cmv_shadow_of(span, start, false)
+				if sh != unsafe { nil } {
+					mut a := start
+					mut k := 0
+					for a + sizeof(usize) <= obj_addr + obj_size {
+						val := C.vgc_load_word(a)
+						if val != 0 {
+							if val == unsafe { sh[k] } {
+								vgc_cmv_perm_only = 1
+								vgc_shade(val, w)
+								vgc_cmv_perm_only = 0
+							} else {
+								vgc_shade(val, w)
+							}
+						}
+						a += sizeof(usize)
+						k++
+					}
+					return
+				}
 			}
 		}
 	}
