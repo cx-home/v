@@ -760,6 +760,9 @@ fn vgc_wait_cpu_end(t0 u64) {
 }
 
 fn vgc_stw_stop(self_idx int) {
+	$if vgc_cm_verify ? {
+		vgc_cmv_ds_stop++ // the stop's number (vgc_cmv_ds_on doc)
+	}
 	$if !vgc_legacy_stw ? {
 		// #63 COOPERATIVE STW (DEFAULT; -d vgc_legacy_stw reverts to legacy mach-suspend-all):
 		// request a cooperative stop; each RUNNING
@@ -3359,6 +3362,8 @@ fn vgc_srl_flag_sum() u64 {
 // object it names when the cycle had not marked that object
 // (vgc_cmv_shadow_of doc, vgc_d_vgc.c.v); 0x191d: the number of such words the
 // re-mark left, when not 0 — each would have been a miss before.
+// 0x191e: the data-segment words the re-mark left because the collector wrote
+// them after the cycle's root scan of the same stop (vgc_cmv_ds_on doc).
 // -d vgc_cm_verify, https://github.com/cx-home/v/issues/132: a miss names what
 // the re-mark followed (vgc_bl_run). With the world still stopped, every root
 // word and every word of every object the cycle's own mark had marked is read
@@ -3421,6 +3426,72 @@ __global vgc_cmv_side_n = u32(0)
 // is kept inverted so the probe's own word names nothing.
 __global vgc_cmv_ds_probe_at = usize(0)
 __global vgc_cmv_ds_probe_val = usize(0)
+// https://github.com/cx-home/v/issues/132 (the class of its first and third
+// causes): the verifier's copy of the data segments as the cycle's root scan
+// read them. A cycle's root scan and the verifier's run inside one stop: no
+// mutator runs between them, so a data word that differs at the verifier's
+// scan was written by the collector in between — a tally, a length, a bound
+// of its own (vgc_mtr_defer's bytes, vgc_perm_len), never a reference the
+// cycle owed a mark — and the verifier counted whatever object the new value
+// named as missed. vgc_scan_touched, outside the verifier, copies the bytes
+// it scans into the segment's block and stamps their 16 KB granules with the
+// stop's number (vgc_cmv_ds_stop, bumped by vgc_stw_stop); inside the
+// verifier it presents a word only when it still equals the copy, where the
+// granule carries this stop's stamp. A granule the cycle did not scan in this
+// stop (no stamp: the first verifier, a page first touched since) is read as
+// before. 0x191e: the words the re-mark left this way, when not 0.
+// The blocks (vgc_os_alloc, outside the arenas) are made by the first
+// verifier, one a data segment: its bytes, and a u32 a granule.
+__global vgc_cmv_ds_on = u32(0)
+__global vgc_cmv_ds_stop = u32(0)
+__global vgc_cmv_ds_changed = u64(0)
+__global vgc_cmv_ds_lo = [8]usize{}
+__global vgc_cmv_ds_hi = [8]usize{}
+__global vgc_cmv_ds_buf = [8]usize{}
+__global vgc_cmv_ds_stamp = [8]usize{}
+
+// vgc_cmv_ds_init (the first verifier, under its stop): a block and a stamp
+// table for each data segment.
+fn vgc_cmv_ds_init() {
+	$if vgc_cm_verify ? {
+		if vgc_cmv_ds_on != 0 {
+			return
+		}
+		for k in 0 .. vgc_nseg {
+			if k >= 8 {
+				break
+			}
+			lo := vgc_seg_lo[k]
+			hi := vgc_seg_hi[k]
+			if lo == 0 || hi <= lo {
+				continue
+			}
+			n := hi - lo
+			buf := C.vgc_os_alloc(n)
+			st := C.vgc_os_alloc(((n >> 14) + 2) * 4)
+			if buf == unsafe { nil } || st == unsafe { nil } {
+				continue
+			}
+			vgc_cmv_ds_lo[k] = lo
+			vgc_cmv_ds_hi[k] = hi
+			vgc_cmv_ds_stamp[k] = usize(st)
+			vgc_cmv_ds_buf[k] = usize(buf)
+		}
+		vgc_cmv_ds_on = 1
+	}
+}
+
+// vgc_cmv_ds_seg: the segment whose block covers [lo, hi), or -1.
+fn vgc_cmv_ds_seg(lo usize, hi usize) int {
+	$if vgc_cm_verify ? {
+		for k in 0 .. 8 {
+			if vgc_cmv_ds_buf[k] != 0 && lo >= vgc_cmv_ds_lo[k] && hi <= vgc_cmv_ds_hi[k] {
+				return k
+			}
+		}
+	}
+	return -1
+}
 __global vgc_cmv_pinned = u32(0)
 
 // vgc_cm_verify_watch sets the watch to the whole span holding p (a test
@@ -3860,6 +3931,8 @@ fn vgc_cm_verify(self_idx int) {
 				*(&usize(voidptr(vgc_cmv_ds_probe_at))) = ~vgc_cmv_ds_probe_val
 			}
 		}
+		vgc_cmv_ds_init()
+		vgc_cmv_ds_changed = 0
 		vgc_cmv_in_verify = 1
 		vgc_cmv_stale = 0
 		vgc_cmv_side = unsafe { &u8(voidptr(side)) }
@@ -3871,6 +3944,9 @@ fn vgc_cm_verify(self_idx int) {
 		vgc_cmv_side_n = 0
 		if vgc_cmv_stale != 0 {
 			C.vgc_say(0x191d, vgc_cmv_stale)
+		}
+		if vgc_cmv_ds_changed != 0 {
+			C.vgc_say(0x191e, vgc_cmv_ds_changed)
 		}
 		vgc_mark_nworkers_cur = saved_n
 		mut missed := u64(0)
@@ -5196,6 +5272,56 @@ fn vgc_scan_touched(lo usize, hi usize, w int) {
 	mut his := [usize(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 		0, 0, 0, 0, 0, 0, 0, 0]!
 	n := C.vgc_touched_ranges(lo, hi, &los[0], &his[0], 32)
+	$if vgc_cm_verify ? {
+		// https://github.com/cx-home/v/issues/132: the cycle's scan leaves a copy
+		// of what it read; the verifier's presents a word only when it still
+		// equals that copy (vgc_cmv_ds_on doc). The blame pass reads as before.
+		if vgc_cmv_ds_on != 0 && vgc_bl_on == 0 && hi > lo {
+			seg := vgc_cmv_ds_seg(lo, hi)
+			if seg >= 0 {
+				slo := vgc_cmv_ds_lo[seg]
+				buf := vgc_cmv_ds_buf[seg]
+				stamps := unsafe { &u32(voidptr(vgc_cmv_ds_stamp[seg])) }
+				stop := vgc_cmv_ds_stop
+				if vgc_cmv_in_verify == 0 {
+					for k in 0 .. n {
+						if his[k] <= los[k] {
+							continue
+						}
+						unsafe {
+							C.memcpy(voidptr(buf + (los[k] - slo)), voidptr(los[k]), his[k] - los[k])
+						}
+						mut p := (los[k] - slo) >> 14
+						pe := (his[k] - 1 - slo) >> 14
+						for p <= pe {
+							unsafe {
+								stamps[p] = stop
+							}
+							p++
+						}
+					}
+				} else {
+					for k in 0 .. n {
+						mut a := (los[k] + sizeof(usize) - 1) & ~(usize(sizeof(usize)) - 1)
+						for a + sizeof(usize) <= his[k] {
+							val := C.vgc_load_word(a)
+							if val != 0 {
+								off := a - slo
+								if unsafe { stamps[off >> 14] } == stop
+									&& unsafe { *(&usize(voidptr(buf + off))) } != val {
+									vgc_cmv_ds_changed++
+								} else {
+									vgc_shade(val, w)
+								}
+							}
+							a += sizeof(usize)
+						}
+					}
+					return
+				}
+			}
+		}
+	}
 	for k in 0 .. n {
 		vgc_scan_range(los[k], his[k], w)
 	}
