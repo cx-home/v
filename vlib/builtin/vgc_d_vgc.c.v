@@ -2440,8 +2440,13 @@ __global vgc_perm_slab_end = usize(0)
 __global vgc_perm_young_objs = u64(0)
 
 // vgc_perm_bits_alloc hands out one perm_bits + young_bits pair (STW, the collector).
+// -d vgc_cm_verify: eight more bytes, the span's shadow (vgc_cmv_shadow_of doc).
 fn vgc_perm_bits_alloc() &u8 {
-	if vgc_perm_slab_cur + 272 > vgc_perm_slab_end {
+	mut nb := usize(272)
+	$if vgc_cm_verify ? {
+		nb = 280
+	}
+	if vgc_perm_slab_cur + nb > vgc_perm_slab_end {
 		chunk := usize(64) * 1024
 		p := C.vgc_os_alloc(chunk)
 		if p == unsafe { nil } {
@@ -2451,8 +2456,93 @@ fn vgc_perm_bits_alloc() &u8 {
 		vgc_perm_slab_end = usize(p) + chunk
 	}
 	r := vgc_perm_slab_cur
-	vgc_perm_slab_cur += 272
+	vgc_perm_slab_cur += nb
 	return unsafe { &u8(voidptr(r)) }
+}
+
+// -d vgc_cm_verify, https://github.com/cx-home/v/issues/132 (the second cause):
+// the verifier's shadow of the permanent objects' words.
+// A permanent object is never traced; a cycle reads it again only when a gated
+// store touched it or its young bit is set (vgc_rescan_perm_span,
+// vgc_rescan_perm_span_sel). The verifier's re-mark traces every permanent
+// object it reaches, so it also followed a word that named no object when the
+// collector last scanned its holder and names one now only because the heap
+// has since carved an object at that address: the address of memory the
+// program mapped itself and gave back (cx's statement scratch: mmap, munmap at
+// the statement's end, the address left in an object the program keeps), an
+// integer. No store put it there after the object was born, so it is not a
+// reference and no cycle owes the object a mark; the verifier counted it
+// missed (fused_stmt_scratch_test: 10 objects, six words of one permanent
+// 288-byte object, each naming the first object of a span).
+// The shadow separates such a word from a store no barrier covered, which is
+// what the re-mark of the permanent objects exists to find. It mirrors a
+// permanent span's bytes, a word a word. Where the collector scans a permanent
+// object (vgc_scan_perm_obj, under the stop) each word's value is copied, and
+// 1 is written instead for a word that names an allocated object outside the
+// permanent generation (1 names nothing). The re-mark, at a permanent object
+// (vgc_mark_scan_obj), follows a word equal to its shadow only when it names
+// a permanent object: unchanged since a scan at which it named no young
+// object, it cannot be a reference to one — a store since would have changed
+// it, or gone through the barrier, and then the stop's re-scan, which runs
+// before the re-mark, wrote the shadow again. Every other word is followed as
+// before: one a store changed (a store no barrier covered among them), one
+// that named a young object at the scan, and every word of an object never
+// scanned (shadow 0; the teeth build of vgc_perm_test scans none).
+// The block hangs off the span's perm_bits buffer (the eight bytes after
+// young_bits): its size in bytes, then the mirror. From vgc_os_alloc (zero
+// pages), outside the heap and the data segments, never scanned. span_init
+// clears it with the buffer (vgc_cmv_shadow_reset).
+// vgc_cmv_shadow_of answers the shadow of the word at `a` in its span (nil:
+// the span has none, and make is false or no memory).
+fn vgc_cmv_shadow_of(span &VGC_Span, a usize, make bool) &usize {
+	$if vgc_cm_verify ? {
+		if span.perm_bits == unsafe { nil } || a < span.base {
+			return unsafe { nil }
+		}
+		need := usize(span.npages) * vgc_page_size
+		if a - span.base >= need {
+			return unsafe { nil }
+		}
+		pp := unsafe { &&usize(voidptr(usize(span.perm_bits) + 272)) }
+		mut sh := unsafe { *pp }
+		if sh == unsafe { nil } || unsafe { sh[0] } < need {
+			if !make {
+				return unsafe { nil }
+			}
+			mut nsh := unsafe { &usize(C.vgc_os_alloc(need + sizeof(usize))) }
+			if nsh == unsafe { nil } {
+				return unsafe { nil }
+			}
+			unsafe {
+				if sh != nil {
+					C.vgc_os_free(voidptr(sh), sh[0] + sizeof(usize))
+				}
+				nsh[0] = need
+				*pp = nsh
+			}
+			sh = nsh
+		}
+		return unsafe { &usize(voidptr(usize(sh) + sizeof(usize) + ((a - span.base) & ~(usize(sizeof(usize)) - 1)))) }
+	}
+	return unsafe { nil }
+}
+
+// vgc_cmv_shadow_reset: the span is recycled, its perm_bits buffer zeroed; the
+// shadow of the objects it held goes with them.
+fn vgc_cmv_shadow_reset(span &VGC_Span) {
+	$if vgc_cm_verify ? {
+		if span.perm_bits == unsafe { nil } {
+			return
+		}
+		pp := unsafe { &&usize(voidptr(usize(span.perm_bits) + 272)) }
+		sh := unsafe { *pp }
+		if sh != unsafe { nil } {
+			unsafe {
+				C.vgc_os_free(voidptr(sh), sh[0] + sizeof(usize))
+				*pp = nil
+			}
+		}
+	}
 }
 
 @[inline]
@@ -8475,6 +8565,7 @@ fn vgc_span_init(mut span VGC_Span, class_idx u8, noscan bool) {
 	vgc_perm_unsettle(span) // https://github.com/cx-home/v/issues/124
 	span.perm = 0
 	if span.perm_bits != unsafe { nil } {
+		vgc_cmv_shadow_reset(span) // -d vgc_cm_verify (https://github.com/cx-home/v/issues/132)
 		unsafe { C.memset(span.perm_bits, 0, 272) }
 	}
 	span.perm_cand = unsafe { nil } // born after the epoch: no candidate
@@ -9963,6 +10054,7 @@ fn vgc_alloc_large(n usize, noscan bool, zero_fill bool) voidptr {
 		vgc_perm_unsettle(span) // https://github.com/cx-home/v/issues/124
 		span.perm = 0 // cx-home/v#15
 		if span.perm_bits != nil {
+			vgc_cmv_shadow_reset(span) // -d vgc_cm_verify (https://github.com/cx-home/v/issues/132)
 			C.memset(span.perm_bits, 0, 272)
 		}
 		span.perm_cand = nil // born after the epoch: no candidate
