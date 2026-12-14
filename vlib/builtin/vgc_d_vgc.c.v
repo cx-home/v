@@ -4019,6 +4019,8 @@ pub fn vgc_init() {
 	// stacks name walk every stack word, as before the root scan's log
 	srl_env := C.getenv(c'VGC_STACK_REFS_LOG')
 	vgc_srl_off = srl_env != unsafe { nil } && unsafe { srl_env[0] } == `0`
+	vf_env := C.getenv(c'VGC_VERIFY_FATAL')
+	vgc_verify_fatal = vf_env != unsafe { nil } && unsafe { vf_env[0] } == `1`
 	$if vgc_concurrent ? {
 		// cx-private#1910: the concurrent cycle's selection (see vgc_gc_start)
 		cm_env := C.getenv(c'VGC_CM')

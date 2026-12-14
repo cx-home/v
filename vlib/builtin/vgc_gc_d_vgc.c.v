@@ -3283,6 +3283,9 @@ fn vgc_srl_verify(young bool) {
 	if missed != 0 {
 		vgc_srl_missed += missed
 		C.vgc_say(0x1930, missed)
+		if vgc_verify_fatal {
+			C.abort()
+		}
 	}
 }
 
@@ -3511,6 +3514,9 @@ fn vgc_cm_verify(self_idx int) {
 		if missed != 0 {
 			C.vgc_say(0x1910, missed)
 			vgc_cm_verify_missed += missed
+			if vgc_verify_fatal {
+				C.abort() // cx-home/v#130: VGC_VERIFY_FATAL=1, a suite run reads a miss as a failed test
+			}
 		}
 		C.vgc_os_free(side, usize(nsp) * 136)
 	}
@@ -4925,6 +4931,11 @@ __global vgc_srl_read_last = u64(0) // words the last step read for the stack ra
 __global vgc_srl_logged_last = u64(0) // words the last ready log held
 __global vgc_srl_fallbacks = u64(0) // steps that walked the stacks
 __global vgc_srl_missed = u64(0) // -d vgc_cm_verify: what a walk found past the log
+// VGC_VERIFY_FATAL=1 (-d vgc_cm_verify builds): a miss the verifier counts —
+// 0x1910, an object the cycle's mark did not reach; 0x1930, a stack word the
+// log did not give — aborts, so a test suite run under the verifier fails the
+// test whose output it would not show.
+__global vgc_verify_fatal = false
 
 // vgc_stack_refs_read_last: the words the last stack-reference step (the
 // deferred check, a promotion's exclusion, the young note) read for the
