@@ -3224,69 +3224,86 @@ fn vgc_stack_refs_walk(young bool) u64 {
 // bit still set (a promotion's exclusion), an object not yet noted (the young
 // note). Each is a word the log did not give: vgc_srl_missed, 0x1930.
 fn vgc_srl_verify(young bool) {
-	mut missed := u64(0)
-	mut flags0 := u64(0)
 	mode1 := !young && vgc_perm_stack_mode == 1
-	if mode1 {
-		for i in 0 .. vgc_perm_defer_n {
-			flags0 += u64(unsafe { vgc_perm_defer_named[i] })
-		}
-		for i in 0 .. vgc_perm_named_n {
-			flags0 += u64(unsafe { vgc_perm_named_flag[i] })
-		}
-	}
 	young_n0 := vgc_young_age_n
-	for i in 0 .. vgc_heap.ncaches {
-		c := unsafe { vgc_cache(i) }
-		if !c.registered || c.finished || c.stack_lo == 0 || c.stack_hi <= c.stack_lo {
-			continue
+	mut part := [2]u64{}
+	// pass 0: the threads stopped at this stop, whose stacks hold what the
+	// root scan read. Pass 1: the threads in a GC-safe region — the blocking
+	// call under the recorded range's low end runs on and rewrites the dead
+	// frames there, so a word of theirs can differ from the scan's: counted
+	// apart (0x1932, vgc_srl_safe_diff), never fatal.
+	for pass in 0 .. 2 {
+		mut flags0 := u64(0)
+		if mode1 {
+			flags0 = vgc_srl_flag_sum()
 		}
-		mut a := (c.stack_lo + sizeof(usize) - 1) & ~(sizeof(usize) - 1)
-		for a + sizeof(usize) <= c.stack_hi {
-			r := vgc_stack_ref_one(unsafe { *(&usize(voidptr(a))) }, young)
-			if !young && !mode1 {
-				missed += r // a permanent bit the log's words had left set
+		yn0 := vgc_young_age_n
+		mut got := u64(0)
+		for i in 0 .. vgc_heap.ncaches {
+			c := unsafe { vgc_cache(i) }
+			if !c.registered || c.finished || c.stack_lo == 0 || c.stack_hi <= c.stack_lo {
+				continue
 			}
-			a += sizeof(usize)
+			if c.cov_safe != (pass == 1) {
+				continue
+			}
+			mut a := (c.stack_lo + sizeof(usize) - 1) & ~(sizeof(usize) - 1)
+			for a + sizeof(usize) <= c.stack_hi {
+				r := vgc_stack_ref_one(unsafe { *(&usize(voidptr(a))) }, young)
+				if !young && !mode1 {
+					got += r // a permanent bit the log's words had left set
+				}
+				a += sizeof(usize)
+			}
 		}
-	}
-	if mode1 {
-		mut flags1 := u64(0)
-		for i in 0 .. vgc_perm_defer_n {
-			flags1 += u64(unsafe { vgc_perm_defer_named[i] })
+		if mode1 {
+			got += vgc_srl_flag_sum() - flags0
 		}
-		for i in 0 .. vgc_perm_named_n {
-			flags1 += u64(unsafe { vgc_perm_named_flag[i] })
-		}
-		missed += flags1 - flags0
-	}
-	if young {
-		// the walk notes an object again unless it was the last one noted: an
-		// entry past young_n0 that is not among the first young_n0 is a miss
-		for k in young_n0 .. vgc_young_age_n {
-			b := unsafe { vgc_young_age_objs[k] }
-			mut found := false
-			for j in 0 .. young_n0 {
-				if unsafe { vgc_young_age_objs[j] } == b {
-					found = true
-					break
+		if young {
+			// the walk notes an object again unless it was the last one noted:
+			// an entry past young_n0 that is not among the first young_n0 is
+			// one the log did not give
+			for k in yn0 .. vgc_young_age_n {
+				b := unsafe { vgc_young_age_objs[k] }
+				mut found := false
+				for j in 0 .. young_n0 {
+					if unsafe { vgc_young_age_objs[j] } == b {
+						found = true
+						break
+					}
+				}
+				if !found {
+					got++
 				}
 			}
-			if !found {
-				missed++
-			}
 		}
-		if missed == 0 {
-			vgc_young_age_n = young_n0
-		}
+		part[pass] = got
 	}
-	if missed != 0 {
-		vgc_srl_missed += missed
-		C.vgc_say(0x1930, missed)
+	if young && part[0] == 0 && part[1] == 0 {
+		vgc_young_age_n = young_n0
+	}
+	if part[1] != 0 {
+		vgc_srl_safe_diff += part[1]
+		C.vgc_say(0x1932, part[1])
+	}
+	if part[0] != 0 {
+		vgc_srl_missed += part[0]
+		C.vgc_say(0x1930, part[0])
 		if vgc_verify_fatal {
 			C.abort()
 		}
 	}
+}
+
+fn vgc_srl_flag_sum() u64 {
+	mut f := u64(0)
+	for i in 0 .. vgc_perm_defer_n {
+		f += u64(unsafe { vgc_perm_defer_named[i] })
+	}
+	for i in 0 .. vgc_perm_named_n {
+		f += u64(unsafe { vgc_perm_named_flag[i] })
+	}
+	return f
 }
 
 // -d vgc_cm_verify: under the termination stop, after the concurrent mark's
@@ -4928,11 +4945,13 @@ mut:
 __global vgc_srl = [vgc_max_markers]VGC_StackRefLog{}
 __global vgc_srl_ready = false
 __global vgc_srl_slots = 0 // the slots the last root scan used
+__global vgc_srl_over_any = false // a scan ran on a slot past vgc_srl_slots: its words are in no log
 __global vgc_srl_off = false // VGC_STACK_REFS_LOG=0: the steps walk the stacks
 __global vgc_srl_read_last = u64(0) // words the last step read for the stack ranges
 __global vgc_srl_logged_last = u64(0) // words the last ready log held
 __global vgc_srl_fallbacks = u64(0) // steps that walked the stacks
 __global vgc_srl_missed = u64(0) // -d vgc_cm_verify: what a walk found past the log
+__global vgc_srl_safe_diff = u64(0) // the same on a GC-safe thread's range (it runs on)
 // VGC_VERIFY_FATAL=1 (-d vgc_cm_verify builds): a miss the verifier counts —
 // 0x1910, an object the cycle's mark did not reach; 0x1930, a stack word the
 // log did not give — aborts, so a test suite run under the verifier fails the
@@ -4973,6 +4992,7 @@ pub fn vgc_stack_refs_missed() u64 {
 fn vgc_srl_begin(n int) {
 	vgc_srl_ready = false
 	vgc_srl_slots = n
+	vgc_srl_over_any = false
 	for w in 0 .. n {
 		mut l := unsafe { &vgc_srl[w] }
 		if l.dirty {
@@ -5004,7 +5024,7 @@ fn vgc_srl_slot_init(w int) bool {
 // vgc_srl_usable: the steps may read the logs (the last root scan of this stop
 // filled them and none overflowed)
 fn vgc_srl_usable() bool {
-	if !vgc_srl_ready || vgc_srl_off {
+	if !vgc_srl_ready || vgc_srl_off || vgc_srl_over_any {
 		return false
 	}
 	for w in 0 .. vgc_srl_slots {
@@ -5025,9 +5045,14 @@ fn vgc_scan_stack_words(lo usize, hi usize, w int) {
 		vgc_scan_range(lo, hi, w)
 		return
 	}
+	if w < 0 || w >= vgc_srl_slots {
+		// a slot vgc_srl_begin did not empty (none today): the steps walk
+		vgc_srl_over_any = true
+		vgc_scan_range(lo, hi, w)
+		return
+	}
 	mut l := unsafe { &vgc_srl[w] }
-	if w >= vgc_srl_slots || l.over {
-		l.over = true
+	if l.over {
 		vgc_scan_range(lo, hi, w)
 		return
 	}
@@ -5057,7 +5082,9 @@ fn vgc_scan_stack_words(lo usize, hi usize, w int) {
 						l.tab[h + 1] = t0
 						l.tab[h] = val
 					}
-					l.dirty = true
+					if !l.dirty {
+						l.dirty = true
+					}
 					// a word that names no slot of a span in use does nothing
 					// in any of the steps (each one's first test): not logged.
 					// The arena bounds can span a thread's stack, and then

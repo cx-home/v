@@ -18,7 +18,10 @@
 //     them;
 //   - -d vgc_cm_verify walks the stacks after every step that read the log and
 //     counts what the log did not give: refs_missed=0, and the verifier's
-//     re-mark counts no miss.
+//     re-mark counts no miss;
+//   - with a second thread's frames the only ones naming the remembered
+//     objects (parked on a channel, or awake) they stay remembered, read from
+//     the log, and the walk decides the same.
 // Teeth: with the log's fill taken out of vgc_scan_stack_words (the root scan
 // shades only), the default build reads kept=0 at depth and the verifier
 // build refs_missed > 0.
@@ -82,12 +85,32 @@ fn check(exe string, young string) {
 	}
 }
 
+// a second thread's frames are the only ones naming the remembered objects
+// (THREAD=1: parked on a channel, in a GC-safe region; THREAD=2: awake,
+// suspended at each stop): they stay remembered through three full cycles,
+// read from the log, and the walk decides the same
+fn check_thread(exe string, young string) {
+	for th in ['THREAD=1', 'THREAD=2'] {
+		env := '${th} ${young}'.trim_space()
+		on := run(exe, env)
+		off := run(exe, '${env} VGC_STACK_REFS_LOG=0')
+		assert field(on, 'tkept') >= 8, '${env}: the second thread\'s frames were not read: ${on}'
+		assert field(on, 'tfall') == 0, '${env}: a stop walked the stacks: ${on}'
+		assert field(off, 'tfall') >= 3, '${env}: ${off}'
+		for name in ['tkept', 'tprom', 'promoted', 'left'] {
+			assert field(on, name) == field(off, name), '${env}: ${name} differs: ${on} / ${off}'
+		}
+		assert field(on, 'promoted') >= 8, '${env}: X not promoted once unnamed: ${on}'
+	}
+}
+
 fn test_the_steps_read_the_log_not_the_stack() {
 	exe := build('')
 	defer {
 		os.rm(exe) or {}
 	}
 	check(exe, '')
+	check_thread(exe, '')
 }
 
 fn test_the_young_note_reads_the_log() {
@@ -105,4 +128,6 @@ fn test_the_verifier_finds_nothing_past_the_log() {
 	}
 	check(exe, '')
 	check(exe, 'VGC_YOUNG=1')
+	check_thread(exe, '')
+	check_thread(exe, 'VGC_YOUNG=1')
 }
