@@ -3508,7 +3508,7 @@ static void vgc_rd_report(uint64_t cycle, uint32_t cat, uintptr_t where, int64_t
 #include <crt_externs.h>
 #endif
 static int vgc_ua_fd = -2;
-static uint64_t vgc_ua_cnt[8]; // 0 only, 1 real, 2 audited cycles, 3 overflow, 4 real_round, 5 real_pair, 6 poisoned objects
+static uint64_t vgc_ua_cnt[8]; // 0 only, 1 real, 2 audited cycles, 3 overflow, 4 real_round, 5 real_pair, 6 poisoned objects, 7 uses of a poisoned object (wit_write + wit_free lines: the exact verdict)
 static const char* vgc_ua_exe(void) {
 #if defined(__APPLE__)
     const char* n = getprogname();
@@ -3586,6 +3586,22 @@ static void vgc_ua_exit(void) {
                      (unsigned long long)vgc_ua_cnt[2], (unsigned long long)vgc_ua_cnt[3], (unsigned long long)vgc_ua_cnt[4], (unsigned long long)vgc_ua_cnt[5],
                      (unsigned long long)vgc_ua_cnt[6]);
     vgc_ua_write(b, n < (int)sizeof b ? n : (int)sizeof b - 1);
+    // cx-home/v#129 (RULING NO-ASKS-1 23:37 ET 12-13, condition 3): under the
+    // poison the exact verdict is the pass condition. A write to or a free of
+    // a poisoned unaligned-only object (a wit_write / wit_free line) means the
+    // program held it: the process exits 86, so a real hit fails the test or
+    // suite that ran it. VGC_UA_STRICT=0 keeps the old exit code (a read that
+    // only counts).
+    if (vgc_ua_cnt[7] > 0) {
+        const char* st = getenv("VGC_UA_STRICT");
+        if (!(st && st[0] == '0')) {
+            n = snprintf(b, sizeof b, "[ua-audit] pid=%d exe=%s verdict real: %llu use(s) of a poisoned unaligned-only object; exit 86\n",
+                         (int)getpid(), vgc_ua_exe(), (unsigned long long)vgc_ua_cnt[7]);
+            vgc_ua_write(b, n < (int)sizeof b ? n : (int)sizeof b - 1);
+            if (vgc_ua_fd != 2) { ssize_t w = write(2, b, (size_t)(n < (int)sizeof b ? n : (int)sizeof b - 1)); (void)w; }
+            _exit(86);
+        }
+    }
 }
 static void vgc_ua_add(int k, uint64_t n) {
     if (k == 2 && vgc_ua_cnt[2] == 0) atexit(vgc_ua_exit);
@@ -3647,6 +3663,7 @@ static uintptr_t vgc_ua_frame_lr_any(uintptr_t where, uintptr_t lo, uintptr_t hi
 static void vgc_ua_line(int real, uint64_t cycle, uint32_t thread, int64_t off, uintptr_t where,
                         uintptr_t word, uintptr_t obj, uint64_t bytes, uintptr_t lr) {
     vgc_ua_rec r = { real, thread, cycle, off, where, word, obj, bytes, lr };
+    if (real == 7 || real == 8) vgc_ua_cnt[7]++;
     if (!vgc_ua_stopped) { // a mutator's line (a free of a poisoned object): the world runs
         vgc_ua_emit(&r, 1);
         return;

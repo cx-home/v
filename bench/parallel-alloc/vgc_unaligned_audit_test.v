@@ -212,7 +212,9 @@ fn test_under_the_poison_a_real_unaligned_root_reads_the_pattern_and_its_write_i
 	}
 	for off in [1, 3, 7] {
 		r := os.execute('VGC_CM=0 VGC_UA_POISON=1 MODE=real OFF=${off} ${os.quoted_path(exe)}')
-		assert r.exit_code == 0, r.output
+		// the exact verdict is the pass condition (cx-home/v#129): a use exits 86
+		assert r.exit_code == 86, r.output
+		assert r.output.contains(' verdict real: '), r.output
 		lines := r.output.split_into_lines().filter(it.starts_with('ua only='))
 		assert lines.len == 1, r.output
 		d := lines[0]
@@ -223,6 +225,21 @@ fn test_under_the_poison_a_real_unaligned_root_reads_the_pattern_and_its_write_i
 	}
 }
 
+// cx-home/v#129 (RULING NO-ASKS-1, condition 3): under the poison the exact
+// verdict is the pass condition — a process with a wit_write or wit_free line
+// exits 86 (above and below), so a real hit fails whatever test or suite ran
+// it; VGC_UA_STRICT=0 keeps exit 0 for a read that only counts.
+fn test_under_the_poison_strict_zero_keeps_the_exit_code() {
+	exe := build()
+	defer {
+		os.rm(exe) or {}
+	}
+	r := os.execute('VGC_CM=0 VGC_UA_POISON=1 VGC_UA_STRICT=0 MODE=real OFF=3 ${os.quoted_path(exe)}')
+	assert r.exit_code == 0, r.output
+	assert r.output.contains(' kind=wit_write '), r.output
+	assert !r.output.contains(' verdict real: '), r.output
+}
+
 // ... and a free of a poisoned object is a use too (the program held it).
 fn test_under_the_poison_a_free_of_an_unaligned_only_object_is_real() {
 	exe := build()
@@ -231,7 +248,8 @@ fn test_under_the_poison_a_free_of_an_unaligned_only_object_is_real() {
 	}
 	for off in [1, 3, 7] {
 		r := os.execute('VGC_CM=0 VGC_UA_POISON=1 MODE=freed OFF=${off} ${os.quoted_path(exe)}')
-		assert r.exit_code == 0, r.output
+		assert r.exit_code == 86, r.output
+		assert r.output.contains(' verdict real: '), r.output
 		d := r.output.split_into_lines().filter(it.starts_with('ua only='))[0]
 		assert d.all_after('real=').all_before(' ').int() >= 1, 'off ${off}: the freed poisoned buffer was not counted real:\n${r.output}'
 		assert r.output.contains(' kind=wit_free '), 'off ${off}: no wit_free line:\n${r.output}'
