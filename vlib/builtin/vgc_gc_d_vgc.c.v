@@ -576,6 +576,7 @@ fn vgc_gc_start() {
 	if vgc_young_mode != 0 {
 		vgc_young_age_note() // cx-home/v#114: the next minor scans what it notes
 	}
+	vgc_srl_ready = false // cx-home/v#130: the log was this stop's
 	vgc_wb_set(vgc_wb_regime())
 	vgc_ph[6] = C.vgc_now_ns()
 	vgc_phi[6] = vgc_instr_now()
@@ -3159,16 +3160,36 @@ fn vgc_young_age_scan() {
 fn vgc_stack_refs_walk(young bool) u64 {
 	mut n := u64(0)
 	self_idx := C.vgc_get_cache_idx()
+	// cx-home/v#130: the stack ranges' words come from the root scan's log
+	// when this stop's scan filled it; the registers and spills are read here
+	use_log := vgc_srl_usable()
+	mut read := u64(0)
+	if use_log {
+		for w in 0 .. vgc_srl_slots {
+			l := unsafe { &vgc_srl[w] }
+			for k in 0 .. l.n {
+				n += vgc_stack_ref_one(unsafe { l.words[k] }, young)
+			}
+			read += u64(l.n)
+		}
+		vgc_srl_logged_last = read
+		$if vgc_cm_verify ? {
+			vgc_srl_verify(young)
+		}
+	} else {
+		vgc_srl_fallbacks++
+	}
 	for i in 0 .. vgc_heap.ncaches {
 		c := unsafe { vgc_cache(i) }
 		if !c.registered || c.finished {
 			continue
 		}
-		if c.stack_lo > 0 && c.stack_hi > c.stack_lo {
+		if !use_log && c.stack_lo > 0 && c.stack_hi > c.stack_lo {
 			mut a := (c.stack_lo + sizeof(usize) - 1) & ~(sizeof(usize) - 1)
 			for a + sizeof(usize) <= c.stack_hi {
 				n += vgc_stack_ref_one(unsafe { *(&usize(voidptr(a))) }, young)
 				a += sizeof(usize)
+				read++
 			}
 		}
 		if i == self_idx || c.mach_port == 0 {
@@ -3193,7 +3214,76 @@ fn vgc_stack_refs_walk(young bool) u64 {
 			n += vgc_stack_ref_one(regs[k], young)
 		}
 	}
+	vgc_srl_read_last = read
 	return n
+}
+
+// vgc_srl_verify (-d vgc_cm_verify, after a step read the log): the walk of
+// every stack range the step used to make, counting what it still finds — a
+// remembered or named entry not yet flagged (the deferred check), a permanent
+// bit still set (a promotion's exclusion), an object not yet noted (the young
+// note). Each is a word the log did not give: vgc_srl_missed, 0x1930.
+fn vgc_srl_verify(young bool) {
+	mut missed := u64(0)
+	mut flags0 := u64(0)
+	mode1 := !young && vgc_perm_stack_mode == 1
+	if mode1 {
+		for i in 0 .. vgc_perm_defer_n {
+			flags0 += u64(unsafe { vgc_perm_defer_named[i] })
+		}
+		for i in 0 .. vgc_perm_named_n {
+			flags0 += u64(unsafe { vgc_perm_named_flag[i] })
+		}
+	}
+	young_n0 := vgc_young_age_n
+	for i in 0 .. vgc_heap.ncaches {
+		c := unsafe { vgc_cache(i) }
+		if !c.registered || c.finished || c.stack_lo == 0 || c.stack_hi <= c.stack_lo {
+			continue
+		}
+		mut a := (c.stack_lo + sizeof(usize) - 1) & ~(sizeof(usize) - 1)
+		for a + sizeof(usize) <= c.stack_hi {
+			r := vgc_stack_ref_one(unsafe { *(&usize(voidptr(a))) }, young)
+			if !young && !mode1 {
+				missed += r // a permanent bit the log's words had left set
+			}
+			a += sizeof(usize)
+		}
+	}
+	if mode1 {
+		mut flags1 := u64(0)
+		for i in 0 .. vgc_perm_defer_n {
+			flags1 += u64(unsafe { vgc_perm_defer_named[i] })
+		}
+		for i in 0 .. vgc_perm_named_n {
+			flags1 += u64(unsafe { vgc_perm_named_flag[i] })
+		}
+		missed += flags1 - flags0
+	}
+	if young {
+		// the walk notes an object again unless it was the last one noted: an
+		// entry past young_n0 that is not among the first young_n0 is a miss
+		for k in young_n0 .. vgc_young_age_n {
+			b := unsafe { vgc_young_age_objs[k] }
+			mut found := false
+			for j in 0 .. young_n0 {
+				if unsafe { vgc_young_age_objs[j] } == b {
+					found = true
+					break
+				}
+			}
+			if !found {
+				missed++
+			}
+		}
+		if missed == 0 {
+			vgc_young_age_n = young_n0
+		}
+	}
+	if missed != 0 {
+		vgc_srl_missed += missed
+		C.vgc_say(0x1930, missed)
+	}
 }
 
 // -d vgc_cm_verify: under the termination stop, after the concurrent mark's
@@ -3496,6 +3586,7 @@ fn vgc_gc_start_concurrent() {
 	vgc_ph[2] = C.vgc_now_ns()
 	vgc_phi[2] = vgc_instr_now()
 	vgc_mark_roots() // sets vgc_ph[3], vgc_ph[4]
+	vgc_srl_ready = false // cx-home/v#130: the mutators run before the next reader
 	vgc_root_last_ns = vgc_ph[4] - vgc_ph[1]
 	for i in 0 .. vgc_nspawn_roots {
 		vgc_shade_spawn_root(usize(unsafe { vgc_spawn_roots[i] }))
@@ -3605,6 +3696,7 @@ fn vgc_gc_start_concurrent() {
 	if vgc_young_mode != 0 {
 		vgc_young_age_note() // cx-home/v#114: the next minor scans what it notes
 	}
+	vgc_srl_ready = false // cx-home/v#130: the log was this stop's
 	vgc_wb_set(vgc_wb_regime()) // cx-home/v#15: the permanent regime stays
 	// https://github.com/cx-home/v/issues/124: the middle's barrier set span.dirty with
 	// no card, and a barrier call a mutator was stopped in lands after this stop —
@@ -4462,6 +4554,7 @@ fn vgc_mark_roots() {
 	// Scan each registered thread's stack (cx-home/v#56: every n-th one per
 	// marker, vgc_roots_plan)
 	mut nstk := vgc_heap.ncaches
+	vgc_srl_begin(if vgc_roots_par_n > 1 { vgc_roots_par_n } else { 1 }) // cx-home/v#130
 	if vgc_roots_par_n > 1 {
 		vgc_pool_run(vgc_pool_phase_roots_stacks, vgc_roots_par_n)
 		nstk = 0
@@ -4493,6 +4586,18 @@ fn vgc_mark_roots() {
 			// a pointer to the watched object? Bounded to the stack ranges only.
 			if vgc_watch_addr != 0 {
 				vgc_watch_scan_range(cache.stack_lo, cache.stack_hi, i)
+			}
+		}
+	}
+	// cx-home/v#130: every stack range went through vgc_scan_stack_words —
+	// under the aligned-word scan only
+	$if vgc_unaligned_audit ? {
+	} $else {
+		$if vgc_byte_stack_scan ? {
+		} $else {
+			$if vgc_rootdiag ? {
+			} $else {
+				vgc_srl_ready = true
 			}
 		}
 	}
@@ -4778,6 +4883,172 @@ fn vgc_asan_follow(idx int, val usize, w int, depth int) bool {
 	return true
 }
 
+// https://github.com/cx-home/v/issues/130: the stack-reference log. The root
+// scan reads every word of every thread's stack; three later steps of a stop
+// used to read them all again (vgc_stack_refs_walk: the deferred promotion's
+// check at every full cycle, a promotion's exclusion, the young regime's
+// note), which on a deep stack cost more than the root scan itself (16,000
+// levels of a cx recursion: 8.35 M words, 198 M instructions for the scan and
+// 264 M for the second walk). Those steps act only on a word inside the
+// arena bounds, and a deep stack holds few distinct ones (81 there), so the
+// root scan logs each such word once and the steps read the log.
+//   - one log a root-scan marker slot (the stack scan runs on several
+//     markers, vgc_roots_stacks_slice); a 1,024-entry direct-mapped table of
+//     the values last seen drops repeats (a repeat that slips through is
+//     harmless: the steps are idempotent a word);
+//   - vgc_mark_roots empties the logs before it scans the stacks and marks
+//     them ready after; a stop's end, and a concurrent cycle's first stop,
+//     mark them not ready, so a step only ever reads the log its own stop's
+//     root scan built over the ranges the step itself would walk;
+//   - a slot whose stacks hold more distinct arena words than the log
+//     (vgc_srl_cap) overflows, and the steps walk the stacks as before; so do
+//     the builds whose stack scan is not the aligned-word scan (rootdiag, the
+//     unaligned audit, the byte scan).
+// -d vgc_cm_verify runs both and counts what the walk still finds
+// (vgc_stack_refs_missed, 0x1930).
+const vgc_srl_tab_n = 1024
+const vgc_srl_cap = u32(16384)
+
+struct VGC_StackRefLog {
+mut:
+	tab   &usize = unsafe { nil } // the values last logged, by hash
+	words &usize = unsafe { nil }
+	n     u32
+	over  bool
+}
+
+__global vgc_srl = [vgc_max_markers]VGC_StackRefLog{}
+__global vgc_srl_ready = false
+__global vgc_srl_slots = 0 // the slots the last root scan used
+__global vgc_srl_off = false // VGC_STACK_REFS_LOG=0: the steps walk the stacks
+__global vgc_srl_read_last = u64(0) // words the last step read for the stack ranges
+__global vgc_srl_logged_last = u64(0) // words the last ready log held
+__global vgc_srl_fallbacks = u64(0) // steps that walked the stacks
+__global vgc_srl_missed = u64(0) // -d vgc_cm_verify: what a walk found past the log
+
+// vgc_stack_refs_read_last: the words the last stack-reference step (the
+// deferred check, a promotion's exclusion, the young note) read for the
+// threads' stack ranges — the log's entries, or every stack word when it
+// walked. vgc_stack_refs_logged_last: the entries of the log it read.
+// vgc_stack_refs_fallbacks: the steps that walked the stacks since the start.
+// vgc_stack_refs_missed: -d vgc_cm_verify, what the walk found that the log
+// had not given (0 in a sound build).
+@[markused]
+pub fn vgc_stack_refs_read_last() u64 {
+	return vgc_srl_read_last
+}
+
+@[markused]
+pub fn vgc_stack_refs_logged_last() u64 {
+	return vgc_srl_logged_last
+}
+
+@[markused]
+pub fn vgc_stack_refs_fallbacks() u64 {
+	return vgc_srl_fallbacks
+}
+
+@[markused]
+pub fn vgc_stack_refs_missed() u64 {
+	return vgc_srl_missed
+}
+
+// vgc_srl_begin (STW, vgc_mark_roots before the stacks): empties the logs of
+// the n slots this scan uses; a slot whose buffers the OS refuses overflows.
+fn vgc_srl_begin(n int) {
+	vgc_srl_ready = false
+	vgc_srl_slots = n
+	for w in 0 .. n {
+		mut l := unsafe { &vgc_srl[w] }
+		if l.tab == unsafe { nil } {
+			t := C.vgc_os_alloc(usize(vgc_srl_tab_n) * sizeof(usize))
+			b := C.vgc_os_alloc(usize(vgc_srl_cap) * sizeof(usize))
+			if t == unsafe { nil } || b == unsafe { nil } {
+				if t != unsafe { nil } {
+					C.vgc_os_free(t, usize(vgc_srl_tab_n) * sizeof(usize))
+				}
+				if b != unsafe { nil } {
+					C.vgc_os_free(b, usize(vgc_srl_cap) * sizeof(usize))
+				}
+				l.n = 0
+				l.over = true
+				continue
+			}
+			l.tab = unsafe { &usize(t) }
+			l.words = unsafe { &usize(b) }
+		}
+		unsafe { C.memset(l.tab, 0, usize(vgc_srl_tab_n) * sizeof(usize)) }
+		l.n = 0
+		l.over = false
+	}
+}
+
+// vgc_srl_usable: the steps may read the logs (the last root scan of this stop
+// filled them and none overflowed)
+fn vgc_srl_usable() bool {
+	if !vgc_srl_ready || vgc_srl_off {
+		return false
+	}
+	for w in 0 .. vgc_srl_slots {
+		if unsafe { vgc_srl[w].over } {
+			return false
+		}
+	}
+	return true
+}
+
+// vgc_scan_stack_words is vgc_scan_range for a thread's stack range under the
+// aligned-word scan, and logs each word inside the arena bounds once (above).
+fn vgc_scan_stack_words(lo usize, hi usize, w int) {
+	$if vgc_rootdiag ? {
+		vgc_scan_range(lo, hi, w)
+		return
+	}
+	mut l := unsafe { &vgc_srl[w] }
+	if w >= vgc_srl_slots || l.over {
+		if w < vgc_max_markers {
+			l.over = true
+		}
+		vgc_scan_range(lo, hi, w)
+		return
+	}
+	alo := vgc_arena_lo
+	alen := vgc_arena_hi - vgc_arena_lo
+	mut n := l.n
+	mut addr := (lo + sizeof(usize) - 1) & ~(usize(sizeof(usize)) - 1)
+	for addr + sizeof(usize) <= hi {
+		val := C.vgc_load_word(addr)
+		if val != 0 {
+			if val - alo < alen {
+				h := ((val >> 4) ^ (val >> 14)) & usize(vgc_srl_tab_n - 1)
+				if unsafe { l.tab[h] } != val {
+					unsafe {
+						l.tab[h] = val
+					}
+					// a word that names no slot of a span in use does nothing in
+					// any of the steps (each one's first test): not logged. The
+					// arena bounds can span a thread's stack, and then every
+					// saved frame pointer of a deep recursion is such a word.
+					sp := vgc_find_span(voidptr(val))
+					if sp == unsafe { nil } || !sp.in_use || sp.elem_size == 0 || val < sp.base {
+						// not logged
+					} else if n < vgc_srl_cap {
+						unsafe {
+							l.words[n] = val
+						}
+						n++
+					} else {
+						l.over = true
+					}
+				}
+			}
+			vgc_shade(val, w)
+		}
+		addr += sizeof(usize)
+	}
+	l.n = n
+}
+
 // vgc_scan_thread_stack scans a registered thread's [lo, hi) stack range. The
 // bottom of it, up to spill_hi, is the jmp_buf of callee-saved registers the
 // spill trampoline (vgc_run_gc_spilled, vgc_park_spill) put there and that
@@ -4802,8 +5073,8 @@ fn vgc_scan_thread_stack(idx int, lo usize, hi usize, spill_hi usize, w int) {
 			// cx-home/v#74 (a), the default since piece 6: the reference-carrying
 			// aggregates escape at their declaration (cgen, vgc_shadow.v), so clang
 			// keeps them whole in aligned stack slots; the machine stack is read
-			// at aligned words only.
-			vgc_scan_range(lo, hi, w)
+			// at aligned words only. cx-home/v#130: and logged (vgc_srl)
+			vgc_scan_stack_words(lo, hi, w)
 			return
 		}
 	}

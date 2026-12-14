@@ -4015,6 +4015,10 @@ pub fn vgc_init() {
 			vgc_mark_par_min_ns = u64(pv) * 1000
 		}
 	}
+	// cx-home/v#130: VGC_STACK_REFS_LOG=0 — the steps that act on what the
+	// stacks name walk every stack word, as before the root scan's log
+	srl_env := C.getenv(c'VGC_STACK_REFS_LOG')
+	vgc_srl_off = srl_env != unsafe { nil } && unsafe { srl_env[0] } == `0`
 	$if vgc_concurrent ? {
 		// cx-private#1910: the concurrent cycle's selection (see vgc_gc_start)
 		cm_env := C.getenv(c'VGC_CM')
