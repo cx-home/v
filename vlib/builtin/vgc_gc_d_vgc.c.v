@@ -3948,16 +3948,6 @@ fn vgc_gctrace_emit() {
 		C.vgc__wdec(C.vgc_dsc_get(1))
 		C.vgc__ws(c' calls=')
 		C.vgc__wdec(C.vgc_dsc_get(2))
-		C.vgc__ws(c' tr=')
-		C.vgc__wdec(C.vgc_dsc_get(3) / 1000)
-		C.vgc__ws(c'us rng=')
-		C.vgc__wdec(C.vgc_dsc_get(4) / 1000)
-		C.vgc__ws(c'us scan=')
-		C.vgc__wdec(C.vgc_dsc_get(5) / 1000)
-		C.vgc__ws(c'us segs=')
-		C.vgc__wdec(C.vgc_dsc_get(6))
-		C.vgc__ws(c' gaps=')
-		C.vgc__wdec(C.vgc_dsc_get(7))
 		C.vgc__ws(c' | stop wait=')
 		C.vgc__wdec(C.vgc_dsc_get(8) / 1000)
 		C.vgc__ws(c' sfin=')
@@ -4407,6 +4397,32 @@ fn vgc_roots_plan() int {
 	if n <= 1 || vgc_mark_pool_n == 0 || vgc_watch_addr != 0 || !vgc_roots_par {
 		return 1
 	}
+	// https://github.com/cx-home/v/issues/125 V1: a small stop's roots stay on the collector. With few
+	// threads and a small touched data segment the pool's two dispatches cost more than they split:
+	// on the store journal-append row (one allocating thread and a fold worker, 125 KB of touched
+	// data, the hot rule's four markers) the data phase read 28 us a collection on the pool and 20 on
+	// the collector, the stacks 11 and 7 (VGC_ROOTS_PAR=0 on the same binary). The http server of
+	// cx-home/v#56 (27 threads, 1.58 MB) keeps the pool.
+	if vgc_data_scan_last <= vgc_roots_small_data && vgc_live_threads() <= vgc_roots_small_threads {
+		return 1
+	}
+	return n
+}
+
+// the bytes the last root scan read in the data segments (vgc_mark_roots) and the bounds of a small
+// stop (vgc_roots_plan)
+__global vgc_data_scan_last = u64(0)
+const vgc_roots_small_data = u64(512 * 1024)
+const vgc_roots_small_threads = 4
+
+fn vgc_live_threads() int {
+	mut n := 0
+	for i in 0 .. vgc_heap.ncaches {
+		c := unsafe { vgc_cache(i) }
+		if c.registered && !c.finished {
+			n++
+		}
+	}
 	return n
 }
 
@@ -4453,6 +4469,7 @@ fn vgc_mark_roots() {
 	// https://github.com/cx-home/v/issues/125 V1: a new root scan for the untouched-page gate
 	// (vgc_tc_entry_for, vgc_platform.h): its entries' sums are read once a scan
 	C.vgc_tc_cycle()
+	data_b0 := C.vgc_dsc_get(0)
 	nseg := vgc_nseg
 	$if vgc_rootdiag ? {
 		vgc_rd_begin_cycle()
@@ -4491,6 +4508,7 @@ fn vgc_mark_roots() {
 			}
 		}
 	}
+	vgc_data_scan_last = C.vgc_dsc_get(0) - data_b0
 	// The per-thread cache slots, to the high-water mark only (cx-home/v#27): the
 	// tiny cursor and the in-flight mcache spans are load-bearing roots during
 	// thread create/exit churn (see above); the slots live in vgc_os_alloc'd
@@ -4506,7 +4524,7 @@ fn vgc_mark_roots() {
 		}
 		n := if left < vgc_cache_chunk_slots { left } else { vgc_cache_chunk_slots }
 		base := usize(C.vgc_cache_chunk(ci))
-		vgc_scan_range(base, base + usize(n) * usize(sizeof(VGC_Cache)), 0)
+		vgc_scan_data_words(base, base + usize(n) * usize(sizeof(VGC_Cache)), 0)
 		left -= n
 	}
 	// The suspend records are NOT scanned as a range (cx-home/cx-platform-store#74):
@@ -4595,11 +4613,6 @@ fn vgc_mark_roots() {
 // scanned: their tiny cursor and in-flight spans are load-bearing roots during
 // thread create/exit churn (see vgc_mark_roots).
 fn vgc_scan_data_range(lo usize, hi usize, worker int) {
-	dt0 := C.vgc_now_ns()
-	defer {
-		C.vgc_dsc_addk(4, C.vgc_now_ns() - dt0)
-		C.vgc_dsc_addk(6, 1)
-	}
 	// cx-home/v#27: the caches no longer sit inside vgc_heap (chunks, scanned to
 	// the high-water mark by vgc_mark_roots), so the whole struct is excluded.
 	heap_lo := usize(voidptr(&vgc_heap))
@@ -4727,19 +4740,39 @@ fn vgc_scan_touched(lo usize, hi usize, w int) {
 		0, 0, 0, 0, 0, 0, 0, 0]!
 	mut his := [usize(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 		0, 0, 0, 0, 0, 0, 0, 0]!
-	C.vgc_dsc_addk(7, 1)
-	tt0 := C.vgc_now_ns()
 	n := C.vgc_touched_ranges(lo, hi, &los[0], &his[0], 32)
-	C.vgc_dsc_addk(3, C.vgc_now_ns() - tt0)
 	for k in 0 .. n {
-		st0 := C.vgc_now_ns()
-		vgc_scan_range(los[k], his[k], w)
-		C.vgc_dsc_addk(5, C.vgc_now_ns() - st0)
-		if vgc_gctrace >= 2 {
-			C.vgc_dsc_add(u64(his[k] - los[k]))
-		}
+		vgc_scan_data_words(los[k], his[k], w)
+		C.vgc_dsc_add(u64(his[k] - los[k]))
 	}
 }
+
+// https://github.com/cx-home/v/issues/125 V1: vgc_scan_data_words scans a root range (the data
+// segments' touched pages, the per-thread cache records) as vgc_scan_range does, but reads the words
+// in C (vgc_word_candidates, vgc_platform.h): eight aligned words a pass, one unsigned compare each
+// against the arenas' bounds and the closure range — vgc_shade's own first two tests — and only the
+// words that pass are shaded. On the store journal-append row the touched data was 125 KB of mostly
+// small integers and addresses outside the heap: shading every non-zero word cost 14 us a collection.
+// The mark's object scans keep vgc_scan_range.
+fn vgc_scan_data_words(lo usize, hi usize, w int) {
+	$if vgc_rootdiag ? {
+		vgc_scan_range(lo, hi, w)
+		return
+	}
+	mut hits := [64]usize{}
+	mut addr := (lo + sizeof(usize) - 1) & ~(usize(sizeof(usize)) - 1)
+	for addr + sizeof(usize) <= hi {
+		mut next := hi
+		n := C.vgc_word_candidates(addr, hi, vgc_arena_lo, vgc_arena_hi, vgc_closure_lo, vgc_closure_lo +
+			vgc_closure_len, &hits[0], 64, &next)
+		for k in 0 .. n {
+			vgc_shade(C.vgc_load_word(hits[k]), w)
+		}
+		addr = next
+	}
+}
+
+fn C.vgc_word_candidates(a usize, hi usize, alo usize, ahi usize, blo usize, bhi usize, out &usize, cap int, next &usize) int
 
 // Scan a memory range conservatively, looking for pointers into the GC heap.
 // Each word-aligned value that looks like a heap pointer is treated as a root

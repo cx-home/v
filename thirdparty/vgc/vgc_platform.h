@@ -4220,6 +4220,8 @@ typedef struct { uintptr_t lo; uintptr_t hi; uint64_t stamp; uint64_t epoch; int
 static vgc_tc_entry vgc_tc_entries[8];
 static int vgc_tc_nentries;
 static uint64_t vgc_tc_epoch = 1; // a root scan's number (vgc_tc_cycle)
+static uint64_t vgc_tc_asked_total; // the pages asked about since exec (vgc_data_touched_test)
+static inline uint64_t vgc_tc_asked_pages(void) { return vgc_tc_asked_total; }
 static inline void vgc_tc_cycle(void) { vgc_tc_epoch++; }
 // the gate's entry for page address a, its skip decided once a scan (under vgc_tc_lock); 0 = ask
 static inline vgc_tc_entry* vgc_tc_entry_for(uintptr_t a) {
@@ -4262,6 +4264,7 @@ static inline vgc_tc_entry* vgc_tc_entry_for(uintptr_t a) {
 }
 #else
 static inline void vgc_tc_cycle(void) {}
+static inline uint64_t vgc_tc_asked_pages(void) { return 0; }
 #endif
 #if defined(__APPLE__) && defined(MINCORE_PAGED_OUT)
 static inline int vgc_touched_ranges(uintptr_t lo, uintptr_t hi, uintptr_t* los, uintptr_t* his, int max) {
@@ -4306,6 +4309,7 @@ static inline int vgc_touched_ranges(uintptr_t lo, uintptr_t hi, uintptr_t* los,
             }
             vgc_dsc[1] += (uint64_t)(j - i);
             vgc_dsc[2] += 1;
+            vgc_tc_asked_total += (uint64_t)(j - i);
             if (mincore((caddr_t)(base + i * ps), (size_t)((j - i) * ps), (char*)&vec[i]) != 0) {
                 if (e) e->armed = 0;
                 asked = 0;
@@ -4390,6 +4394,57 @@ static inline int vgc_touched_ranges(uintptr_t lo, uintptr_t hi, uintptr_t* los,
 #else
   #define VGC_WORD_MEMCPY memcpy
 #endif
+// https://github.com/cx-home/v/issues/125 V1: vgc_word_candidates — vgc_stack_candidates2's test at
+// aligned words only (a data range's words are typed: the compiler aligns them): up to cap addresses
+// in [a, hi) whose word lies in [alo, ahi) or [blo, bhi), in address order; *next is the first word
+// not read (hi once the range is done). vgc_scan_data_words shades each.
+VGC_NO_ASAN VGC_STACK_SCAN_FN int vgc_word_candidates(uintptr_t a, uintptr_t hi, uintptr_t alo, uintptr_t ahi,
+                                           uintptr_t blo, uintptr_t bhi, uintptr_t* out, int cap, uintptr_t* next) {
+    const uintptr_t W = sizeof(uintptr_t);
+    const uintptr_t span = ahi > alo ? ahi - alo : 0;
+    const uintptr_t bspan = bhi > blo ? bhi - blo : 0;
+    if (cap < 1) {
+        *next = a;
+        return 0;
+    }
+    if (hi < a || hi - a < W || (span == 0 && bspan == 0)) {
+        *next = hi;
+        return 0;
+    }
+    int n = 0;
+    while (hi - a >= 8 * W) {
+        const uintptr_t* p = (const uintptr_t*)a;
+        uintptr_t v0 = p[0], v1 = p[1], v2 = p[2], v3 = p[3], v4 = p[4], v5 = p[5], v6 = p[6], v7 = p[7];
+        unsigned m = (unsigned)((v0 - alo < span) | (v0 - blo < bspan)) | (unsigned)((v1 - alo < span) | (v1 - blo < bspan)) << 1
+            | (unsigned)((v2 - alo < span) | (v2 - blo < bspan)) << 2 | (unsigned)((v3 - alo < span) | (v3 - blo < bspan)) << 3
+            | (unsigned)((v4 - alo < span) | (v4 - blo < bspan)) << 4 | (unsigned)((v5 - alo < span) | (v5 - blo < bspan)) << 5
+            | (unsigned)((v6 - alo < span) | (v6 - blo < bspan)) << 6 | (unsigned)((v7 - alo < span) | (v7 - blo < bspan)) << 7;
+        if (m != 0) {
+            for (unsigned k = 0; k < 8; k++) {
+                if ((m >> k) & 1u) {
+                    out[n++] = a + k * W;
+                    if (n == cap) {
+                        *next = a + (k + 1) * W;
+                        return n;
+                    }
+                }
+            }
+        }
+        a += 8 * W;
+    }
+    for (; hi - a >= W; a += W) {
+        const uintptr_t v = *(const uintptr_t*)a;
+        if ((v - alo < span) | (v - blo < bspan)) {
+            out[n++] = a;
+            if (n == cap) {
+                *next = a + W;
+                return n;
+            }
+        }
+    }
+    *next = hi;
+    return n;
+}
 // cx-home/v#105 R5: vgc_stack_candidates2 reads the words once for two ranges, [alo, ahi) (the arenas'
 // bounds) and [blo, bhi) (the closure range; empty when no closure exists), instead of a second byte
 // pass over every stack for the closure range: one more unsigned compare a word.

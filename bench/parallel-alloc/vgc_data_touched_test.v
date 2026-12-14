@@ -16,6 +16,12 @@
 //     one 1,024-page mincore block on 4 KB and on 16 KB pages. The first shape
 //     asked only when a range fit one block and scanned it whole otherwise, so
 //     with 4 KB pages (x86-64) even the 8 MB table was read on every cycle.
+//   - https://github.com/cx-home/v/issues/125 V1: once the collections have
+//     asked about the table's pages and nothing has touched a page of its map
+//     entry since, the later collections do not ask about them again — mincore
+//     costs ~0.3-1 us a page on darwin, and every cycle asked about every
+//     never-touched page (38 pages, most of the data phase, on the store
+//     journal-append row).
 //
 // Run: ./v -gc e test bench/parallel-alloc/vgc_data_touched_test.v
 module main
@@ -28,6 +34,8 @@ fn C.vgc_dt_resident_pages() int
 fn C.vgc_dt_huge_get(i int) voidptr
 fn C.vgc_dt_huge_set(i int, p voidptr)
 fn C.vgc_dt_huge_resident_pages() int
+fn C.vgc_tc_asked_pages() u64
+fn C.vgc_dt_table_pages() int
 
 @[heap]
 struct Payload {
@@ -75,6 +83,25 @@ fn test_an_untouched_bss_table_stays_out_of_core() {
 	}
 	after := C.vgc_dt_resident_pages()
 	assert after <= before, 'the collections faulted ${after - before} untouched page(s) of the .bss table in (before ${before}, after ${after})'
+}
+
+// https://github.com/cx-home/v/issues/125 V1
+fn test_an_untouched_table_is_not_asked_about_on_every_collection() {
+	if C.vgc_dt_resident_pages() < 0 {
+		return // no paged-out bit here: the range is scanned whole, nothing is asked
+	}
+	for _ in 0 .. 3 {
+		_ := churn()
+		gc_collect()
+	}
+	a0 := C.vgc_tc_asked_pages()
+	for _ in 0 .. 6 {
+		_ := churn()
+		gc_collect()
+	}
+	asked := C.vgc_tc_asked_pages() - a0
+	pages := C.vgc_dt_table_pages()
+	assert asked < u64(pages), 'six collections asked mincore about ${asked} pages; the untouched table alone is ${pages} pages, so it was asked about again'
 }
 
 fn test_an_object_held_only_from_a_freshly_written_page_survives() {
