@@ -3834,6 +3834,15 @@ fn vgc_bl_run(self_idx int, side &u8, nsp int) {
 		}
 		vgc_bl_on = 0
 		vgc_bl_kind = 0
+		// https://github.com/cx-home/v/issues/133 (the keeper's read of
+		// https://github.com/cx-home/v/issues/132): nothing of the pass stays
+		// behind. vgc_bl_side is address-sized, so the data scan reads it, and
+		// the side table is unmapped by the caller: a later arena carved there
+		// would have its first object rooted by this word. vgc_bl_a / vgc_bl_b
+		// are u64 scalars (vnoscan, never roots); zeroed for the next reader.
+		vgc_bl_side = 0
+		vgc_bl_a = 0
+		vgc_bl_b = 0
 		vgc_roots_par_n = saved_par
 		vgc_mark_nworkers_cur = saved_n
 		C.vgc_say(0x194a, vgc_bl_root_edges)
