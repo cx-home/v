@@ -38,6 +38,7 @@ __global vgc_stat_mach_suspends = u64(0)
 // mach-o data segments x 2 images, or the writable ELF PT_LOADs of both.
 __global vgc_seg_lo = [8]usize{}
 __global vgc_seg_hi = [8]usize{}
+__global vgc_stw_plan_ns = u64(0)
 __global vgc_nseg = int(0)
 
 // cx #973: derive + cache the data-segment root ranges. Called from vgc_init
@@ -349,6 +350,7 @@ fn vgc_gc_start() {
 	// resume loop. cx-home/v#28: every suspend is two passes — request for all,
 	// then settle (ack) for all — so N parked stragglers cost one scheduling
 	// latency per cycle, not N.
+	vgc_stw_plan_ns = C.vgc_now_ns() - vgc_gc_t0 // https://github.com/cx-home/v/issues/125 V1
 	vgc_stw_stop(self_idx)
 
 	// Clear mark bits on all spans (prepare for new cycle); a minor cycle keeps
@@ -3457,6 +3459,7 @@ fn vgc_gc_start_concurrent() {
 	C.vgc_trace(5, self_idx, u64(vgc_heap.gc_cycle), u64(vgc_heap.ncaches)) // GC_BEG
 
 	// ===== STOP 1: the snapshot of the roots =====
+	vgc_stw_plan_ns = C.vgc_now_ns() - vgc_gc_t0 // https://github.com/cx-home/v/issues/125 V1: the stw phase's plan / stop split (a duration: a scanned global)
 	vgc_stw_stop(self_idx)
 	vgc_ph[0] = C.vgc_now_ns()
 	vgc_phi[0] = vgc_instr_now()
@@ -3917,6 +3920,35 @@ fn vgc_gctrace_emit() {
 			vgc_ph[7]), vgc_ph_us(vgc_ph[7], vgc_gc_last_end), seg / 1024, in_use,
 			u64(vgc_mark_nworkers_cur), u64(vgc_walk_nworkers_cur), vgc_ph_swalk_ns / 1000,
 			vgc_ph_sapply_ns / 1000, mshare)
+		// https://github.com/cx-home/v/issues/125 V1: the fixed cost's parts
+		C.vgc__ws(c'[gc ')
+		C.vgc__wdec(u64(vgc_heap.gc_cycle))
+		C.vgc__ws(c'] fixed plan=')
+		C.vgc__wdec(vgc_stw_plan_ns / 1000)
+		C.vgc__ws(c' stop=')
+		C.vgc__wdec(vgc_ph_us(vgc_gc_t0 + vgc_stw_plan_ns, vgc_ph[0]))
+		C.vgc__ws(c'us ncaches=')
+		C.vgc__wdec(u64(vgc_heap.ncaches))
+		C.vgc__ws(c' rootsn=')
+		C.vgc__wdec(u64(vgc_roots_par_n))
+		C.vgc__ws(c' dscan=')
+		C.vgc__wdec(C.vgc_dsc_get(0) / 1024)
+		C.vgc__ws(c'KB asked=')
+		C.vgc__wdec(C.vgc_dsc_get(1))
+		C.vgc__ws(c' calls=')
+		C.vgc__wdec(C.vgc_dsc_get(2))
+		C.vgc__ws(c' tr=')
+		C.vgc__wdec(C.vgc_dsc_get(3) / 1000)
+		C.vgc__ws(c'us rng=')
+		C.vgc__wdec(C.vgc_dsc_get(4) / 1000)
+		C.vgc__ws(c'us scan=')
+		C.vgc__wdec(C.vgc_dsc_get(5) / 1000)
+		C.vgc__ws(c'us segs=')
+		C.vgc__wdec(C.vgc_dsc_get(6))
+		C.vgc__ws(c' gaps=')
+		C.vgc__wdec(C.vgc_dsc_get(7))
+		C.vgc__ws(c'\n')
+		C.vgc_dsc_reset()
 		$if vgc_concurrent ? {
 			// cx-home/v#15: the permanent generation's share of the cycle
 			if vgc_perm_on != 0 {
@@ -4533,6 +4565,11 @@ fn vgc_mark_roots() {
 // scanned: their tiny cursor and in-flight spans are load-bearing roots during
 // thread create/exit churn (see vgc_mark_roots).
 fn vgc_scan_data_range(lo usize, hi usize, worker int) {
+	dt0 := C.vgc_now_ns()
+	defer {
+		C.vgc_dsc_addk(4, C.vgc_now_ns() - dt0)
+		C.vgc_dsc_addk(6, 1)
+	}
 	// cx-home/v#27: the caches no longer sit inside vgc_heap (chunks, scanned to
 	// the high-water mark by vgc_mark_roots), so the whole struct is excluded.
 	heap_lo := usize(voidptr(&vgc_heap))
@@ -4649,14 +4686,27 @@ fn vgc_scan_data_range(lo usize, hi usize, worker int) {
 // zeroed page in, so the scan kept the whole data segment resident and spent
 // about half its time on zero pages. Off darwin (or on any mincore failure)
 // the range is scanned whole, as before.
+fn C.vgc_dsc_add(b u64)
+fn C.vgc_dsc_get(k int) u64
+fn C.vgc_dsc_reset()
+fn C.vgc_dsc_addk(k int, b u64)
+
 fn vgc_scan_touched(lo usize, hi usize, w int) {
 	mut los := [usize(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 		0, 0, 0, 0, 0, 0, 0, 0]!
 	mut his := [usize(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 		0, 0, 0, 0, 0, 0, 0, 0]!
+	C.vgc_dsc_addk(7, 1)
+	tt0 := C.vgc_now_ns()
 	n := C.vgc_touched_ranges(lo, hi, &los[0], &his[0], 32)
+	C.vgc_dsc_addk(3, C.vgc_now_ns() - tt0)
 	for k in 0 .. n {
+		st0 := C.vgc_now_ns()
 		vgc_scan_range(los[k], his[k], w)
+		C.vgc_dsc_addk(5, C.vgc_now_ns() - st0)
+		if vgc_gctrace >= 2 {
+			C.vgc_dsc_add(u64(his[k] - los[k]))
+		}
 	}
 }
 

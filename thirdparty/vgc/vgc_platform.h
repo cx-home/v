@@ -4114,6 +4114,13 @@ static int vgc_tc_nwindows;
 // taking one new window wrote two bases into it, and a slice then read another
 // window's page bits as its own: untouched .bss pages faulted in).
 static volatile uint32_t vgc_tc_lock;
+// https://github.com/cx-home/v/issues/125 V1 (VGC_GCTRACE=2): a cycle's data-scan bytes, the pages
+// asked of mincore, its calls and the time in vgc_touched_ranges; reset by the trace each cycle
+static uint64_t vgc_dsc[8]; // bytes, asked, calls, ns, range ns, scan ns, segs
+static inline void vgc_dsc_add(uint64_t b) { __atomic_fetch_add(&vgc_dsc[0], b, __ATOMIC_RELAXED); }
+static inline void vgc_dsc_addk(int k, uint64_t b) { __atomic_fetch_add(&vgc_dsc[k & 7], b, __ATOMIC_RELAXED); }
+static inline uint64_t vgc_dsc_get(int k) { return __atomic_load_n(&vgc_dsc[k & 7], __ATOMIC_RELAXED); }
+static inline void vgc_dsc_reset(void) { for (int k = 0; k < 8; k++) __atomic_store_n(&vgc_dsc[k], 0, __ATOMIC_RELAXED); }
 static inline int vgc_static_tables(uintptr_t* los, uintptr_t* his) {
     // cx-home/v#69: the address maps and the chunk card tables are mapped
     // (vgc_addr_tables_init), outside the data segments; their pointers are left out
@@ -4221,6 +4228,8 @@ static inline int vgc_touched_ranges(uintptr_t lo, uintptr_t hi, uintptr_t* los,
             while (j < npages && !(w && ((w->bits[(off + j) >> 6] >> ((off + j) & 63)) & 1))) {
                 j++;
             }
+            vgc_dsc[1] += (uint64_t)(j - i);
+            vgc_dsc[2] += 1;
             if (mincore((caddr_t)(base + i * ps), (size_t)((j - i) * ps), (char*)&vec[i]) != 0) {
                 asked = 0;
                 break;
