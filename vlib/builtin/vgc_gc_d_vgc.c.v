@@ -3932,7 +3932,39 @@ fn vgc_gctrace_emit() {
 			vgc_ph[7]), vgc_ph_us(vgc_ph[7], vgc_gc_last_end), seg / 1024, in_use,
 			u64(vgc_mark_nworkers_cur), u64(vgc_walk_nworkers_cur), vgc_ph_swalk_ns / 1000,
 			vgc_ph_sapply_ns / 1000, mshare)
-		// https://github.com/cx-home/v/issues/125 V1: the fixed cost's parts
+		$if vgc_concurrent ? {
+			// cx-home/v#15: the permanent generation's share of the cycle
+			if vgc_perm_on != 0 {
+				C.vgc_gctrace_perm(u64(vgc_heap.gc_cycle), vgc_perm_spans, vgc_perm_bytes / 1024,
+					vgc_cm_rescan_spans, vgc_cm_rescan_objs, vgc_perm_young_objs,
+					vgc_perm_rescan_ns / 1000, vgc_cm_verify_missed, u64(if vgc_perm_promoted_cycle == vgc_heap.gc_cycle {
+					1
+				} else {
+					0
+				}))
+			}
+			// cx-home/v#56 step 1: the young regime's cards at the cycle's end
+			if vgc_minor_this_cycle {
+				// cx-home/v#56 step 2: the minor cycle's shape
+				C.vgc_gctrace_minor(u64(vgc_heap.gc_cycle), vgc_minor_count, vgc_minor_last_spans,
+					vgc_minor_last_objs, vgc_cm_verify_missed)
+			} else if vgc_young_on != 0 {
+				C.vgc_gctrace_young(u64(vgc_heap.gc_cycle), vgc_young_cards_last)
+			}
+			// cx-private#1910: the concurrent cycle's shape — the two stops, the
+			// middle, the termination re-scan's spans/objects and time
+			if vgc_cm_this_cycle {
+				C.vgc_gctrace_cm(u64(vgc_heap.gc_cycle), vgc_cm_stop1_ns / 1000,
+					vgc_cm_middle_ns / 1000, vgc_cm_stop2_ns / 1000, vgc_cm_rescan_ns / 1000,
+					vgc_cm_rescan_spans, vgc_cm_rescan_objs, vgc_cm_verify_missed,
+					vgc_cm_born_last / 1024, u64(if vgc_cm_cut_last { 1 } else { 0 }),
+					vgc_cm_stop1_spans, vgc_cm_stop1_objs)
+			}
+		}
+	}
+	// https://github.com/cx-home/v/issues/125 V1: the fixed cost's parts — the cycle's last trace line
+	// (after its cm line: vgc_cm_born_test pairs a cm line with the marked= line at most 8 lines above it)
+	if vgc_gctrace >= 2 {
 		C.vgc__ws(c'[gc ')
 		C.vgc__wdec(u64(vgc_heap.gc_cycle))
 		C.vgc__ws(c'] fixed plan=')
@@ -3972,35 +4004,6 @@ fn vgc_gctrace_emit() {
 		C.vgc__wdec(C.vgc_dsc_get(15))
 		C.vgc__ws(c'\n')
 		C.vgc_dsc_reset()
-		$if vgc_concurrent ? {
-			// cx-home/v#15: the permanent generation's share of the cycle
-			if vgc_perm_on != 0 {
-				C.vgc_gctrace_perm(u64(vgc_heap.gc_cycle), vgc_perm_spans, vgc_perm_bytes / 1024,
-					vgc_cm_rescan_spans, vgc_cm_rescan_objs, vgc_perm_young_objs,
-					vgc_perm_rescan_ns / 1000, vgc_cm_verify_missed, u64(if vgc_perm_promoted_cycle == vgc_heap.gc_cycle {
-					1
-				} else {
-					0
-				}))
-			}
-			// cx-home/v#56 step 1: the young regime's cards at the cycle's end
-			if vgc_minor_this_cycle {
-				// cx-home/v#56 step 2: the minor cycle's shape
-				C.vgc_gctrace_minor(u64(vgc_heap.gc_cycle), vgc_minor_count, vgc_minor_last_spans,
-					vgc_minor_last_objs, vgc_cm_verify_missed)
-			} else if vgc_young_on != 0 {
-				C.vgc_gctrace_young(u64(vgc_heap.gc_cycle), vgc_young_cards_last)
-			}
-			// cx-private#1910: the concurrent cycle's shape — the two stops, the
-			// middle, the termination re-scan's spans/objects and time
-			if vgc_cm_this_cycle {
-				C.vgc_gctrace_cm(u64(vgc_heap.gc_cycle), vgc_cm_stop1_ns / 1000,
-					vgc_cm_middle_ns / 1000, vgc_cm_stop2_ns / 1000, vgc_cm_rescan_ns / 1000,
-					vgc_cm_rescan_spans, vgc_cm_rescan_objs, vgc_cm_verify_missed,
-					vgc_cm_born_last / 1024, u64(if vgc_cm_cut_last { 1 } else { 0 }),
-					vgc_cm_stop1_spans, vgc_cm_stop1_objs)
-			}
-		}
 	}
 }
 
