@@ -6,13 +6,13 @@
 // unguarded, clang cut it, and an optimized cx kept a source sequence's element pointer only at
 // sp+0x7c7, which the scan never read — the element was freed and a fold answered over another
 // value. Every such temporary of a cuttable type now carries its guard, in each shape below: an
-// `if` with `!` and with `?`, a `match`, a nested `if`, a multi-return; the `or { }` block that
+// `if` with `!` and with `?`, a `match` with `!` and with `?`, a nested `if`, a multi-return; the `or { }` block that
 // answers a value (already guarded: its temporaries are indented) is kept as a check.
 import os
 
 const vgc_bt_vexe = @VEXE
 
-const vgc_bt_src = "module main\n\nstruct Pl {\n\ta int\n}\n\nstruct Nd {\n\tk u8\n\tf u16\n\tp &Pl = unsafe { nil }\n}\n\nfn mk(i int) !Nd {\n\tif i < 0 {\n\t\treturn error('neg')\n\t}\n\treturn Nd{k: 1, p: &Pl{a: i}}\n}\n\nfn mko(i int) ?Nd {\n\tif i < 0 {\n\t\treturn none\n\t}\n\treturn Nd{k: 1, p: &Pl{a: i}}\n}\n\nfn two(i int) !(Nd, Nd) {\n\tif i < 0 {\n\t\treturn error('neg')\n\t}\n\treturn Nd{k: 1, p: &Pl{a: i}}, Nd{k: 2, p: &Pl{a: i + 1}}\n}\n\nfn if_res(c bool, i int) !int {\n\tx := if c { mk(i)! } else { mk(i + 1)! }\n\treturn x.p.a\n}\n\nfn if_opt(c bool, i int) ?int {\n\tx := if c { mko(i)? } else { mko(i + 1)? }\n\treturn x.p.a\n}\n\nfn match_res(k int, i int) !int {\n\tx := match k {\n\t\t0 { mk(i)! }\n\t\t1 { mk(i + 1)! }\n\t\telse { mk(i + 2)! }\n\t}\n\treturn x.p.a\n}\n\nfn or_val(i int) int {\n\tx := mk(i) or { mk(0) or { Nd{} } }\n\treturn x.p.a\n}\n\nfn nested(c bool, d bool, i int) !int {\n\tx := if c {\n\t\tif d { mk(i)! } else { mk(i + 1)! }\n\t} else {\n\t\tmk(i + 2)!\n\t}\n\treturn x.p.a\n}\n\nfn multi(c bool, i int) !int {\n\ta, b := if c { two(i)! } else { two(i + 1)! }\n\treturn a.p.a + b.p.a\n}\n\nfn main() {\n\tprintln(if_res(true, 1) or { 0 } + (if_opt(true, 1) or { 0 }) + (match_res(1, 1) or { 0 }) + or_val(1) + (nested(true, false, 1) or { 0 }) + (multi(true, 1) or { 0 }))\n}\n"
+const vgc_bt_src = "module main\n\nstruct Pl {\n\ta int\n}\n\nstruct Nd {\n\tk u8\n\tf u16\n\tp &Pl = unsafe { nil }\n}\n\nfn mk(i int) !Nd {\n\tif i < 0 {\n\t\treturn error('neg')\n\t}\n\treturn Nd{k: 1, p: &Pl{a: i}}\n}\n\nfn mko(i int) ?Nd {\n\tif i < 0 {\n\t\treturn none\n\t}\n\treturn Nd{k: 1, p: &Pl{a: i}}\n}\n\nfn two(i int) !(Nd, Nd) {\n\tif i < 0 {\n\t\treturn error('neg')\n\t}\n\treturn Nd{k: 1, p: &Pl{a: i}}, Nd{k: 2, p: &Pl{a: i + 1}}\n}\n\nfn if_res(c bool, i int) !int {\n\tx := if c { mk(i)! } else { mk(i + 1)! }\n\treturn x.p.a\n}\n\nfn if_opt(c bool, i int) ?int {\n\tx := if c { mko(i)? } else { mko(i + 1)? }\n\treturn x.p.a\n}\n\nfn match_res(k int, i int) !int {\n\tx := match k {\n\t\t0 { mk(i)! }\n\t\t1 { mk(i + 1)! }\n\t\telse { mk(i + 2)! }\n\t}\n\treturn x.p.a\n}\n\nfn match_opt(k int, i int) ?int {\n\tx := match k {\n\t\t0 { mko(i)? }\n\t\t1 { mko(i + 1)? }\n\t\telse { mko(i + 2)? }\n\t}\n\treturn x.p.a\n}\n\nfn or_val(i int) int {\n\tx := mk(i) or { mk(0) or { Nd{} } }\n\treturn x.p.a\n}\n\nfn nested(c bool, d bool, i int) !int {\n\tx := if c {\n\t\tif d { mk(i)! } else { mk(i + 1)! }\n\t} else {\n\t\tmk(i + 2)!\n\t}\n\treturn x.p.a\n}\n\nfn multi(c bool, i int) !int {\n\ta, b := if c { two(i)! } else { two(i + 1)! }\n\treturn a.p.a + b.p.a\n}\n\nfn main() {\n\tprintln(if_res(true, 1) or { 0 } + (if_opt(true, 1) or { 0 }) + (match_res(1, 1) or { 0 }) + (match_opt(1, 1) or { 0 }) + or_val(1) + (nested(true, false, 1) or { 0 }) + (multi(true, 1) or { 0 }))\n}\n"
 
 fn gen_c(flags string) string {
 	tmp_dir := os.join_path(os.vtmp_dir(), 'vgc_bt_codegen_${os.getpid()}')
@@ -63,6 +63,7 @@ fn test_every_unwrap_temporary_of_a_branch_carries_its_guard() {
 	check_fn(c, '_result_int main__if_res(bool c, int i) {', 2)
 	check_fn(c, '_option_int main__if_opt(bool c, int i) {', 2)
 	check_fn(c, '_result_int main__match_res(int k, int i) {', 3)
+	check_fn(c, '_option_int main__match_opt(int k, int i) {', 3)
 	check_fn(c, 'int main__or_val(int i) {', 2)
 	check_fn(c, '_result_int main__nested(bool c, bool d, int i) {', 3)
 	check_fn(c, '_result_int main__multi(bool c, int i) {', 2)
