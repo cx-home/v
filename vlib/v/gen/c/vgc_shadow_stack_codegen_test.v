@@ -143,3 +143,44 @@ fn test_a_declaration_after_a_branch_close_and_a_discard_get_their_guard() {
 	main_body := fn_body(c, 'void main__main(void) {')
 	assert main_body.contains('{main__Wide _ = w; vgc_ss_ref8(_, 0 + __builtin_offsetof(main__Wide, buf), 8);}'), main_body
 }
+
+// cx-home/v#131: a struct literal with an `if` expression among its fields is
+// written through a temporary — `T _t1 = (T){..}; T r = _t1;`. Since
+// cx-home/v#129 every local carries its guard, and for a type the walk cannot
+// place (Big: a fixed array of 200 structs) the guard is vgc_ss_pin, which
+// keeps the local whole in its own stack slot: the temporary doubled the struct
+// in the frame (cx's code__run_compiled_y held two code__CRun, 1,104 B more in
+// a frame every level of an evaluator recursion holds). The temporary, named
+// nowhere else, is not written: `T r = (T){..}; vgc_ss_pin(&r);`. A local that
+// is named again (mk2's t) stays as it is. And a `&map[..]..` parameter is a
+// pointer — one word, nothing to cut — and gets no pin.
+const vgc_ss_moved_src = "struct Ref {\nmut:\n\ts string\n\tn int\n}\n\nstruct Big {\nmut:\n\ttag u8\n\tfv  [200]Ref\n\tp   &int = unsafe { nil }\n\tk   int\n}\n\n@[noinline]\nfn use(mut r Big) int {\n\tr.k++\n\treturn r.k + r.fv[0].n\n}\n\n@[noinline]\nfn held(m &map[string]int, c bool) int {\n\treturn if c { m.len } else { 0 }\n}\n\n@[noinline]\nfn mk(p &int, c bool) int {\n\tmut r := Big{\n\t\tp: if c { unsafe { nil } } else { unsafe { p } }\n\t\tk: 3\n\t}\n\treturn use(mut r)\n}\n\n@[noinline]\nfn mk2(p &int, c bool) int {\n\tt := Big{\n\t\tp: if c { unsafe { nil } } else { unsafe { p } }\n\t\tk: 4\n\t}\n\tmut a := t\n\tmut b := t\n\treturn use(mut a) + use(mut b)\n}\n\nfn main() {\n\tx := 5\n\tm := {\n\t\t'a': 1\n\t}\n\tprintln(mk(&x, false) + mk2(&x, true) + held(&m, true))\n}\n"
+
+fn test_a_pinned_temporary_only_moved_into_a_local_is_not_written() {
+	tmp_dir := os.join_path(os.vtmp_dir(), 'vgc_ss_moved_${os.getpid()}')
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	src := os.join_path(os.real_path(tmp_dir), 'vgc_ss_moved.vv')
+	os.write_file(src, vgc_ss_moved_src) or { panic(err) }
+	cmd := '${os.quoted_path(vgc_ss_codegen_vexe)} -gc e -o - ${os.quoted_path(src)}'
+	res := os.execute(cmd)
+	os.rmdir_all(tmp_dir) or {}
+	assert res.exit_code == 0, '${cmd}\n${res.output}'
+	c := res.output
+	mk := fn_body(c, 'int main__mk(int* p, bool c) {')
+	assert mk != '', c
+	assert mk.contains('\tmain__Big r = ((main__Big){'), mk
+	assert mk.contains('; vgc_ss_pin(&r);'), mk
+	assert !mk.contains('_t1'), mk
+	assert mk.count('vgc_ss_pin(') == 1, mk
+	// t is named twice after its declaration: it stays, with its pin, and so do
+	// the two locals it is copied into
+	mk2 := fn_body(c, 'int main__mk2(int* p, bool c) {')
+	assert mk2 != '', c
+	assert mk2.count('vgc_ss_pin(') >= 3, mk2
+	assert mk2.contains('main__Big a = t; vgc_ss_pin(&a);'), mk2
+	assert mk2.contains('main__Big b = t; vgc_ss_pin(&b);'), mk2
+	// a pointer parameter is not pinned
+	held := fn_body(c, 'int main__held(Map_string_int* m, bool c) {')
+	assert held != '', c
+	assert !held.contains('vgc_ss_pin('), held
+}

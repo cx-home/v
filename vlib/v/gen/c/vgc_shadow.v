@@ -480,7 +480,7 @@ fn vgc_ss_depth_delta(line string, depth int) int {
 // only the escape in the callee's body, inlined with it, reaches that copy.
 fn (mut g Gen) vgc_ss_escapes(body string, params []string) string {
 	g.vgc_ss_refresh()
-	lines := body.split('\n')
+	lines := g.vgc_ss_merge_moved(body.split('\n'), body)
 	mut out := []string{cap: lines.len + params.len}
 	mut pending := ''
 	mut depth := 0
@@ -577,6 +577,99 @@ fn (mut g Gen) vgc_ss_escapes(body string, params []string) string {
 		}
 	}
 	return out.join('\n')
+}
+
+// vgc_ss_ident_count: how many times the identifier name stands in s as a whole
+// word (not as a part of a longer identifier)
+fn vgc_ss_ident_count(s string, name string) int {
+	mut n := 0
+	mut k := 0
+	for {
+		j := s.index_after(name, k) or { break }
+		e := j + name.len
+		k = e
+		if j > 0 && (s[j - 1].is_letter() || s[j - 1].is_digit() || s[j - 1] == `_`) {
+			continue
+		}
+		if e < s.len && (s[e].is_letter() || s[e].is_digit() || s[e] == `_`) {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// vgc_ss_merge_moved (cx-home/v#131): a temporary that is only moved whole into
+// the local declared on the next line —
+//	T _tN = <init>;
+//	T x = _tN;
+// with _tN named nowhere else in the function — is written as `T x = <init>;`:
+// the same C, one local less. Since cx-home/v#129 every local carries its guard,
+// and for a type the walk cannot place the guard is vgc_ss_pin, which keeps the
+// local whole in its own stack slot: the temporary of a struct literal then
+// doubled its struct in the frame (cx's code__run_compiled_y: `mut r := CRun{..}`
+// with an `if` expression among its fields, 1,104 B more in a frame every level
+// of an evaluator recursion holds — 5.13 KB a level against 4.08 KB). No guard
+// is dropped: the storage it guarded is gone. Only for the pinned types (a
+// guarded temporary of another type keeps its registers and costs no slot).
+fn (mut g Gen) vgc_ss_merge_moved(lines []string, body string) []string {
+	if !body.contains(' = _t') {
+		return lines
+	}
+	mut out := []string{cap: lines.len}
+	mut i := 0
+	for i < lines.len {
+		line := lines[i]
+		if i + 1 < lines.len {
+			merged := g.vgc_ss_merge_one(line, lines[i + 1], body)
+			if merged != '' {
+				out << merged
+				i += 2
+				continue
+			}
+		}
+		out << line
+		i++
+	}
+	return out
+}
+
+fn (mut g Gen) vgc_ss_merge_one(line string, next string, body string) string {
+	mut i := 0
+	for i < line.len && (line[i] == `\t` || line[i] == ` `) {
+		i++
+	}
+	te := vgc_ss_ident_end(line, i)
+	if te == i || te + 3 >= line.len || line[te] != ` ` || line[te + 1] != `_`
+		|| line[te + 2] != `t` {
+		return ''
+	}
+	ns := te + 1
+	ne := vgc_ss_ident_end(line, ns)
+	tmp := line[ns..ne]
+	if tmp.len < 3 || !tmp[2..].bytes().all(it.is_digit()) || !line[ne..].starts_with(' = ')
+		|| !line.ends_with(';') {
+		return ''
+	}
+	ctype := line[i..te]
+	head := line[..te + 1]
+	if !next.starts_with(head) || !next.ends_with(' = ${tmp};') {
+		return ''
+	}
+	x := next[head.len..next.len - tmp.len - 4]
+	if x == '' || vgc_ss_ident_end(x, 0) != x.len {
+		return ''
+	}
+	refs := g.vgc_ss_refs_of(ctype)
+	if refs.len != 1 || refs[0] != '&' {
+		return ''
+	}
+	init := line[ne..]
+	if vgc_ss_depth_delta(init, 0) != 0 || vgc_ss_ident_count(init, x) != 0
+		|| vgc_ss_ident_count(body, tmp) != 2 {
+		return ''
+	}
+	return head + x + init
 }
 
 // vgc_ss_append adds the escape text after the declaration's statement: at the
