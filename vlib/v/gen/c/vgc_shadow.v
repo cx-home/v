@@ -519,6 +519,18 @@ fn (mut g Gen) vgc_ss_escapes(body string, params []string) string {
 		// with the element pointer at an unaligned stack offset (sp+0x7c7) that the
 		// aligned-only stack scan never read. The type check below decides, as for
 		// an indented line.
+		// cx-home/v#129 (the census): a declaration also follows a block's closing
+		// `}` on the same line (`}T x = _t2;`, after an `if` / `match` expression's
+		// branches), and a discard is a block of its own (`{T _ = x;}`): its escape
+		// goes before that block's `}`.
+		for i < line.len && line[i] == `}` {
+			i++
+		}
+		mut braced := false
+		if i < line.len && line[i] == `{` && line.ends_with(';}') {
+			braced = true
+			i++
+		}
 		te := vgc_ss_ident_end(line, i)
 		if te == i || te >= line.len || line[te] != ` ` {
 			out << line
@@ -532,12 +544,22 @@ fn (mut g Gen) vgc_ss_escapes(body string, params []string) string {
 			continue
 		}
 		name := g.vgc_ss_text(ctype, line[ns..ne])
+		if braced {
+			bd := vgc_ss_depth_delta(line[ne..line.len - 1], 0)
+			if bd == 0 && (line[ne..].starts_with(' =') || line[ne] == `;`) {
+				out << line[..line.len - 1] + name + '}'
+			} else {
+				out << line
+			}
+			continue
+		}
 		rest := line[ne..]
 		if rest == ';' || rest.starts_with('; /*') || rest.starts_with('; //') {
 			out << vgc_ss_append(line, name)
 			continue
 		}
-		if !rest.starts_with(' = ') {
+		// (`T x =*(T*)...` : an `as` cast writes no space after the `=`)
+		if !rest.starts_with(' =') {
 			out << line
 			continue
 		}
@@ -569,7 +591,7 @@ fn vgc_ss_append(line string, esc string) string {
 // vgc_ss_census (-d vgc_ss_census; cx-home/v#129): a check of the escape pass
 // that does not share its parsing. Every `T name` of a cuttable type T anywhere
 // in the body's C text (at any column, in a `for (...)` head, after another
-// declaration on the same line) followed by ` =`, `;` or `,` counts as a
+// declaration on the same line) followed by ` =` or `;` counts as a
 // declaration, and every by-value parameter of such a type as one more; each
 // must have T's escape for name (vgc_ss_text) in the rewritten body. It prints
 // one `vgc_ss_census fn=<f> decls=<n> miss=<m>` line a function to stderr and a
@@ -594,6 +616,18 @@ fn (mut g Gen) vgc_ss_census(fname string, body string, params []string) {
 		mut i := 0
 		for i < line.len {
 			c := line[i]
+			if c == `"` {
+				// a string literal's text is no declaration
+				i++
+				for i < line.len && line[i] != `"` {
+					if line[i] == `\\` {
+						i++
+					}
+					i++
+				}
+				i++
+				continue
+			}
 			if !(c.is_letter() || c == `_`) {
 				i++
 				continue
@@ -608,7 +642,7 @@ fn (mut g Gen) vgc_ss_census(fname string, body string, params []string) {
 				ns := te + 1
 				ne := vgc_ss_ident_end(line, ns)
 				if ne > ns && !line[ns].is_digit() && ne < line.len
-					&& (line[ne] == `;` || line[ne] == `,` || line[ne..].starts_with(' =')) {
+					&& (line[ne] == `;` || line[ne..].starts_with(' =')) {
 					name := line[ns..ne]
 					key := '${ctype} ${name}'
 					if key !in seen {

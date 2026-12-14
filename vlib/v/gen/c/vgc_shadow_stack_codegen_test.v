@@ -118,3 +118,28 @@ fn test_every_by_value_parameter_and_local_passed_whole_gets_its_guard() {
 	main_body := fn_body(c, 'void main__main(void) {')
 	assert main_body.contains(guard), main_body
 }
+
+// cx-home/v#129 (the census, -d vgc_ss_census, over cx's C): two more places a
+// declaration sits. A `match` expression whose branch has statements ends its
+// branches with `}` and writes the declaration after it on the same line
+// (`}main__Wide res = _t1;`); a discard is a block of its own
+// (`{main__Wide _ = w;}`), whose escape goes before its `}`. Both went without
+// an escape: with R1 + R2 alone cx's C had 62 declarations left bare, these
+// two shapes and `T x =*(T*)...` (an `as` cast with no space after the `=`).
+const vgc_ss_shapes_src = "struct Wide {\n\ttag u8\n\tbuf []u8\n}\n\nfn mk(n int) Wide {\n\treturn Wide{tag: 1, buf: []u8{len: n}}\n}\n\nfn pick(name string) u8 {\n\tres := match name {\n\t\t'a' {\n\t\t\tk := name.len + 1\n\t\t\tmk(k)\n\t\t}\n\t\t'b' { mk(2) }\n\t\telse { mk(3) }\n\t}\n\treturn res.tag\n}\n\nfn main() {\n\tw := mk(2)\n\t_ := w\n\tprintln(pick('a'))\n}\n"
+
+fn test_a_declaration_after_a_branch_close_and_a_discard_get_their_guard() {
+	tmp_dir := os.join_path(os.vtmp_dir(), 'vgc_ss_shapes_${os.getpid()}')
+	os.mkdir_all(tmp_dir) or { panic(err) }
+	src := os.join_path(os.real_path(tmp_dir), 'vgc_ss_shapes.vv')
+	os.write_file(src, vgc_ss_shapes_src) or { panic(err) }
+	cmd := '${os.quoted_path(vgc_ss_codegen_vexe)} -gc e -o - ${os.quoted_path(src)}'
+	res := os.execute(cmd)
+	os.rmdir_all(tmp_dir) or {}
+	assert res.exit_code == 0, '${cmd}\n${res.output}'
+	c := res.output
+	pick := fn_body(c, 'u8 main__pick(string name) {')
+	assert pick.contains('}main__Wide res = _t1; vgc_ss_ref8(res, 0 + __builtin_offsetof(main__Wide, buf), 8);'), pick
+	main_body := fn_body(c, 'void main__main(void) {')
+	assert main_body.contains('{main__Wide _ = w; vgc_ss_ref8(_, 0 + __builtin_offsetof(main__Wide, buf), 8);}'), main_body
+}
