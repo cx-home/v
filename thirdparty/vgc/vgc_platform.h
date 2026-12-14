@@ -353,17 +353,24 @@ static inline unsigned long long vgc_ull(uint64_t v) { return (unsigned long lon
 // __stop_vnoscan around it (weak here: a program with no such const, or a
 // linker that does not provide them, answers no range and scans as before).
 // Elsewhere: no range (the section attribute is not emitted there either).
+// https://github.com/cx-home/v/issues/133: fixed arrays of pointer-free
+// elements live there too, and on mach-o the zero-initialised ones sit in a
+// zero-filled section of their own, __DATA,__vnoscanz (no file bytes): two
+// ranges an image, so the callers' tables hold four.
 // ============================================================
 #if defined(__APPLE__)
   static inline int vgc__image_noscan(const struct mach_header_64* mh, uintptr_t* los,
                                       uintptr_t* his, int max_ranges, int n) {
-      if (n >= max_ranges || mh == 0) return n;
-      unsigned long sz = 0;
-      uint8_t* p = getsectiondata(mh, "__DATA", "__vnoscan", &sz);
-      if (p != 0 && sz > 0) {
-          los[n] = (uintptr_t)p;
-          his[n] = (uintptr_t)p + (uintptr_t)sz;
-          n++;
+      static const char* const names[2] = {"__vnoscan", "__vnoscanz"};
+      if (mh == 0) return n;
+      for (int k = 0; k < 2 && n < max_ranges; k++) {
+          unsigned long sz = 0;
+          uint8_t* p = getsectiondata(mh, "__DATA", names[k], &sz);
+          if (p != 0 && sz > 0) {
+              los[n] = (uintptr_t)p;
+              his[n] = (uintptr_t)p + (uintptr_t)sz;
+              n++;
+          }
       }
       return n;
   }

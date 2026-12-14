@@ -32,20 +32,69 @@ struct GlobalConstDef {
 // usize and isize stay scanned: the collector's own address-sized globals hold
 // span addresses on purpose (vgc_perm_slab_end, excluded by name). Only under
 // -gc e, on the mach-o and ELF targets the collector reads the section on.
-fn (g &Gen) vgc_noscan_storage(typ ast.Type) string {
-	if g.pref.gc_mode != .vgc || typ.is_ptr() || typ.nr_muls() > 0 {
-		return ''
-	}
-	sym := g.table.final_sym(typ)
-	if sym.kind !in [.bool, .i8, .i16, .i32, .int, .i64, .u8, .u16, .u32, .u64, .f32, .f64,
-		.char, .rune, .enum, .int_literal, .float_literal] {
+//
+// https://github.com/cx-home/v/issues/133: a fixed array of such elements
+// (through nested fixed arrays) is taken too — a `[2]u64` tally, a `[65536]u8`
+// flag table, a const table of powers. The scan reads the data as 8-byte
+// words, so a u64 element, or two adjacent u32 elements, in the arenas' range
+// was a root: https://github.com/cx-home/v/issues/132's 28 false misses were
+// the word vgc_mtr_defer[1], and a cx build carried 91 such arrays (300,772 B)
+// outside the section (vgc_fixed_word_selftest). `zero` says the definition
+// carries no initialiser or an all-zero one: on mach-o that storage goes to a
+// zero-filled section of its own (__DATA,__vnoscanz), so a zero table costs no
+// file bytes there, as it cost none in __bss; ELF keeps the one section.
+fn (g &Gen) vgc_noscan_storage(typ ast.Type, zero bool) string {
+	if g.pref.gc_mode != .vgc || !g.vgc_noscan_type(typ) {
 		return ''
 	}
 	return match g.pref.os {
-		.macos, .ios { '__attribute__ ((section ("__DATA,__vnoscan"))) ' }
-		.linux, .freebsd, .openbsd, .netbsd, .dragonfly { '__attribute__ ((section ("vnoscan"))) ' }
-		else { '' }
+		.macos, .ios {
+			if zero {
+				vgc_noscan_attr_macho_zero
+			} else {
+				vgc_noscan_attr_macho
+			}
+		}
+		.linux, .freebsd, .openbsd, .netbsd, .dragonfly {
+			'__attribute__ ((section ("vnoscan"))) '
+		}
+		else {
+			''
+		}
 	}
+}
+
+const vgc_noscan_attr_macho = '__attribute__ ((section ("__DATA,__vnoscan"))) '
+const vgc_noscan_attr_macho_zero = '__attribute__ ((section ("__DATA,__vnoscanz,zerofill"))) '
+
+// vgc_noscan_type answers whether no word of a value of `typ` is a reference:
+// one of the scalar kinds of vgc_noscan_storage's doc, or a fixed array of
+// such. An option or a result is not (its error is an interface value).
+fn (g &Gen) vgc_noscan_type(typ ast.Type) bool {
+	if typ.is_ptr() || typ.nr_muls() > 0 || typ.has_flag(.option) || typ.has_flag(.result) {
+		return false
+	}
+	sym := g.table.final_sym(typ)
+	if sym.kind == .array_fixed {
+		info := sym.info as ast.ArrayFixed
+		return g.vgc_noscan_type(info.elem_type)
+	}
+	return sym.kind in [.bool, .i8, .i16, .i32, .int, .i64, .u8, .u16, .u32, .u64, .f32, .f64,
+		.char, .rune, .enum, .int_literal, .float_literal]
+}
+
+// vgc_noscan_zero_def moves a global's finished definition to the zero-filled
+// section when it ends with no initialiser or a zero one (the attribute is
+// written before the initialiser is known; vgc_noscan_storage doc).
+fn vgc_noscan_zero_def(def string) string {
+	if !def.contains(vgc_noscan_attr_macho) {
+		return def
+	}
+	d := def.all_before('; // global').trim_space()
+	if !d.contains(' = ') || d.ends_with(' = {0}') || d.ends_with(' = 0') {
+		return def.replace(vgc_noscan_attr_macho, vgc_noscan_attr_macho_zero)
+	}
+	return def
 }
 
 fn (mut g Gen) const_decl(node ast.ConstDecl) {
@@ -90,9 +139,11 @@ fn (mut g Gen) const_decl(node ast.ConstDecl) {
 					styp := g.styp(field.expr.typ)
 					val := g.expr_string(ast.Expr(field.expr))
 					// eprintln('> const_name: ${const_name} | name: ${name} | styp: ${styp} | val: ${val}')
+					// https://github.com/cx-home/v/issues/133: a pointer-free table is not a root
+					noscan := g.vgc_noscan_storage(field.expr.typ, false)
 					g.global_const_defs[name] = GlobalConstDef{
 						mod:       field.mod
-						def:       '${g.static_non_parallel}${styp} ${const_name} = ${val}; // fixed array const'
+						def:       '${g.static_non_parallel}${styp} ${noscan}${const_name} = ${val}; // fixed array const'
 						dep_names: g.table.dependent_names_in_expr(field_expr)
 					}
 				} else if field.expr.is_fixed && !field.expr.has_index
@@ -114,11 +165,13 @@ fn (mut g Gen) const_decl(node ast.ConstDecl) {
 							vals << '(${elem_styp})(${g.expr_string(e)})'
 						}
 					}
+					// https://github.com/cx-home/v/issues/133: pointer-free elements are not roots
+					noscan := g.vgc_noscan_storage(field.expr.elem_type, false)
 					g.global_const_defs[name] = GlobalConstDef{
 						mod:   field.mod
 						// https://github.com/cx-home/cx-core-code/issues/268: the array value itself is static
 						// too (builtin__new_array_static's fields), so _vinit stores nothing for it.
-						def:   '${g.static_non_parallel}${elem_styp} ${const_name}__sdata[${n}] = {${vals.join(', ')}};\n${g.static_non_parallel}${g.styp(field.typ)} ${const_name} = {.data = ${const_name}__sdata, .offset = 0, .len = ${n}, .cap = ${n}, .flags = ArrayFlags__nofree, .element_size = sizeof(${elem_styp})}; // a const array of literals: static data'
+						def:   '${g.static_non_parallel}${elem_styp} ${noscan}${const_name}__sdata[${n}] = {${vals.join(', ')}};\n${g.static_non_parallel}${g.styp(field.typ)} ${const_name} = {.data = ${const_name}__sdata, .offset = 0, .len = ${n}, .cap = ${n}, .flags = ArrayFlags__nofree, .element_size = sizeof(${elem_styp})}; // a const array of literals: static data'
 						order: -1
 					}
 				} else {
@@ -208,9 +261,10 @@ fn (mut g Gen) const_decl(node ast.ConstDecl) {
 							// the ArrayInit fixed-array case above).
 							styp := g.styp(field.expr.typ)
 							val := g.expr_string(field.expr.expr)
+							noscan := g.vgc_noscan_storage(field.expr.typ, false)
 							g.global_const_defs[name] = GlobalConstDef{
 								mod:       field.mod
-								def:       '${g.static_non_parallel}${styp} ${const_name} = ${val}; // fixed array const'
+								def:       '${g.static_non_parallel}${styp} ${noscan}${const_name} = ${val}; // fixed array const'
 								dep_names: g.table.dependent_names_in_expr(field_expr)
 							}
 							continue
@@ -452,7 +506,7 @@ fn (mut g Gen) const_decl_init_later(mod string, name string, cname string, expr
 		init.writeln('}')
 	}
 	// cx-home/cx-core-code#278: a pointer-free const's storage is not a root
-	mut def := '${g.static_non_parallel}${styp} ${g.vgc_noscan_storage(typ)}${cname}'
+	mut def := '${g.static_non_parallel}${styp} ${g.vgc_noscan_storage(typ, true)}${cname}'
 	if g.pref.parallel_cc {
 		// So that the const is usable in other files
 		// def = 'extern ${def}'
@@ -514,7 +568,7 @@ fn (mut g Gen) const_decl_init_later_msvc_string_fixed_array(mod string, name st
 			init.writeln(g.expr_string_surround('\t${cname}[${i}] = ', elem_expr, ';'))
 		}
 	}
-	mut def := '${g.static_non_parallel}${styp} ${cname}'
+	mut def := '${g.static_non_parallel}${styp} ${g.vgc_noscan_storage(typ, true)}${cname}'
 	g.global_const_defs[util.no_dots(name)] = GlobalConstDef{
 		mod:       mod
 		def:       '${def}; // inited later'
@@ -891,7 +945,7 @@ fn (mut g Gen) global_decl(node ast.GlobalDecl) {
 				|| node.attrs.contains('thread_local') || node.attrs.contains('_linker_section') {
 				''
 			} else {
-				g.vgc_noscan_storage(field.typ)
+				g.vgc_noscan_storage(field.typ, false)
 			}
 			def_builder.write_string('${extern}${tls_kw}${field_visibility_kw}${qualifiers}${styp} ${attributes}${noscan}${final_c_name}')
 			needs_ending_semicolon = true
@@ -1003,7 +1057,7 @@ fn (mut g Gen) global_decl(node ast.GlobalDecl) {
 		}
 		g.global_const_defs[name] = GlobalConstDef{
 			mod:       node.mod
-			def:       def_builder.str()
+			def:       vgc_noscan_zero_def(def_builder.str())
 			init:      init
 			dep_names: g.table.dependent_names_in_expr(field.expr)
 		}
