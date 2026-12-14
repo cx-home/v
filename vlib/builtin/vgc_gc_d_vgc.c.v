@@ -3414,6 +3414,13 @@ __global vgc_cmv_stale = u64(0)
 // reads every other word as it did before the shadow
 __global vgc_cmv_side = &u8(unsafe { nil })
 __global vgc_cmv_side_n = u32(0)
+// a test's hook (vgc_data_word_selftest): when vgc_cmv_ds_probe_at is not 0
+// the verifier writes ~vgc_cmv_ds_probe_val into the data word at that address
+// after the cycle's root scan and before its own — what the collector does to
+// one of its own words inside a stop (vgc_mtr_defer, vgc_perm_len). The value
+// is kept inverted so the probe's own word names nothing.
+__global vgc_cmv_ds_probe_at = usize(0)
+__global vgc_cmv_ds_probe_val = usize(0)
 __global vgc_cmv_pinned = u32(0)
 
 // vgc_cm_verify_watch sets the watch to the whole span holding p (a test
@@ -3848,6 +3855,11 @@ fn vgc_cm_verify(self_idx int) {
 		vgc_perm_clear_zero = false
 		saved_n := vgc_mark_nworkers_cur
 		vgc_mark_nworkers_cur = 1
+		if vgc_cmv_ds_probe_at != 0 {
+			unsafe {
+				*(&usize(voidptr(vgc_cmv_ds_probe_at))) = ~vgc_cmv_ds_probe_val
+			}
+		}
 		vgc_cmv_in_verify = 1
 		vgc_cmv_stale = 0
 		vgc_cmv_side = unsafe { &u8(voidptr(side)) }
