@@ -5368,6 +5368,15 @@ fn vgc_ua_finish() {
 				}
 				C.vgc_ua_add(0, 1)
 				C.vgc_ua_line(0, cycle, thr, off, at, val, base, u64(esz), lr)
+				// cx-home/v#129 JUDGE-129 (2): the two aligned stack words the
+				// unaligned word is read across (where = the lower one's address,
+				// word = the lower word, obj = the upper word, bytes = the object's
+				// size class; thread = 1 when the object is allocated this cycle).
+				// An integer pair reads as an upper word under 2^32 over a lower
+				// word whose top bytes are zero.
+				lo_at := at & ~usize(7)
+				C.vgc_ua_line(10, cycle, 1, off, lo_at, C.vgc_load_word(lo_at), C.vgc_load_word(lo_at + 8),
+					u64(esz), 0)
 				mut seen := false
 				for j in 0 .. vgc_ua_nu {
 					if unsafe { vgc_ua_uobj[j] } == base {

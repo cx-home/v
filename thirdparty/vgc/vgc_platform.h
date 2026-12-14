@@ -3545,7 +3545,7 @@ static const char* vgc_ua_kind(int k) {
     switch (k) {
     case 0: return "only"; case 1: return "real"; case 2: return "real_round"; case 3: return "wit_old";
     case 4: return "wit_new"; case 5: return "wit_heap"; case 6: return "real_pair"; case 7: return "wit_write";
-    case 8: return "wit_free"; case 9: return "poison";
+    case 8: return "wit_free"; case 9: return "poison"; case 10: return "words";
     }
     return "?";
 }
