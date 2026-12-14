@@ -4207,6 +4207,10 @@ static inline vgc_tc_window* vgc_tc_window_take(uintptr_t wbase) {
     }
     return 0; // no room: every page of the block is asked about each cycle
 }
+// https://github.com/cx-home/v/issues/125 V1: the pages vgc_touched_ranges has asked mincore about
+// since exec (vgc_data_touched_test)
+static uint64_t vgc_tc_asked_total;
+static inline uint64_t vgc_tc_asked_pages(void) { return vgc_tc_asked_total; }
 #if defined(__APPLE__) && defined(MINCORE_PAGED_OUT)
 static inline int vgc_touched_ranges(uintptr_t lo, uintptr_t hi, uintptr_t* los, uintptr_t* his, int max) {
     if (hi <= lo || max < 1) {
@@ -4238,6 +4242,7 @@ static inline int vgc_touched_ranges(uintptr_t lo, uintptr_t hi, uintptr_t* los,
             while (j < npages && !(w && ((w->bits[(off + j) >> 6] >> ((off + j) & 63)) & 1))) {
                 j++;
             }
+            vgc_tc_asked_total += (uint64_t)(j - i);
             if (mincore((caddr_t)(base + i * ps), (size_t)((j - i) * ps), (char*)&vec[i]) != 0) {
                 asked = 0;
                 break;
