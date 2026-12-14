@@ -4722,7 +4722,9 @@ fn vgc_scan_data_range(lo usize, hi usize, worker int) {
 		usize(voidptr(&vgc_large_block_bits[0])), usize(voidptr(&vgc_large_seen_bits[0])),
 		usize(voidptr(&vgc_own_cand[0])), usize(voidptr(&vgc_own_tally[0])),
 		usize(voidptr(&vgc_rescan_sum[0])), usize(voidptr(&vgc_mark_objs[0])),
-		usize(voidptr(&vgc_mtr_w[0])), usize(voidptr(&vgc_mtr_rs[0])), usize(voidptr(&vgc_mtr_ptr[0]))]!
+		usize(voidptr(&vgc_mtr_w[0])), usize(voidptr(&vgc_mtr_rs[0])),
+		usize(voidptr(&vgc_mtr_ptr[0])), usize(voidptr(&vgc_mtr_defer[0])),
+		usize(voidptr(&vgc_cmv_watch_lo)), usize(voidptr(&vgc_cmv_watch_hi))]!
 	// cx-home/cx-core-code#278: the perm-bits slab's cursor and end (vgc_perm_bits_alloc)
 	// are addresses of the collector's own vgc_os_alloc'd chunk, never references
 	// into the heap — and the end is also the address of whatever the arena
@@ -4735,6 +4737,15 @@ fn vgc_scan_data_range(lo usize, hi usize, worker int) {
 	// no word of them is ever a reference to a heap object, and only the collector
 	// and the allocator write them. They were ~200 KB of the ~220 KB a cycle scanned
 	// on a 2 MB heap (340k of the scan's instructions at -O2; 74k without them).
+	// https://github.com/cx-home/v/issues/132: vgc_mtr_defer, the deferred pass's
+	// count and byte tally (cx-core-code#392 M0), zeroed only by the VGC_GCTRACE=2
+	// line, so past 4.3 GB the bytes lie in the macOS arenas and the word rooted
+	// whatever slot it named; the pass adds to it between a concurrent cycle's
+	// stop-2 root scan and -d vgc_cm_verify's, which counted that slot as missed:
+	// 28 of 28 misses (0x1910) in four cx tests. vgc_cmv_watch_lo / _hi, the
+	// verifier's watch, hold a missed span's bounds — the base is its first
+	// object's address, which they rooted in every later cycle
+	// (vgc_meter_word_selftest).
 	own_lens := [spchk_len, spchk_len, spchk_len, spchk_len, usize(8) * w,
 		usize(vgc_walk_sum_len) * w, usize(129) * w, usize(129) * w, w, w, w, w, w, w, w, w, w,
 		w, w, w, w, w, w, w, w, w, w, w, w, usize(sizeof(vgc_pool_kind_tally)),
@@ -4743,7 +4754,8 @@ fn vgc_scan_data_range(lo usize, hi usize, worker int) {
 		usize(sizeof(vgc_large_block_demand)), usize(sizeof(vgc_large_block_bits)),
 		usize(sizeof(vgc_large_seen_bits)), usize(vgc_own_cap) * w, usize(vgc_own_slots) * 8,
 		usize(sizeof(vgc_rescan_sum)), usize(sizeof(vgc_mark_objs)), usize(sizeof(vgc_mtr_w)),
-		usize(sizeof(vgc_mtr_rs)), usize(sizeof(vgc_mtr_ptr))]!
+		usize(sizeof(vgc_mtr_rs)), usize(sizeof(vgc_mtr_ptr)), usize(sizeof(vgc_mtr_defer)), w,
+		w]!
 	mut cur := lo
 	for cur < hi {
 		// the excluded range that starts first among those ending past cur
