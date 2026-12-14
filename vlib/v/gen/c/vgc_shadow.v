@@ -462,89 +462,24 @@ fn vgc_ss_depth_delta(line string, depth int) int {
 	return d
 }
 
-// vgc_ss_narrow_fields: the top-level fields of the struct of C type ctype that
-// carry no reference and are laid out wholly before its first cut (a kind byte,
-// a flag; cx-home/v#74 lever 3). A by-value parameter the body reads only at
-// such fields gets no escape (vgc_ss_reads_only): its reference bytes are never
-// read in the function, so no read of them needs the cut, and the escape's
-// llvm.assume — one per inlined call — sat in every block of a caller's
-// `a.is_x() && a.is_y()` chain, where clang's SimplifyCFG cannot fold the chain
-// into one branch past it: each term halved the block frequency below until
-// the calls there fell under the cold-call-site threshold (45) and stayed out of
-// line (cx's code__CRun_exec_path, n-body 1.028 against the pinned V).
-fn (mut g Gen) vgc_ss_narrow_fields(ctype string) []string {
-	refs := g.vgc_ss_refs_of(ctype)
-	if refs.len == 0 || refs[0] == '&' {
-		return []
-	}
-	first_cut := refs[0].all_after_last(', ').all_before(')').int()
-	idx := g.vgc_ss_sym[ctype] or { return [] }
-	sym := g.table.sym(ast.idx_to_type(idx))
-	if sym.kind != .struct || sym.info !is ast.Struct {
-		return []
-	}
-	info := sym.info as ast.Struct
-	if info.is_minify || info.is_typedef || info.attrs.contains('packed') || info.is_union {
-		return []
-	}
-	mut off := 0
-	mut out := []string{}
-	for f in info.fields {
-		sz, al := g.vgc_ss_size(f.typ)
-		if al <= 0 || sz <= 0 {
-			break
-		}
-		off = (off + al - 1) / al * al
-		if off + sz > first_cut {
-			break
-		}
-		if !g.contains_ptr(f.typ) {
-			out << c_name(f.name)
-		}
-		off += sz
-	}
-	return out
-}
-
-// vgc_ss_reads_only: every use of the identifier pname in body is `pname.F`
-// with F one of fields (a use in a string, a call, an assignment, `&pname` or
-// `pname.G` for any other G answers false)
-fn vgc_ss_reads_only(body string, pname string, fields []string) bool {
-	if fields.len == 0 {
-		return false
-	}
-	mut k := 0
-	for {
-		j := body.index_after(pname, k) or { break }
-		e := j + pname.len
-		k = e
-		if j > 0 && (body[j - 1].is_letter() || body[j - 1].is_digit() || body[j - 1] == `_`
-			|| body[j - 1] == `.` || (body[j - 1] == `>` && j > 1 && body[j - 2] == `-`)) {
-			// part of another identifier, or a field named pname of something else
-			continue
-		}
-		if e < body.len && (body[e].is_letter() || body[e].is_digit() || body[e] == `_`) {
-			continue
-		}
-		if e + 1 < body.len && body[e] == `.` {
-			fe := vgc_ss_ident_end(body, e + 1)
-			if body[e + 1..fe] in fields {
-				continue
-			}
-		}
-		return false
-	}
-	return true
-}
-
 // vgc_ss_escapes rewrites a function body's C text: after every declaration
 // `<tabs>T name;` or `<tabs>T name = ...;` (one line, or one statement over
 // several lines) of a type T that can be cut off a word, it appends T's escape
 // for name (vgc_ss_text). `params` are the escapes of the function's by-value
 // parameters; they go to the body's first line.
+// cx-home/v#129 DESIGN-129 (1): every such local (R1) and every such by-value
+// parameter (R2) gets its escape, whether the body names a field of it, only
+// reads its narrow fields, or only moves it. A cut does not stay where the
+// narrow read is written: an inlined callee's narrow read of a by-value
+// argument is a read of the caller's storage (cx-core-code#434: cx's
+// eval_reduce_directive passed source_val whole to cx.Node.is_iterator_node,
+// which reads the kind byte; clang cut source_val and the element pointer sat
+// at sp+0x7c7, which the aligned-only stack scan never read), and once SROA
+// cuts one side of a whole copy, the copy becomes piece loads and stores into
+// the other. The copy clang makes for a by-value argument is no declared local:
+// only the escape in the callee's body, inlined with it, reaches that copy.
 fn (mut g Gen) vgc_ss_escapes(body string, params []string) string {
 	g.vgc_ss_refresh()
-	touched := vgc_ss_touched(body)
 	lines := body.split('\n')
 	mut out := []string{cap: lines.len + params.len}
 	mut pending := ''
@@ -555,14 +490,7 @@ fn (mut g Gen) vgc_ss_escapes(body string, params []string) string {
 			// the body text starts right after the function's opening `{`
 			mut pesc := []string{}
 			for p in params {
-				parts := p.split('\x01')
-				pname := parts[0]
-				if pname in touched {
-					if parts.len > 2 && vgc_ss_reads_only(body, pname, parts[2].split(',')) {
-						continue
-					}
-					pesc << parts[1].trim_left(' ')
-				}
+				pesc << p.all_after('\x01').trim_left(' ')
 			}
 			if pesc.len > 0 {
 				out << '\t' + pesc.join(' ')
@@ -589,8 +517,8 @@ fn (mut g Gen) vgc_ss_escapes(body string, params []string) string {
 		// `match` expression's branch writes its unwrap temp (`_result_T _tN = f();`)
 		// with no indent, and that temp, left without its escape, was cut by SROA
 		// with the element pointer at an unaligned stack offset (sp+0x7c7) that the
-		// aligned-only stack scan never read. The type and touched checks below
-		// decide, as for an indented line.
+		// aligned-only stack scan never read. The type check below decides, as for
+		// an indented line.
 		te := vgc_ss_ident_end(line, i)
 		if te == i || te >= line.len || line[te] != ` ` {
 			out << line
@@ -600,12 +528,6 @@ fn (mut g Gen) vgc_ss_escapes(body string, params []string) string {
 		ns := te + 1
 		ne := vgc_ss_ident_end(line, ns)
 		if ne == ns || ne >= line.len || !g.vgc_ss_is_ref_aggregate(ctype) {
-			out << line
-			continue
-		}
-		if line[ns..ne] !in touched {
-			// the function only moves this local (no field of it is named, its
-			// address is not taken): clang has no narrow access to cut it at
 			out << line
 			continue
 		}
@@ -633,35 +555,6 @@ fn (mut g Gen) vgc_ss_escapes(body string, params []string) string {
 		}
 	}
 	return out.join('\n')
-}
-
-// vgc_ss_touched answers the identifiers of a function body's C text that are
-// followed by `.` (a field of the local is named) or preceded by `&` (its
-// address is taken). SROA cuts a local only at typed accesses to parts of it; a
-// local the function declares, assigns, passes and returns whole is one piece.
-fn vgc_ss_touched(body string) map[string]bool {
-	mut out := map[string]bool{}
-	n := body.len
-	mut i := 0
-	for i < n {
-		c := body[i]
-		if c == `.` && i > 0 && i + 1 < n && (body[i + 1].is_letter() || body[i + 1] == `_`) {
-			mut j := i
-			for j > 0 && (body[j - 1].is_letter() || body[j - 1].is_digit() || body[j - 1] == `_`) {
-				j--
-			}
-			if j < i && !body[j].is_digit() {
-				out[body[j..i]] = true
-			}
-		} else if c == `&` && i + 1 < n && (body[i + 1].is_letter() || body[i + 1] == `_`) {
-			e := vgc_ss_ident_end(body, i + 1)
-			out[body[i + 1..e]] = true
-			i = e
-			continue
-		}
-		i++
-	}
-	return out
 }
 
 // vgc_ss_append adds the escape text after the declaration's statement: at the

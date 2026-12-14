@@ -5,9 +5,12 @@
 // behind each run of fields narrower than a word: a struct's buffer behind its
 // leading tag; an option temporary's error behind its state byte and its
 // value's buffer behind the error's tag and the value's own tag; the same for
-// such a struct passed by value — when the function names a field of the local
-// or takes its address: a local it only moves is one piece to clang, and gets
-// nothing. A type that cannot be cut that way gets
+// such a struct passed by value — whether the function names a field of it or
+// only moves it (cx-home/v#129 DESIGN-129 (1)): a cut travels along every whole
+// move — an inlined callee's narrow read of a by-value argument is a read of the
+// caller's storage, and a whole copy of a cut local is rewritten as piece loads
+// and stores — so every storage of a cuttable type carries its guard. A type
+// that cannot be cut that way gets
 // nothing: a string (the data pointer is the first word), a struct whose one
 // reference comes before its ints, a scalar, a pointer-free struct. The -d
 // vgc_byte_stack_scan build emits none.
@@ -47,10 +50,10 @@ fn test_the_build_reads_the_words_whose_narrow_field_can_cut_a_reference_off_a_w
 	// Pair { a string; b string }: a cut where b starts; the read is a's is_lit
 	// (the half word before b)
 	assert main_body.contains(' vgc_ss_ref4(pr, 0 + __builtin_offsetof(main__Pair, b), 16);'), main_body
-	// the same type, only moved here (declared, passed on): clang has no narrow
-	// access to cut it at, and it gets nothing
-	assert main_body.contains('main__Wide w2 = w;'), main_body
-	assert !main_body.contains('ref8(w2,') && !main_body.contains('ref4(w2,'), main_body
+	// the same type, only moved here (declared, passed on): it gets its guard too
+	// (v#129: the cut reaches it through the whole copy from w and through the
+	// inlined callee it is passed to)
+	assert main_body.contains('main__Wide w2 = w; vgc_ss_ref8(w2, 0 + __builtin_offsetof(main__Wide, buf), 8);'), main_body
 	// ?Wide: a cut where the error starts (behind the state byte) and where the
 	// value's buf starts (behind the error's tag and the value's own tag)
 	assert main_body.contains('_option_main__Wide _t1 = main__find(count); vgc_ss_ref8(_t1, 0 + __builtin_offsetof(_option_main__Wide, err), 8); vgc_ss_ref8(_t1, 0 + __builtin_offsetof(_option_main__Wide, data) + __builtin_offsetof(main__Wide, buf), 40);'), main_body
@@ -77,20 +80,20 @@ fn test_the_byte_scan_build_emits_no_escape() {
 	assert !c.contains('vgc_ss_ref') && !c.contains('vgc_ss_pin('), 'the -d vgc_byte_stack_scan build carries an escape'
 }
 
-// cx-home/v#74 lever 3 (a38-w13): a by-value parameter the body reads ONLY at
-// narrow fields laid out before its first cut (a kind byte, a flag) gets no
-// escape. Its reference bytes are never read in the function, so there is no
-// read of them to protect, and its escape — one llvm.assume per inlined call —
-// sat in every block of a caller's `a.is_x() && a.is_y()` chain, where it keeps
-// clang's SimplifyCFG from folding the chain into one branch: each term halved
-// the block frequency below, until the calls behind it fell under the
-// cold-call-site threshold (45) and were no longer inlined (cx's
-// code__CRun_exec_path: cx.Node.map_shape_or_nil / map_shaped_vals, n-body
-// 1.028 against the pinned V). A parameter whose union or buffer is read, or
-// that is passed or copied whole, keeps its escape.
+// cx-home/v#129 (DESIGN-129 (1) R2; it replaces v#74 lever 3's reads-only skip):
+// EVERY by-value parameter of a cuttable type gets its guard on the body's first
+// line, the one read only at narrow fields laid out before its cut (a kind byte,
+// a flag) and the one passed on whole included. The copy clang makes for a
+// by-value argument is no declared local, so no line of the caller's C text can
+// guard it: the guard in the callee's body is the only one that reaches it, and
+// it is inlined with the callee. The small accessor that reads only the kind
+// byte is the shape that cut cx's eval_reduce_directive source_val
+// (cx-core-code#434: cx.Node.is_iterator_node inlined, the element pointer left
+// at sp+0x7c7, which the aligned-only stack scan never read). A local only
+// passed whole to such accessors (main's n here) gets its guard as well (R1).
 const vgc_ss_narrow_src = "struct Node {\n\tkind u8\n\tflags u8\n\tbuf []u8\n}\n\nfn (n Node) is_leaf() bool {\n\treturn n.kind == 1 && n.flags == 0\n}\n\nfn (n Node) size() int {\n\treturn n.buf.len\n}\n\nfn (n Node) passed() int {\n\treturn size_of(n)\n}\n\nfn size_of(n Node) int {\n\treturn if n.kind == 2 { n.buf.len } else { 0 }\n}\n\nfn main() {\n\tn := Node{kind: 1, buf: []u8{len: 3}}\n\tprintln(n.is_leaf())\n\tprintln(n.size() + n.passed())\n}\n"
 
-fn test_a_parameter_read_only_at_narrow_fields_before_its_cut_gets_no_escape() {
+fn test_every_by_value_parameter_and_local_passed_whole_gets_its_guard() {
 	tmp_dir := os.join_path(os.vtmp_dir(), 'vgc_ss_narrow_${os.getpid()}')
 	os.mkdir_all(tmp_dir) or { panic(err) }
 	src := os.join_path(os.real_path(tmp_dir), 'vgc_ss_narrow.vv')
@@ -100,15 +103,18 @@ fn test_a_parameter_read_only_at_narrow_fields_before_its_cut_gets_no_escape() {
 	os.rmdir_all(tmp_dir) or {}
 	assert res.exit_code == 0, '${cmd}\n${res.output}'
 	c := res.output
+	guard := 'vgc_ss_ref8(n, 0 + __builtin_offsetof(main__Node, buf), 8);'
+	// read only at the kind byte and a flag: its guard all the same
 	leaf := fn_body(c, 'bool main__Node_is_leaf(main__Node n) {')
-	assert leaf != '', c
-	assert !leaf.contains('vgc_ss_ref') && !leaf.contains('vgc_ss_pin('), leaf
+	assert leaf.contains(guard), leaf
 	size := fn_body(c, 'int main__Node_size(main__Node n) {')
-	assert size.contains('vgc_ss_ref8(n, 0 + __builtin_offsetof(main__Node, buf), 8);'), size
+	assert size.contains(guard), size
+	// passed on whole, no field named: its guard all the same
 	passed := fn_body(c, 'int main__Node_passed(main__Node n) {')
-	assert passed != '', c
-	// n is passed whole (and names no field): one piece to clang, nothing to cut
-	assert !passed.contains('vgc_ss_ref8(n,'), passed
+	assert passed.contains(guard), passed
 	size_of := fn_body(c, 'int main__size_of(main__Node n) {')
-	assert size_of.contains('vgc_ss_ref8(n, 0 + __builtin_offsetof(main__Node, buf), 8);'), size_of
+	assert size_of.contains(guard), size_of
+	// the caller's local, only passed whole to the accessors
+	main_body := fn_body(c, 'void main__main(void) {')
+	assert main_body.contains(guard), main_body
 }
