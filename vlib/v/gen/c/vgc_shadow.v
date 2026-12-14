@@ -565,3 +565,65 @@ fn vgc_ss_append(line string, esc string) string {
 	}
 	return line + esc
 }
+
+// vgc_ss_census (-d vgc_ss_census; cx-home/v#129): a check of the escape pass
+// that does not share its parsing. Every `T name` of a cuttable type T anywhere
+// in the body's C text (at any column, in a `for (...)` head, after another
+// declaration on the same line) followed by ` =`, `;` or `,` counts as a
+// declaration, and every by-value parameter of such a type as one more; each
+// must have T's escape for name (vgc_ss_text) in the rewritten body. It prints
+// one `vgc_ss_census fn=<f> decls=<n> miss=<m>` line a function to stderr and a
+// `vgc_ss_census MISS` line naming each declaration with no escape.
+fn (mut g Gen) vgc_ss_census(fname string, body string, params []string) {
+	mut decls := 0
+	mut miss := 0
+	mut seen := map[string]bool{}
+	mut msg := ''
+	for p in params {
+		decls++
+		esc := p.split('\x01')[1].trim_space()
+		if !body.contains(esc) {
+			miss++
+			msg += 'vgc_ss_census MISS fn=${fname} param ${p.all_before('\x01')}\n'
+		}
+	}
+	for line in body.split('\n') {
+		if line.contains('vgc_ss_census') {
+			continue
+		}
+		mut i := 0
+		for i < line.len {
+			c := line[i]
+			if !(c.is_letter() || c == `_`) {
+				i++
+				continue
+			}
+			if i > 0 && (line[i - 1].is_digit() || line[i - 1] == `.` || line[i - 1] == `>`) {
+				i = vgc_ss_ident_end(line, i)
+				continue
+			}
+			te := vgc_ss_ident_end(line, i)
+			ctype := line[i..te]
+			if te + 1 < line.len && line[te] == ` ` && g.vgc_ss_is_ref_aggregate(ctype) {
+				ns := te + 1
+				ne := vgc_ss_ident_end(line, ns)
+				if ne > ns && !line[ns].is_digit() && ne < line.len
+					&& (line[ne] == `;` || line[ne] == `,` || line[ne..].starts_with(' =')) {
+					name := line[ns..ne]
+					key := '${ctype} ${name}'
+					if key !in seen {
+						seen[key] = true
+						decls++
+						if !body.contains(g.vgc_ss_text(ctype, name).trim_space()) {
+							miss++
+							msg += 'vgc_ss_census MISS fn=${fname} ${key} | ${line.trim_space()}\n'
+						}
+					}
+				}
+			}
+			i = te
+		}
+	}
+	msg += 'vgc_ss_census fn=${fname} decls=${decls} miss=${miss}\n'
+	eprint(msg)
+}

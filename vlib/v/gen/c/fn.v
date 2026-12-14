@@ -1690,7 +1690,11 @@ fn (mut g Gen) gen_fn_decl(node &ast.FnDecl, skip bool) {
 			}
 		}
 		ss_body := g.out.cut_to(vgc_ss_pos)
-		g.write(g.vgc_ss_escapes(ss_body, ss_params))
+		ss_out := g.vgc_ss_escapes(ss_body, ss_params)
+		$if vgc_ss_census ? {
+			g.vgc_ss_census(g.last_fn_c_name, ss_out, ss_params)
+		}
+		g.write(ss_out)
 	}
 	g.writeln('}')
 	if g.pref.printfn_list.len > 0 && g.last_fn_c_name in g.pref.printfn_list {
