@@ -810,6 +810,8 @@ fn vgc_stw_stop(self_idx int) {
 		// wait short (just long enough for allocating threads to hit their next poll) so the
 		// per-GC cost stays negligible. (20M spun ~tens of ms EVERY GC because an idle
 		// listener thread never parks -> ~1.8x single-reactor slowdown; 200k is ~100x less.)
+		sw0 := C.vgc_now_ns() // https://github.com/cx-home/v/issues/125 V1 diagnostic: the stop's parts
+		C.vgc_dsc_addk(12, u64(want))
 		$if vgc_wait_full ? {
 			// #145 DIAGNOSTIC DISCRIMINATOR (quiescence wait): give EVERY running
 			// mutator unbounded time to self-park (self-spill) instead of being
@@ -883,8 +885,12 @@ fn vgc_stw_stop(self_idx int) {
 		}
 		// Now safe to take allocator locks (parkers hold none at the poll site) + finish
 		// any lazy sweep from the previous cycle.
+		sw1 := C.vgc_now_ns()
+		C.vgc_dsc_addk(8, sw1 - sw0)
 		C.vgc_mutex_lock(&vgc_heap.free_spans_lock)
 		vgc_sweep_finish()
+		sw2 := C.vgc_now_ns()
+		C.vgc_dsc_addk(9, sw2 - sw1)
 		C.vgc_mutex_lock(&vgc_heap.lock)
 		for i in 0 .. 136 {
 			C.vgc_mutex_lock(&vgc_heap.central[i].lock)
@@ -904,6 +910,9 @@ fn vgc_stw_stop(self_idx int) {
 		// remove/add hold ONLY this lock, never allocate, never poll, so no
 		// frozen holder exists (acquired before any suspension, like the rest).
 		C.vgc_mutex_lock(&vgc_spawn_root_lock)
+		sw3 := C.vgc_now_ns()
+		C.vgc_dsc_addk(10, sw3 - sw2)
+		susp0 := vgc_stat_mach_suspends
 		// Mach-suspend only stragglers (registered, not self, not self-parked). Allocator
 		// locks are held first, so a straggler cannot be frozen holding one.
 		// Pass 1 (v#28): decide, and REQUEST every suspend (no ack waited here).
@@ -961,6 +970,8 @@ fn vgc_stw_stop(self_idx int) {
 			}
 		}
 		vgc_wait_cpu_end(wcpu2)
+		C.vgc_dsc_addk(11, C.vgc_now_ns() - sw3)
+		C.vgc_dsc_addk(13, u64(vgc_stat_mach_suspends - susp0))
 	} $else {
 		C.vgc_atomic_store_u32(&vgc_heap.gc_stop_flag, 0) // OS-suspend, not cooperative
 
@@ -3947,6 +3958,22 @@ fn vgc_gctrace_emit() {
 		C.vgc__wdec(C.vgc_dsc_get(6))
 		C.vgc__ws(c' gaps=')
 		C.vgc__wdec(C.vgc_dsc_get(7))
+		C.vgc__ws(c' | stop wait=')
+		C.vgc__wdec(C.vgc_dsc_get(8) / 1000)
+		C.vgc__ws(c' sfin=')
+		C.vgc__wdec(C.vgc_dsc_get(9) / 1000)
+		C.vgc__ws(c' locks=')
+		C.vgc__wdec(C.vgc_dsc_get(10) / 1000)
+		C.vgc__ws(c' susp=')
+		C.vgc__wdec(C.vgc_dsc_get(11) / 1000)
+		C.vgc__ws(c'us want=')
+		C.vgc__wdec(C.vgc_dsc_get(12))
+		C.vgc__ws(c' suspends=')
+		C.vgc__wdec(C.vgc_dsc_get(13))
+		C.vgc__ws(c' | gated=')
+		C.vgc__wdec(C.vgc_dsc_get(14))
+		C.vgc__ws(c' regq=')
+		C.vgc__wdec(C.vgc_dsc_get(15))
 		C.vgc__ws(c'\n')
 		C.vgc_dsc_reset()
 		$if vgc_concurrent ? {
@@ -4423,6 +4450,9 @@ fn vgc_mark_roots() {
 	if vgc_nseg == 0 {
 		vgc_cache_data_segments()
 	}
+	// https://github.com/cx-home/v/issues/125 V1: a new root scan for the untouched-page gate
+	// (vgc_tc_entry_for, vgc_platform.h): its entries' sums are read once a scan
+	C.vgc_tc_cycle()
 	nseg := vgc_nseg
 	$if vgc_rootdiag ? {
 		vgc_rd_begin_cycle()
@@ -4687,6 +4717,7 @@ fn vgc_scan_data_range(lo usize, hi usize, worker int) {
 // about half its time on zero pages. Off darwin (or on any mincore failure)
 // the range is scanned whole, as before.
 fn C.vgc_dsc_add(b u64)
+fn C.vgc_tc_cycle()
 fn C.vgc_dsc_get(k int) u64
 fn C.vgc_dsc_reset()
 fn C.vgc_dsc_addk(k int, b u64)

@@ -4116,11 +4116,11 @@ static int vgc_tc_nwindows;
 static volatile uint32_t vgc_tc_lock;
 // https://github.com/cx-home/v/issues/125 V1 (VGC_GCTRACE=2): a cycle's data-scan bytes, the pages
 // asked of mincore, its calls and the time in vgc_touched_ranges; reset by the trace each cycle
-static uint64_t vgc_dsc[8]; // bytes, asked, calls, ns, range ns, scan ns, segs
+static uint64_t vgc_dsc[16]; // bytes, asked, calls, ns, range ns, scan ns, segs, gaps, stop: wait, sweep_finish, locks, suspend ns, want, suspends, gated entries, region calls
 static inline void vgc_dsc_add(uint64_t b) { __atomic_fetch_add(&vgc_dsc[0], b, __ATOMIC_RELAXED); }
-static inline void vgc_dsc_addk(int k, uint64_t b) { __atomic_fetch_add(&vgc_dsc[k & 7], b, __ATOMIC_RELAXED); }
-static inline uint64_t vgc_dsc_get(int k) { return __atomic_load_n(&vgc_dsc[k & 7], __ATOMIC_RELAXED); }
-static inline void vgc_dsc_reset(void) { for (int k = 0; k < 8; k++) __atomic_store_n(&vgc_dsc[k], 0, __ATOMIC_RELAXED); }
+static inline void vgc_dsc_addk(int k, uint64_t b) { __atomic_fetch_add(&vgc_dsc[k & 15], b, __ATOMIC_RELAXED); }
+static inline uint64_t vgc_dsc_get(int k) { return __atomic_load_n(&vgc_dsc[k & 15], __ATOMIC_RELAXED); }
+static inline void vgc_dsc_reset(void) { for (int k = 0; k < 16; k++) __atomic_store_n(&vgc_dsc[k], 0, __ATOMIC_RELAXED); }
 static inline int vgc_static_tables(uintptr_t* los, uintptr_t* his) {
     // cx-home/v#69: the address maps and the chunk card tables are mapped
     // (vgc_addr_tables_init), outside the data segments; their pointers are left out
@@ -4198,6 +4198,72 @@ static inline vgc_tc_window* vgc_tc_window_take(uintptr_t wbase) {
     return 0; // no room: every page of the block is asked about each cycle
 }
 #if defined(__APPLE__) && defined(MINCORE_PAGED_OUT)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+// https://github.com/cx-home/v/issues/125 V1: the pages never seen touched were asked about on
+// every cycle — the data segment's untouched tail costs mincore ~0.3-1 us a page on every root
+// scan. On the store journal-append row (768,000 records, 715 collections) that was 38 pages of
+// cx's per-thread spare tables (g_nbuf_pool, g_ftab_pool, g_rec_spares, ...: 600 KB, a few of
+// their pages written) in 3 calls on every cycle — most of the data phase (41 us of it, the scan
+// of the 125 KB touched being 18). The gate: a page of an anonymous private map entry that is
+// touched stays counted in the entry's pages_resident + pages_swapped_out (the compressor's pages
+// are counted as swapped out; a data segment's pages are never purged), so the sum never falls,
+// and a page newly touched raises it. One mach_vm_region_recurse a root scan and an entry
+// (~1.6 us for a 2.6 MB entry on pbm1) reads the sum; when it equals the sum read at the start of
+// a scan that asked about every not-yet-seen page of the entry and recorded every touched one in
+// vgc_tc_windows, no page of the entry has been touched since, and its unseen pages are answered
+// untouched without asking. Any other outcome — a new or moved entry, a sum that moved, a submap,
+// a refused query, a mincore failure or a touched page with no window to record it in — asks as
+// before and re-arms the gate only at the next scan that asks about all of them. The scan runs
+// under the stop, so nothing writes the segment between the sum's read and the asks.
+typedef struct { uintptr_t lo; uintptr_t hi; uint64_t stamp; uint64_t epoch; int armed; int skip; } vgc_tc_entry;
+static vgc_tc_entry vgc_tc_entries[8];
+static int vgc_tc_nentries;
+static uint64_t vgc_tc_epoch = 1; // a root scan's number (vgc_tc_cycle)
+static inline void vgc_tc_cycle(void) { vgc_tc_epoch++; }
+// the gate's entry for page address a, its skip decided once a scan (under vgc_tc_lock); 0 = ask
+static inline vgc_tc_entry* vgc_tc_entry_for(uintptr_t a) {
+    vgc_tc_entry* e = 0;
+    for (int i = 0; i < vgc_tc_nentries; i++) {
+        if (a >= vgc_tc_entries[i].lo && a < vgc_tc_entries[i].hi) { e = &vgc_tc_entries[i]; break; }
+    }
+    if (e && e->epoch == vgc_tc_epoch) return e;
+    mach_vm_address_t ra = (mach_vm_address_t)a;
+    mach_vm_size_t rs = 0;
+    natural_t depth = 0;
+    vm_region_submap_info_data_64_t info;
+    mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+    vgc_dsc[15] += 1;
+    kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &ra, &rs, &depth,
+                                              (vm_region_recurse_info_t)&info, &cnt);
+    if (kr != KERN_SUCCESS || info.is_submap || (uintptr_t)ra > a || a >= (uintptr_t)(ra + rs)) {
+        if (e) { e->armed = 0; e->skip = 0; e->epoch = vgc_tc_epoch; }
+        return 0;
+    }
+    if (!e || e->lo != (uintptr_t)ra || e->hi != (uintptr_t)(ra + rs)) {
+        if (!e) {
+            if (vgc_tc_nentries >= (int)(sizeof(vgc_tc_entries) / sizeof(vgc_tc_entries[0]))) return 0;
+            e = &vgc_tc_entries[vgc_tc_nentries++];
+        }
+        e->lo = (uintptr_t)ra;
+        e->hi = (uintptr_t)(ra + rs);
+        e->armed = 0;
+    }
+    const uint64_t c = (uint64_t)info.pages_resident + (uint64_t)info.pages_swapped_out;
+    e->epoch = vgc_tc_epoch;
+    e->skip = e->armed && e->stamp == c;
+    if (!e->skip) {
+        e->stamp = c; // this scan asks about every unseen page of the entry
+        e->armed = 1;
+    } else {
+        vgc_dsc[14] += 1;
+    }
+    return e;
+}
+#else
+static inline void vgc_tc_cycle(void) {}
+#endif
+#if defined(__APPLE__) && defined(MINCORE_PAGED_OUT)
 static inline int vgc_touched_ranges(uintptr_t lo, uintptr_t hi, uintptr_t* los, uintptr_t* his, int max) {
     if (hi <= lo || max < 1) {
         return 0;
@@ -4228,16 +4294,30 @@ static inline int vgc_touched_ranges(uintptr_t lo, uintptr_t hi, uintptr_t* los,
             while (j < npages && !(w && ((w->bits[(off + j) >> 6] >> ((off + j) & 63)) & 1))) {
                 j++;
             }
+            vgc_tc_entry* e = vgc_tc_entry_for(base + i * ps);
+            if (e) {
+                const uintptr_t ej = (e->hi - base + ps - 1) / ps; // the run stays inside the entry
+                if (ej < j) j = ej;
+                if (e->skip) {
+                    for (uintptr_t k = i; k < j; k++) vec[k] = 0; // unseen, and the entry's sum has not moved
+                    i = j;
+                    continue;
+                }
+            }
             vgc_dsc[1] += (uint64_t)(j - i);
             vgc_dsc[2] += 1;
             if (mincore((caddr_t)(base + i * ps), (size_t)((j - i) * ps), (char*)&vec[i]) != 0) {
+                if (e) e->armed = 0;
                 asked = 0;
                 break;
             }
             for (uintptr_t k = i; k < j; k++) {
                 if (vec[k] & (MINCORE_INCORE | MINCORE_PAGED_OUT)) {
                     if (!w) w = vgc_tc_window_take(wbase);
-                    if (!w) break;
+                    if (!w) {
+                        if (e) e->armed = 0; // a touched page not recorded: the gate cannot answer for it
+                        break;
+                    }
                     w->bits[(off + k) >> 6] |= (uint64_t)1 << ((off + k) & 63);
                 }
             }
