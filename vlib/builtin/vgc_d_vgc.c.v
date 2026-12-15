@@ -4180,6 +4180,12 @@ pub fn vgc_init() {
 		if ptm_env != unsafe { nil } {
 			vgc_perm_term_marked = C.atoll(ptm_env) != 0
 		}
+		// https://github.com/cx-home/v/issues/125 V1d: the clear at the sweep's visit
+		// (vgc_sweep_clear_marks); 0 = every span's mark bits are cleared at the stop
+		sc_env := C.getenv(c'VGC_SWEEP_CLEAR')
+		if sc_env != unsafe { nil } {
+			vgc_sweep_clears = C.atoll(sc_env) != 0
+		}
 		// cx-home/v#56 step 1: the young regime (the old generation's card barrier)
 		young_env := C.getenv(c'VGC_YOUNG')
 		if young_env != unsafe { nil } {
@@ -7316,6 +7322,7 @@ fn vgc_new_span_desc() &VGC_Span {
 		vgc_heap.allspans = &&VGC_Span(C.vgc_os_alloc(usize(sizeof(voidptr)) * usize(cap)))
 		vgc_heap.inuse_bits = &u8(C.vgc_os_alloc(usize(cap / 8 + 8)))
 		vgc_settled_bits = &u8(C.vgc_os_alloc(usize(cap / 8 + 8))) // https://github.com/cx-home/v/issues/124
+		vgc_clean_bits = &u8(C.vgc_os_alloc(usize(cap / 8 + 8))) // https://github.com/cx-home/v/issues/125 V1d
 		vgc_quiet_bits = &u8(C.vgc_os_alloc(usize(cap / 8 + 8))) // the re-scan's quiet spans (vgc_quiet_bits)
 		vgc_walk_tag = usize(C.vgc_os_alloc(usize(cap) + 8)) // cx-home/v#16: sweep verdicts
 		vgc_heap.allspans_cap = cap
@@ -8734,6 +8741,13 @@ fn vgc_alloc_black_hook(span &VGC_Span, obj_idx u32) {
 			}
 			old := unsafe {
 				C.vgc_atomic_fetch_or_u8(&u8(voidptr(usize(span.mark_bits) + usize(obj_idx >> 3))), mask)
+			}
+			// https://github.com/cx-home/v/issues/125 V1d: the span's bits are no
+			// longer clear; the next stop clears them (vgc_sweep_clear_marks)
+			if (old & mask) == 0 && vgc_clean_bits != unsafe { nil } {
+				unsafe {
+					C.vgc_atomic_fetch_and_u8(&vgc_clean_bits[span.slot >> 3], ~u8(1 << (span.slot & 7)))
+				}
 			}
 			$if vgc_concurrent ? {
 				// alloc-GRAY (cx-private#1910): the newborn's span is re-scanned at

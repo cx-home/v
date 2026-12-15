@@ -1358,7 +1358,7 @@ static inline uint64_t vgc_now_ns(void) {
 #endif
 // https://github.com/cx-home/v/issues/125 V1 (VGC_GCTRACE=2): a cycle's data-scan bytes, the pages
 // asked of mincore, its calls and the time in vgc_touched_ranges; reset by the trace each cycle
-static uint64_t vgc_dsc[24]; // 0 data bytes scanned, 1 pages asked, 2 mincore calls, 8-11 the stop: wait / sweep_finish / locks / suspends (ns), 12 want, 13 suspends, 14 gated entries, 15 region queries, 16-17 settle polls / ns
+static uint64_t vgc_dsc[24]; // 0 data bytes scanned, 1 pages asked, 2 mincore calls, 8-11 the stop: wait / sweep_finish / locks / suspends (ns), 12 want, 13 suspends, 14 gated entries, 15 region queries, 16-17 settle polls / ns, 18 spans the stop's clear wrote (v#125 V1d)
 static inline void vgc_dsc_add(uint64_t b) { __atomic_fetch_add(&vgc_dsc[0], b, __ATOMIC_RELAXED); }
 static inline void vgc_dsc_addk(int k, uint64_t b) { __atomic_fetch_add(&vgc_dsc[k < 24 ? k : 0], b, __ATOMIC_RELAXED); }
 static inline uint64_t vgc_dsc_get(int k) { return __atomic_load_n(&vgc_dsc[k < 24 ? k : 0], __ATOMIC_RELAXED); }

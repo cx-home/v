@@ -4484,7 +4484,8 @@ fn vgc_gctrace_emit() {
 		C.vgc__wdec(C.vgc_dsc_get(16))
 		C.vgc__ws(c' settle_wait=')
 		C.vgc__wdec(C.vgc_dsc_get(17) / 1000)
-		C.vgc__ws(c'us')
+		C.vgc__ws(c'us cleared=')
+		C.vgc__wdec(C.vgc_dsc_get(18)) // https://github.com/cx-home/v/issues/125 V1d
 		C.vgc__ws(c' | gated=')
 		C.vgc__wdec(C.vgc_dsc_get(14))
 		C.vgc__ws(c' regq=')
@@ -4594,10 +4595,17 @@ fn vgc_walk_clear(w int, n int) {
 	// https://github.com/cx-home/v/issues/124: a settled span's mark_bits
 	// already equal perm_bits (the verifier's clear from zero takes them all)
 	skip := !vgc_perm_clear_zero && vgc_settled_bits != unsafe { nil }
+	// https://github.com/cx-home/v/issues/125 V1d: the spans the last sweep
+	// cleared are skipped; a concurrent cycle's first stop still visits every
+	// span for its flags (vgc_clear_np_flags). The table is zeroed either way.
+	clean := vgc_clean_bits != unsafe { nil }
+	use_clean := clean && !vgc_clear_np_flags && vgc_perm_on == 0 && vgc_young_mode == 0
+	mut cleared := u64(0) // the spans whose bits this stop wrote (the '] fixed' line's cleared=)
 	for {
 		w1 := C.vgc_atomic_add_u32(&vgc_walk_cursor, vgc_walk_chunk)
 		w0 := w1 - vgc_walk_chunk
 		if w0 >= nb {
+			C.vgc_dsc_addk(18, cleared)
 			return
 		}
 		hi := if w1 < nb { w1 } else { nb }
@@ -4605,6 +4613,14 @@ fn vgc_walk_clear(w int, n int) {
 			mut bits := unsafe { vgc_heap.inuse_bits[int(wi)] }
 			if skip {
 				bits &= ~unsafe { vgc_settled_bits[int(wi)] }
+			}
+			if clean {
+				if use_clean {
+					bits &= ~unsafe { vgc_clean_bits[int(wi)] }
+				}
+				unsafe {
+					vgc_clean_bits[int(wi)] = 0
+				}
 			}
 			for bits != 0 {
 				bi := C.vgc_ctz8(bits)
@@ -4628,6 +4644,7 @@ fn vgc_walk_clear(w int, n int) {
 					}
 				}
 				if span.mark_bits != unsafe { nil } {
+					cleared++
 					bitmap_size := (span.nelems + 7) / 8
 					// cx-home/v#15: a permanent span's objects start the cycle
 					// marked (the verifier's full re-mark starts from zero)
@@ -4698,6 +4715,7 @@ fn vgc_walk_count(w int, n int) {
 fn vgc_walk_sweep(w int, n int) {
 	nb := u32((vgc_heap.nspans + 7) / 8)
 	tags := unsafe { &u8(voidptr(vgc_walk_tag)) }
+	clears := vgc_sweep_clear_on() // https://github.com/cx-home/v/issues/125 V1d
 	for {
 		w1 := C.vgc_atomic_add_u32(&vgc_walk_cursor, vgc_walk_chunk)
 		w0 := w1 - vgc_walk_chunk
@@ -4724,8 +4742,33 @@ fn vgc_walk_sweep(w int, n int) {
 						tags[idx] = tag
 					}
 				}
+				if clears {
+					vgc_sweep_clear_marks(span)
+				}
 			}
 		}
+	}
+}
+
+// vgc_sweep_clear_on: this cycle's sweep clears the mark bits it visits
+// (https://github.com/cx-home/v/issues/125 V1d, the table's doc at vgc_clean_bits).
+@[inline]
+fn vgc_sweep_clear_on() bool {
+	return vgc_sweep_clears && vgc_clean_bits != unsafe { nil } && vgc_young_mode == 0
+		&& vgc_perm_on == 0 && vgc_watch_addr == 0
+}
+
+// vgc_sweep_clear_marks clears a swept span's mark bits for the next cycle and
+// says so in vgc_clean_bits — the bit first, then the bits (vgc_clean_bits).
+// A permanent span is left to the stop (it starts the cycle with perm_bits).
+@[inline]
+fn vgc_sweep_clear_marks(span &VGC_Span) {
+	if span.mark_bits == unsafe { nil } || span.perm != 0 || span.perm_bits != unsafe { nil } {
+		return
+	}
+	unsafe {
+		C.vgc_atomic_fetch_or_u8(&vgc_clean_bits[span.slot >> 3], u8(1 << (span.slot & 7)))
+		C.memset(span.mark_bits, 0, (span.nelems + 7) / 8)
 	}
 }
 
@@ -8168,6 +8211,22 @@ fn vgc_perm_settled(span &VGC_Span) bool {
 // last stop), the cache protection's stamp, an explicit free, a promotion into
 // the span, its return to the pool and its re-initialisation.
 __global vgc_settled_bits = &u8(unsafe { nil })
+
+// https://github.com/cx-home/v/issues/125 V1d: a span's bit here says its mark
+// bits are already clear for the next cycle. The sweep clears a non-permanent
+// span's mark bits at its visit (vgc_sweep_clear_marks), where the span and its
+// bits are already in cache, and sets the bit; the next stop's clear
+// (vgc_walk_clear) skips those spans and zeroes this table. Only marks are
+// written between a sweep and the next stop by vgc_alloc_black_hook (a thread
+// allocating while a cycle is in progress), and it clears the span's bit after
+// its mark: the sweep sets the bit BEFORE its memset, so no order of the two
+// leaves a span marked with its bit set. Off (no bit set) under the young
+// regime (a mark is an age kept across cycles), with the permanent regime on (a
+// permanent span starts the cycle with its perm_bits), and for a watched object
+// (its verdict reads the bits after the sweep). VGC_SWEEP_CLEAR=0: every span
+// is cleared at the stop, as before.
+__global vgc_clean_bits = &u8(unsafe { nil })
+__global vgc_sweep_clears = true
 __global vgc_settled_bytes = u64(0)
 
 // https://github.com/cx-home/v/issues/124 (the permanent re-scan): the QUIET
