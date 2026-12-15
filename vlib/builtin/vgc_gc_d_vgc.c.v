@@ -4436,10 +4436,6 @@ fn vgc_gctrace_emit() {
 			vgc_acct_flush_cur / 1024)
 	}
 	if vgc_gctrace >= 2 {
-		vgc_tm_emit()
-		vgc_tm_split_emit()
-	}
-	if vgc_gctrace >= 2 {
 		// cx-examples#249: the explicit large frees since the last collection
 		C.vgc_gctrace_lfree(u64(vgc_heap.gc_cycle), C.vgc_atomic_load_u64(&vgc_lfree_n),
 			C.vgc_atomic_load_u64(&vgc_lfree_bytes) / 1024, C.vgc_atomic_load_u64(&vgc_lfree_pooled))
@@ -4647,6 +4643,13 @@ fn vgc_gctrace_emit() {
 		C.vgc__wdec(C.vgc_dsc_get(15))
 		C.vgc__ws(c'\n')
 		C.vgc_dsc_reset()
+	}
+	// https://github.com/cx-home/v/issues/125: the mem and split lines print after the cycle's
+	// existing lines (its marked=, pace, cm and fixed lines), so a reader that pairs a cm line
+	// with the marked= line above it (vgc_cm_born_test) still finds it
+	if vgc_gctrace >= 2 {
+		vgc_tm_emit()
+		vgc_tm_split_emit()
 	}
 }
 
@@ -10462,7 +10465,7 @@ fn vgc_tm_emit() {
 	C.vgc__wdec(vgc_heap.pool_bytes / 1024)
 	C.vgc__ws(c'KB goal=')
 	C.vgc__wdec(C.vgc_atomic_load_u64(&vgc_heap.next_gc) / 1024)
-	C.vgc__ws(c'KB marked=')
+	C.vgc__ws(c'KB tmarked=')
 	C.vgc__wdec(C.vgc_atomic_load_u64(&vgc_heap.heap_marked) / 1024)
 	C.vgc__ws(c'KB\n')
 }
