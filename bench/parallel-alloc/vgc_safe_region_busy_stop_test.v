@@ -71,5 +71,9 @@ fn test_a_busy_thread_inside_a_safe_region_is_not_waited_on_by_the_stop() {
 	// a stop that lands in the few hundred ns between one fold's exit and the next one's entry
 	// still suspends the thread (2 to 8 of 200 on dev2); the bar is the stop's time
 	assert inn.suspends * 10 <= u64(inn.cycles), '${inn.suspends} suspends of a thread inside a safe region in ${inn.cycles} collections'
-	assert inn.stop_us <= u64(5 * inn.cycles), 'stop ${inn.stop_us} us over ${inn.cycles} collections (bar 5 us a collection)'
+	// the time is read on the product collector: a -d vgc_cm_verify build (the fixture is built
+	// with the test's VFLAGS) does the verifier's work under the stop (7.9 us a collection on dev2)
+	$if !vgc_cm_verify ? {
+		assert inn.stop_us <= u64(5 * inn.cycles), 'stop ${inn.stop_us} us over ${inn.cycles} collections (bar 5 us a collection)'
+	}
 }
