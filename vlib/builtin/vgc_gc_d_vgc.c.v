@@ -9970,6 +9970,10 @@ fn vgc_tm_inuse() u64 {
 //   lr     = (iii) a marked large object's span pages past the object
 //   sk / skm = spans the sweep skipped (acquisition stamp sweep_gen == the swept
 //            cycle, or in flight to an owner): their bytes not marked / marked
+//   skf    = of sk, the small-object slots free in the span (alloc bit clear:
+//            never handed out since the span was taken); sk - skf - tail and
+//            rounding of those spans = dead objects the stamp keeps a cycle
+//   nreg   = registered thread caches
 //   ch     = (iv) the free and dead slots of spans a thread cache slot (or a
 //            class's shared span) holds — a part of sk, the stamp's main source
 //   em     = swept spans in use with nothing marked (expected 0)
@@ -10010,6 +10014,7 @@ fn vgc_tm_split_emit() {
 	mut skm := u64(0)
 	mut em := u64(0)
 	mut nfi := u64(0)
+	mut skf := u64(0) // of sk: small-object slots never handed out (or freed and not reused)
 	for k in 0 .. 136 {
 		vgc_tm_cls[k] = 0
 	}
@@ -10026,6 +10031,13 @@ fn vgc_tm_split_emit() {
 		if skipped {
 			skm += marked
 			sk += pages - marked
+			if span.class_idx != 0 && span.alloc_bits != unsafe { nil } {
+				mut na := C.vgc_bits_popcount(span.alloc_bits, (span.nelems + 7) / 8)
+				if na > span.nelems {
+					na = span.nelems
+				}
+				skf += u64(span.nelems - na) * u64(span.elem_size)
+			}
 			continue
 		}
 		if span.class_idx == 0 {
@@ -10054,6 +10066,7 @@ fn vgc_tm_split_emit() {
 	// vgc_protect_cached_spans: their bytes past what is marked
 	mut ch := u64(0)
 	mut nch := u64(0)
+	mut nreg := u64(0)
 	for sc in 0 .. 136 {
 		s := vgc_heap.central[sc].shared
 		if s != unsafe { nil } && s.in_use {
@@ -10066,6 +10079,7 @@ fn vgc_tm_split_emit() {
 		if !c.registered {
 			continue
 		}
+		nreg++
 		for sc in 0 .. 136 {
 			s := vgc_cache_span(c, sc)
 			if s != unsafe { nil } && s.in_use {
@@ -10098,10 +10112,14 @@ fn vgc_tm_split_emit() {
 	C.vgc__wdec(sk / 1024)
 	C.vgc__ws(c'KB skm=')
 	C.vgc__wdec(skm / 1024)
+	C.vgc__ws(c'KB skf=')
+	C.vgc__wdec(skf / 1024)
 	C.vgc__ws(c'KB ch=')
 	C.vgc__wdec(ch / 1024)
 	C.vgc__ws(c'KB nch=')
 	C.vgc__wdec(nch)
+	C.vgc__ws(c' nreg=')
+	C.vgc__wdec(nreg)
 	C.vgc__ws(c' em=')
 	C.vgc__wdec(em / 1024)
 	C.vgc__ws(c'KB np=')
