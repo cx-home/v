@@ -673,6 +673,7 @@ fn vgc_gc_start() {
 	// Protect mcache-RESIDENT spans from reclamation this cycle (residual #4 fix — see
 	// vgc_protect_cached_spans). MUST run under STW, after mark, before sweep, while
 	// gc_cycle still holds THIS cycle's value (it is bumped only after the sweep).
+	vgc_stop_cache_drain_stw(self_idx) // https://github.com/cx-home/v/issues/125 V5
 	vgc_protect_cached_spans()
 	C.vgc_trace(9, self_idx, u64(vgc_heap.gc_cycle), 0) // SWEEP0
 	vgc_do_sweep()
@@ -1092,6 +1093,136 @@ fn vgc_safe_cache_drain_stw() {
 		}
 		c.tiny = 0
 		c.tiny_offset = 0
+	}
+}
+
+// https://github.com/cx-home/v/issues/125 V5: at the stop before the sweep, the
+// cache slots of every thread that is provably not inside a slot claim are
+// emptied, so the sweep treats their spans as any span that has left a cache:
+// nothing marked -> the free-span pool; some marked and some free -> the class's
+// central.partial; full -> left in allspans (the B18 case of vgc_cache_get_span).
+// The skip it replaces (vgc_protect_cached_spans' stamp, cx-private#58) exists
+// for a thread SUSPENDED at an arbitrary instruction, which may be between its
+// alloc-bit claim and the moment the object's address is anywhere the mark
+// scans. On the store's journal row at 768,000 records the skipped cache spans
+// were 1.3 to 2.4 MB of in-use span pages holding nothing live (V5a's split, sk)
+// against a 4 to 5 MB live set: a class used once a rotation kept a span of dead
+// buffers in its slot for a hundred pages.
+// WHICH THREADS (the predicate of vgc_tpool_drain_stw): the thread running the
+// collection (self_idx), and a thread parked at the safepoint poll THIS stop
+// (stopped == 1 with park_seq == gc_stop_seq, not mach-suspended). A thread in a
+// safe region already gave its slots up (vgc_safe_cache_drain_stw). A suspended
+// straggler (cov_susp) or a stale park keeps its stamp, as before.
+// WHY NO CLAIM IS OPEN at those points (pv125-p3a's poll-by-poll review on V
+// main e82e79ca36): every park is vgc_safepoint -> vgc_park_spill, reached from
+// (a) vgc_maybe_gc, which the allocators call only BEFORE a large allocation (no
+// span in hand) or AFTER vgc_span_alloc_obj returned (the object claimed, its
+// address in a local, the span local not read again), and in the tiny path after
+// cache.tiny = ptr; (b) vgc_wait_gc_done in vgc_span_alloc_once(may_wait) inside
+// vgc_cache_get_span's refill — in hand the old full span (not read after) and a
+// popped span protected by inflight, the slot written only after the resume;
+// vgc_force_collect_body (no claim); (c) vgc_cm_throttle inside vgc_maybe_gc;
+// (d) vgc_native_poll_slow on cx native back-edges (no inline allocation).
+// vgc_span_alloc_obj itself holds no poll. The collecting thread entered the
+// collection from one of the same points.
+// KEPT: the tiny cursor — cache.tiny carves from an allocated block that only
+// the stamp on its span keeps (vgc_protect_cached_spans stamps it from
+// cache.tiny, the slot or not); and each class's shared span (any thread carves
+// it under the class lock), stamped there too.
+// A STALE WORD in the thread's own frames at a free slot of a span it gives up
+// would root whatever another thread later allocates there (cx-private#1886):
+// each such slot is claimed first, zeroed and marked (the mark has run), so the
+// sweep keeps it as an object nothing reaches and the next collection that finds
+// the word gone frees it (vgc_safe_cache_quarantine's rule, at the stop).
+// VGC_STOP_FLUSH=0 switches it off.
+__global vgc_stop_flush = true
+
+fn vgc_stop_cache_drain_stw(self_idx int) {
+	if !vgc_stop_flush {
+		return
+	}
+	seq := C.vgc_atomic_load_u32(&vgc_heap.gc_stop_seq)
+	for i in 0 .. vgc_heap.ncaches {
+		mut c := unsafe { vgc_cache(i) }
+		if !c.registered || c.cov_safe || c.cov_susp {
+			continue
+		}
+		parked := C.vgc_atomic_load_u32(&vgc_cache(i).stopped) != 0 && c.park_seq == seq
+		if i != self_idx && !parked {
+			continue
+		}
+		mut any := false
+		for sc in 0 .. 136 {
+			if unsafe { c.alloc[sc] } != 0 {
+				any = true
+				break
+			}
+		}
+		if !any {
+			continue
+		}
+		if i == self_idx {
+			mut regs := [vgc_safe_spill_words]usize{}
+			sp := C.vgc_spill_regs(&regs[0], vgc_safe_spill_words)
+			for k in 0 .. vgc_safe_spill_words {
+				vgc_stop_quarantine_word(mut c, regs[k])
+			}
+			vgc_stop_quarantine_range(mut c, sp, c.stack_base)
+		} else {
+			vgc_stop_quarantine_range(mut c, c.stack_lo, c.stack_hi)
+		}
+		for sc in 0 .. 136 {
+			unsafe {
+				c.alloc[sc] = 0
+			}
+		}
+	}
+}
+
+fn vgc_stop_quarantine_range(mut c VGC_Cache, lo usize, hi usize) {
+	if hi <= lo {
+		return
+	}
+	w := usize(sizeof(usize))
+	mut a := (lo + w - 1) & ~(w - 1)
+	for a + w <= hi {
+		vgc_stop_quarantine_word(mut c, C.vgc_load_word(a))
+		a += w
+	}
+}
+
+// vgc_stop_quarantine_word: vgc_quarantine_word under the stop, after the mark —
+// the claimed slot is marked too, so this cycle's sweep keeps it.
+@[inline]
+fn vgc_stop_quarantine_word(mut c VGC_Cache, v usize) {
+	if v < vgc_arena_lo || v >= vgc_arena_hi {
+		return
+	}
+	mut span := vgc_find_span(voidptr(v))
+	if span == unsafe { nil } || !span.in_use || span.class_idx == 0 || span.elem_size == 0
+		|| span.alloc_bits == unsafe { nil } || span.mark_bits == unsafe { nil } {
+		return
+	}
+	spc := int(span.class_idx) * 2 + if span.noscan { 1 } else { 0 }
+	if unsafe { c.alloc[spc] } != span.slot + 1 {
+		return
+	}
+	idx := u32((v - span.base) / usize(span.elem_size))
+	if idx >= span.nelems {
+		return
+	}
+	byte_i := idx >> 3
+	mask := u8(1) << (idx & 7)
+	unsafe {
+		ab := &u8(voidptr(usize(span.alloc_bits) + usize(byte_i)))
+		if (*ab & mask) != 0 {
+			return
+		}
+		*ab = *ab | mask
+		mb := &u8(voidptr(usize(span.mark_bits) + usize(byte_i)))
+		*mb = *mb | mask
+		span.alloc_count++
+		C.memset(voidptr(span.base + usize(idx) * usize(span.elem_size)), 0, span.elem_size)
 	}
 }
 
@@ -4181,6 +4312,7 @@ fn vgc_gc_start_concurrent() {
 	C.vgc_atomic_store_u32(&vgc_heap.sweep_done, 0)
 	vgc_heap.sweep_idx = 0
 	C.vgc_atomic_store_u32(&vgc_heap.gc_phase, vgc_phase_sweep)
+	vgc_stop_cache_drain_stw(self_idx) // https://github.com/cx-home/v/issues/125 V5
 	vgc_protect_cached_spans()
 	C.vgc_trace(9, self_idx, u64(vgc_heap.gc_cycle), 0) // SWEEP0
 	vgc_do_sweep()
