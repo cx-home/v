@@ -8937,6 +8937,13 @@ fn vgc_central_get_span(span_class int) &VGC_Span {
 			C.vgc_atomic_store_u32(&span.inflight, 1)
 		}
 		C.vgc_mutex_unlock(&central.lock)
+		if vgc_gctrace >= 2 {
+			// https://github.com/cx-home/v/issues/125 V5a: a swept span's free slots
+			C.vgc_atomic_add_u64(&vgc_tm_pp, 1)
+			if span.nelems > span.alloc_count {
+				C.vgc_atomic_add_u64(&vgc_tm_ppb, u64(span.nelems - span.alloc_count) * u64(span.elem_size))
+			}
+		}
 		return span
 	}
 
@@ -8979,6 +8986,11 @@ fn vgc_central_get_fresh(span_class int) &VGC_Span {
 	}
 	unsafe {
 		vgc_span_init(mut new_span, class_idx, noscan)
+	}
+	if vgc_gctrace >= 2 {
+		// https://github.com/cx-home/v/issues/125 V5a: a fresh span's slots
+		C.vgc_atomic_add_u64(&vgc_tm_pf, 1)
+		C.vgc_atomic_add_u64(&vgc_tm_pfb, u64(new_span.nelems) * u64(new_span.elem_size))
 	}
 	if C.vgc_start_ladder_on() != 0 {
 		vgc_start_ladder_check()
