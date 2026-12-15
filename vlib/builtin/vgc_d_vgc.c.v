@@ -4107,6 +4107,33 @@ pub fn vgc_init() {
 	if pcu_env != unsafe { nil } {
 		vgc_pool_comp_unlocked = if C.atoll(pcu_env) != 0 { u64(1) } else { u64(0) }
 	}
+	// https://github.com/cx-home/v/issues/125 V6a (a read): VGC_TM_STOP_AT=n1,n2,... (at most 8) —
+	// at VGC_GCTRACE=2 the process stops itself (SIGSTOP) after collection n's split line,
+	// so an outside vmmap reads its regions at that stop; SIGCONT resumes it
+	tsa_env := C.getenv(c'VGC_TM_STOP_AT')
+	if tsa_env != unsafe { nil } {
+		mut cur := u64(0)
+		mut have := false
+		mut i := 0
+		for {
+			ch := unsafe { tsa_env[i] }
+			if ch >= `0` && ch <= `9` {
+				cur = cur * 10 + u64(ch - `0`)
+				have = true
+			} else {
+				if have && vgc_tm_stop_n < 8 {
+					vgc_tm_stop_at[vgc_tm_stop_n] = cur
+					vgc_tm_stop_n++
+				}
+				cur = 0
+				have = false
+				if ch == 0 {
+					break
+				}
+			}
+			i++
+		}
+	}
 	sfl_env := C.getenv(c'VGC_STOP_FLUSH')
 	if sfl_env != unsafe { nil } {
 		vgc_stop_flush = C.atoll(sfl_env) != 0
@@ -8946,6 +8973,7 @@ fn vgc_central_get_span(span_class int) &VGC_Span {
 			C.vgc_atomic_add_u64(&vgc_tm_pp, 1)
 			if span.nelems > span.alloc_count {
 				C.vgc_atomic_add_u64(&vgc_tm_ppb, u64(span.nelems - span.alloc_count) * u64(span.elem_size))
+				C.vgc_atomic_add_u64(unsafe { &vgc_tm_ppc[span.class_idx] }, u64(span.nelems - span.alloc_count) * u64(span.elem_size))
 			}
 		}
 		return span
@@ -8995,6 +9023,7 @@ fn vgc_central_get_fresh(span_class int) &VGC_Span {
 		// https://github.com/cx-home/v/issues/125 V5a: a fresh span's slots
 		C.vgc_atomic_add_u64(&vgc_tm_pf, 1)
 		C.vgc_atomic_add_u64(&vgc_tm_pfb, u64(new_span.nelems) * u64(new_span.elem_size))
+		C.vgc_atomic_add_u64(unsafe { &vgc_tm_pfc[class_idx] }, u64(new_span.nelems) * u64(new_span.elem_size))
 	}
 	if C.vgc_start_ladder_on() != 0 {
 		vgc_start_ladder_check()

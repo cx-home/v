@@ -10261,6 +10261,12 @@ __global vgc_tm_ppb = u64(0)
 __global vgc_tm_pf = u64(0)
 __global vgc_tm_pfb = u64(0)
 __global vgc_tm_cls = [136]u64{}
+// https://github.com/cx-home/v/issues/125 V6a: per class, the bytes the interval took from fresh
+// spans (pfc) and from central's partial spans (ppc) — beside the free slots the class holds (cls)
+__global vgc_tm_pfc = [136]u64{}
+__global vgc_tm_ppc = [136]u64{}
+__global vgc_tm_stop_at = [8]u64{}
+__global vgc_tm_stop_n = 0
 
 fn vgc_tm_span_marked(span &VGC_Span) u64 {
 	if span.mark_bits == unsafe { nil } {
@@ -10410,8 +10416,9 @@ fn vgc_tm_split_emit() {
 	C.vgc__ws(c' pfkb=')
 	C.vgc__wdec(C.vgc_atomic_load_u64(&vgc_tm_pfb) / 1024)
 	// the three classes whose partly-live spans hold the most free slots
+	// V6a: top five, size:freeKB/freshKB/partialKB of the interval
 	C.vgc__ws(c' top=')
-	for _ in 0 .. 3 {
+	for _ in 0 .. 5 {
 		mut best := -1
 		for k in 0 .. 136 {
 			if vgc_tm_cls[k] > 0 && (best < 0 || vgc_tm_cls[k] > vgc_tm_cls[best]) {
@@ -10424,14 +10431,30 @@ fn vgc_tm_split_emit() {
 		C.vgc__wdec(u64(C.vgc_get_class_size(best)))
 		C.vgc__ws(c':')
 		C.vgc__wdec(vgc_tm_cls[best] / 1024)
+		C.vgc__ws(c'/')
+		C.vgc__wdec(C.vgc_atomic_load_u64(unsafe { &vgc_tm_pfc[best] }) / 1024)
+		C.vgc__ws(c'/')
+		C.vgc__wdec(C.vgc_atomic_load_u64(unsafe { &vgc_tm_ppc[best] }) / 1024)
 		C.vgc__ws(c'KB,')
 		vgc_tm_cls[best] = 0
+	}
+	for k in 0 .. 136 {
+		C.vgc_atomic_store_u64(unsafe { &vgc_tm_pfc[k] }, 0)
+		C.vgc_atomic_store_u64(unsafe { &vgc_tm_ppc[k] }, 0)
 	}
 	C.vgc__ws(c'\n')
 	C.vgc_atomic_store_u64(&vgc_tm_pp, 0)
 	C.vgc_atomic_store_u64(&vgc_tm_ppb, 0)
 	C.vgc_atomic_store_u64(&vgc_tm_pf, 0)
 	C.vgc_atomic_store_u64(&vgc_tm_pfb, 0)
+	for k in 0 .. vgc_tm_stop_n {
+		if vgc_tm_stop_at[k] == u64(cyc) {
+			C.vgc__ws(c'[gc ')
+			C.vgc__wdec(u64(cyc))
+			C.vgc__ws(c'] tmstop\n')
+			C.kill(i32(C.getpid()), 17) // SIGSTOP (Darwin)
+		}
+	}
 }
 
 fn vgc_tm_note_start() {
