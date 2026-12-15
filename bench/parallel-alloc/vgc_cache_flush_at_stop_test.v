@@ -151,7 +151,7 @@ mut:
 fn worker(mut f Flag) {
 	head := build_list(20000, 1000000)
 	mut bad := 0
-	for C.vgc_atomic_load_u32(&u32(voidptr(&f.stop))) == 0 {
+	for C.vgc_atomic_load_u32(unsafe { &u32(voidptr(&f.stop)) }) == 0 {
 		churn(20000, 7)
 		bad += verify(head)
 	}
@@ -169,7 +169,7 @@ fn child2() {
 		churn(20000, 3)
 		bad += verify(head)
 	}
-	C.vgc_atomic_store_u32(&u32(voidptr(&f.stop)), 1)
+	C.vgc_atomic_store_u32(unsafe { &u32(voidptr(&f.stop)) }, 1)
 	t.wait()
 	bad += verify(head)
 	println('CHILD2-DONE cycles=${gc_cycles() - c0} main_bad=${bad} worker_res=${f.res}')

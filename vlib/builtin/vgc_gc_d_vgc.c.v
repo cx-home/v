@@ -1203,7 +1203,11 @@ fn vgc_stop_quarantine_range(mut c VGC_Cache, lo usize, hi usize) {
 }
 
 // vgc_stop_quarantine_word: vgc_quarantine_word under the stop, after the mark —
-// the claimed slot is marked too, so this cycle's sweep keeps it.
+// the claimed slot is marked too, so this cycle's sweep keeps it. The mark bit is
+// set directly, not through vgc_alloc_black_hook, and that is right only because
+// the mark has finished at both call sites: the stop-the-world cycle's sweep stop
+// and the concurrent cycle's second stop (its re-scan and count done, gc_phase
+// already vgc_phase_sweep) — a call from any earlier point would need the hook.
 @[inline]
 fn vgc_stop_quarantine_word(mut c VGC_Cache, v usize) {
 	if v < vgc_arena_lo || v >= vgc_arena_hi {
@@ -4338,7 +4342,9 @@ fn vgc_gc_start_concurrent() {
 	C.vgc_atomic_store_u32(&vgc_heap.sweep_done, 0)
 	vgc_heap.sweep_idx = 0
 	C.vgc_atomic_store_u32(&vgc_heap.gc_phase, vgc_phase_sweep)
-	vgc_stop_cache_drain_stw(self_idx) // https://github.com/cx-home/v/issues/125 V5
+	// https://github.com/cx-home/v/issues/125 V5: the mark is complete here (re-scan
+	// and count above), so the drain's quarantine may set mark bits directly
+	vgc_stop_cache_drain_stw(self_idx)
 	vgc_protect_cached_spans()
 	C.vgc_trace(9, self_idx, u64(vgc_heap.gc_cycle), 0) // SWEEP0
 	vgc_do_sweep()
