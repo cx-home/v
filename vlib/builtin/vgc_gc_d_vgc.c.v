@@ -3415,6 +3415,9 @@ fn vgc_srl_flag_sum() u64 {
 // (a store no barrier covered); a data word is an integer the scan should not
 // read. 0x194f: a span of more than 1088 objects (a side-table row) is not read
 // as a parent; the value is its object count.
+// 0x194e, after the totals: vgc_bl_side | vgc_bl_a | vgc_bl_b as the pass left
+// them, 0 (https://github.com/cx-home/v/issues/133: vgc_bl_side is address-sized
+// and scanned, and the table it named is freed right after the pass).
 __global vgc_cmv_watch_lo = usize(0)
 __global vgc_cmv_watch_hi = usize(0)
 __global vgc_cmv_in_verify = u32(0)
@@ -3920,6 +3923,9 @@ fn vgc_cm_verify(self_idx int) {
 			C.vgc_say(0x1910, missed)
 			vgc_cm_verify_missed += missed
 			vgc_bl_run(self_idx, side, nsp)
+			// https://github.com/cx-home/v/issues/133: what the pass left in its
+			// three words — the side table's address is freed below
+			C.vgc_say(0x194e, u64(vgc_bl_side) | vgc_bl_a | vgc_bl_b)
 			if vgc_verify_fatal {
 				C.abort() // cx-home/v#130: VGC_VERIFY_FATAL=1, a suite run reads a miss as a failed test
 			}

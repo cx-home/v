@@ -110,6 +110,11 @@ fn test_the_verifier_names_the_heap_parent_of_a_miss() {
 	heap_tot := tag_vals(r.output, '000000000000194b')
 	assert root_tot.len == misses.len && heap_tot.len == misses.len, 'misses ${misses.len}, totals ${root_tot.len} / ${heap_tot.len}'
 	assert heap_tot.any(it > 0), 'heap edge totals ${heap_tot}'
+	// https://github.com/cx-home/v/issues/133: the pass leaves nothing in its own
+	// words — vgc_bl_side held the freed side table's address, a scanned data word
+	left := tag_vals(r.output, '000000000000194e')
+	assert left.len == misses.len, 'misses ${misses.len}, 0x194e lines ${left.len}'
+	assert left.all(it == 0), 'the blame pass left a word set: ${left.filter(it != 0)}'
 	println('blame: misses=${misses.len} kinds=${kinds.len} heap edges=${heap_tot}')
 	f := os.execute('VGC_VERIFY_FATAL=1 VGC_CM=1 T=4 STEPS=20000 ${os.quoted_path(exe)}')
 	assert f.exit_code != 0, 'a miss under VGC_VERIFY_FATAL=1 did not abort: ${f.output#[-2000..]}'
