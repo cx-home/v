@@ -585,7 +585,6 @@ fn vgc_gc_start() {
 	if vgc_young_mode != 0 {
 		vgc_young_age_note() // cx-home/v#114: the next minor scans what it notes
 	}
-	vgc_srl_ready = false // cx-home/v#130: the log was this stop's
 	vgc_wb_set(vgc_wb_regime())
 	vgc_ph[6] = C.vgc_now_ns()
 	vgc_phi[6] = vgc_instr_now()
@@ -677,6 +676,7 @@ fn vgc_gc_start() {
 	// vgc_protect_cached_spans). MUST run under STW, after mark, before sweep, while
 	// gc_cycle still holds THIS cycle's value (it is bumped only after the sweep).
 	vgc_stop_cache_drain_stw(self_idx) // https://github.com/cx-home/v/issues/125 V5
+	vgc_srl_ready = false // cx-home/v#130: the log was this stop's
 	vgc_protect_cached_spans()
 	C.vgc_trace(9, self_idx, u64(vgc_heap.gc_cycle), 0) // SWEEP0
 	vgc_do_sweep()
@@ -1137,6 +1137,19 @@ fn vgc_safe_cache_drain_stw() {
 // each such slot is claimed first, zeroed and marked (the mark has run), so the
 // sweep keeps it as an object nothing reaches and the next collection that finds
 // the word gone frees it (vgc_safe_cache_quarantine's rule, at the stop).
+// WHERE THE STACK WORDS COME FROM (V5b): the root scan of this stop read the same
+// ranges and logged each distinct word that names a slot of a span in use
+// (https://github.com/cx-home/v/issues/130, vgc_srl); every thread drained here has
+// been stopped since, so the log is what a second read would find, and that read
+// cost as much as the mark's own scan of the stack (811,000 instructions a
+// collection on https://github.com/cx-home/v/issues/124's walk). The log does not say
+// whose stack a word was on: a free slot any drained cache holds is claimed, which
+// keeps at most a few more slots a cycle. The callee-saved registers are in it: the
+// spill trampoline puts them at the bottom of the scanned range. The collector's own
+// frames below that range are not — they are dead once the collection returns, and
+// no mark reads them either. With no usable log (it overflowed, or
+// VGC_STACK_REFS_LOG=0, or a build whose stack scan is not the aligned-word one) the
+// stacks are walked.
 // VGC_STOP_FLUSH=0 switches it off.
 __global vgc_stop_flush = true
 // caches the drain emptied at the last stop: the collecting thread's (0 or 1)
@@ -1150,6 +1163,60 @@ __global vgc_stop_quar_walked = u64(0)
 __global vgc_stop_quar_logged = u64(0)
 __global vgc_stop_quar_claimed = u64(0)
 
+// vgc_stop_drains: whether the stop empties cache i's slots (WHICH THREADS, above)
+@[inline]
+fn vgc_stop_drains(i int, self_idx int, seq u32) bool {
+	c := unsafe { vgc_cache(i) }
+	if !c.registered || c.cov_safe || c.cov_susp {
+		return false
+	}
+	return i == self_idx || (C.vgc_atomic_load_u32(&vgc_cache(i).stopped) != 0
+		&& c.park_seq == seq)
+}
+
+// vgc_stop_quarantine_log: the quarantine from the root scan's log, before any slot
+// is emptied. Most entries name an object that is allocated and leave at that test.
+fn vgc_stop_quarantine_log(self_idx int, seq u32) {
+	for w in 0 .. vgc_srl_slots {
+		l := unsafe { &vgc_srl[w] }
+		for k in 0 .. l.n {
+			v := unsafe { l.words[k] }
+			mut span, idx := vgc_stop_free_slot(v)
+			if span == unsafe { nil } {
+				continue
+			}
+			spc := int(span.class_idx) * 2 + if span.noscan { 1 } else { 0 }
+			for i in 0 .. vgc_heap.ncaches {
+				if unsafe { vgc_cache(i).alloc[spc] } == span.slot + 1
+					&& vgc_stop_drains(i, self_idx, seq) {
+					vgc_stop_claim_slot(mut span, idx)
+					break
+				}
+			}
+		}
+		vgc_stop_quar_logged += u64(l.n)
+	}
+	$if vgc_cm_verify ? {
+		// the walk of the same ranges must find nothing more to claim
+		n0 := vgc_stop_quar_claimed
+		w0 := vgc_stop_quar_walked
+		for i in 0 .. vgc_heap.ncaches {
+			mut c := unsafe { vgc_cache(i) }
+			if vgc_stop_drains(i, self_idx, seq) && c.stack_lo > 0 {
+				vgc_stop_quarantine_range(mut c, c.stack_lo, c.stack_hi)
+			}
+		}
+		vgc_stop_quar_walked = w0
+		if vgc_stop_quar_claimed != n0 {
+			vgc_srl_missed += vgc_stop_quar_claimed - n0
+			C.vgc_say(0x1933, vgc_stop_quar_claimed - n0)
+			if vgc_verify_fatal {
+				C.abort()
+			}
+		}
+	}
+}
+
 fn vgc_stop_cache_drain_stw(self_idx int) {
 	vgc_stop_drained_self = 0
 	vgc_stop_drained_park = 0
@@ -1160,13 +1227,13 @@ fn vgc_stop_cache_drain_stw(self_idx int) {
 		return
 	}
 	seq := C.vgc_atomic_load_u32(&vgc_heap.gc_stop_seq)
+	use_log := vgc_srl_usable()
+	if use_log {
+		vgc_stop_quarantine_log(self_idx, seq)
+	}
 	for i in 0 .. vgc_heap.ncaches {
 		mut c := unsafe { vgc_cache(i) }
-		if !c.registered || c.cov_safe || c.cov_susp {
-			continue
-		}
-		parked := C.vgc_atomic_load_u32(&vgc_cache(i).stopped) != 0 && c.park_seq == seq
-		if i != self_idx && !parked {
+		if !vgc_stop_drains(i, self_idx, seq) {
 			continue
 		}
 		mut any := false
@@ -1181,16 +1248,21 @@ fn vgc_stop_cache_drain_stw(self_idx int) {
 		}
 		if i == self_idx {
 			vgc_stop_drained_self++
-			mut regs := [vgc_safe_spill_words]usize{}
-			sp := C.vgc_spill_regs(&regs[0], vgc_safe_spill_words)
-			for k in 0 .. vgc_safe_spill_words {
-				vgc_stop_quarantine_word(mut c, regs[k])
-			}
-			vgc_stop_quar_walked += u64(vgc_safe_spill_words)
-			vgc_stop_quarantine_range(mut c, sp, c.stack_base)
 		} else {
 			vgc_stop_drained_park++
-			vgc_stop_quarantine_range(mut c, c.stack_lo, c.stack_hi)
+		}
+		if !use_log {
+			if i == self_idx {
+				mut regs := [vgc_safe_spill_words]usize{}
+				sp := C.vgc_spill_regs(&regs[0], vgc_safe_spill_words)
+				for k in 0 .. vgc_safe_spill_words {
+					vgc_stop_quarantine_word(mut c, regs[k])
+				}
+				vgc_stop_quar_walked += u64(vgc_safe_spill_words)
+				vgc_stop_quarantine_range(mut c, sp, c.stack_base)
+			} else {
+				vgc_stop_quarantine_range(mut c, c.stack_lo, c.stack_hi)
+			}
 		}
 		for sc in 0 .. 136 {
 			unsafe {
@@ -1223,29 +1295,41 @@ fn vgc_stop_quarantine_range(mut c VGC_Cache, lo usize, hi usize) {
 // already vgc_phase_sweep) — a call from any earlier point would need the hook.
 @[inline]
 fn vgc_stop_quarantine_word(mut c VGC_Cache, v usize) {
-	if v < vgc_arena_lo || v >= vgc_arena_hi {
-		return
-	}
-	mut span := vgc_find_span(voidptr(v))
-	if span == unsafe { nil } || !span.in_use || span.class_idx == 0 || span.elem_size == 0
-		|| span.alloc_bits == unsafe { nil } || span.mark_bits == unsafe { nil } {
+	mut span, idx := vgc_stop_free_slot(v)
+	if span == unsafe { nil } {
 		return
 	}
 	spc := int(span.class_idx) * 2 + if span.noscan { 1 } else { 0 }
-	if unsafe { c.alloc[spc] } != span.slot + 1 {
-		return
+	if unsafe { c.alloc[spc] } == span.slot + 1 {
+		vgc_stop_claim_slot(mut span, idx)
+	}
+}
+
+// vgc_stop_free_slot: the small-object span and slot index a word names when that
+// slot is free (its alloc bit clear), else nil
+@[inline]
+fn vgc_stop_free_slot(v usize) (&VGC_Span, u32) {
+	if v < vgc_arena_lo || v >= vgc_arena_hi {
+		return unsafe { nil }, 0
+	}
+	span := vgc_find_span(voidptr(v))
+	if span == unsafe { nil } || !span.in_use || span.class_idx == 0 || span.elem_size == 0
+		|| span.alloc_bits == unsafe { nil } || span.mark_bits == unsafe { nil } {
+		return unsafe { nil }, 0
 	}
 	idx := u32((v - span.base) / usize(span.elem_size))
-	if idx >= span.nelems {
-		return
+	if idx >= span.nelems || C.vgc_bitmap_get(span.alloc_bits, idx) != 0 {
+		return unsafe { nil }, 0
 	}
+	return span, idx
+}
+
+@[inline]
+fn vgc_stop_claim_slot(mut span VGC_Span, idx u32) {
 	byte_i := idx >> 3
 	mask := u8(1) << (idx & 7)
 	unsafe {
 		ab := &u8(voidptr(usize(span.alloc_bits) + usize(byte_i)))
-		if (*ab & mask) != 0 {
-			return
-		}
 		*ab = *ab | mask
 		mb := &u8(voidptr(usize(span.mark_bits) + usize(byte_i)))
 		*mb = *mb | mask
@@ -4287,7 +4371,6 @@ fn vgc_gc_start_concurrent() {
 	if vgc_young_mode != 0 {
 		vgc_young_age_note() // cx-home/v#114: the next minor scans what it notes
 	}
-	vgc_srl_ready = false // cx-home/v#130: the log was this stop's
 	vgc_wb_set(vgc_wb_regime()) // cx-home/v#15: the permanent regime stays
 	// https://github.com/cx-home/v/issues/124: the middle's barrier set span.dirty with
 	// no card, and a barrier call a mutator was stopped in lands after this stop —
@@ -4359,6 +4442,7 @@ fn vgc_gc_start_concurrent() {
 	// https://github.com/cx-home/v/issues/125 V5: the mark is complete here (re-scan
 	// and count above), so the drain's quarantine may set mark bits directly
 	vgc_stop_cache_drain_stw(self_idx)
+	vgc_srl_ready = false // cx-home/v#130: the log was this stop's
 	vgc_protect_cached_spans()
 	C.vgc_trace(9, self_idx, u64(vgc_heap.gc_cycle), 0) // SWEEP0
 	vgc_do_sweep()
