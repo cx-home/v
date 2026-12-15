@@ -387,12 +387,29 @@ static inline unsigned long long vgc_ull(uint64_t v) { return (unsigned long lon
 #elif defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
   extern char __start_vnoscan[] __attribute__((weak));
   extern char __stop_vnoscan[] __attribute__((weak));
+  // https://github.com/cx-home/v/issues/133: the zero tables sit in .bss.vnoscanz,
+  // a no-bits section (in `vnoscan` they cost their size in the file), which the
+  // linker folds into .bss; cgen writes vgc_noscanz_bounds, the lowest address
+  // and the highest end among them (weak: a program with none defines none).
+  extern void vgc_noscanz_bounds(uintptr_t* lo, uintptr_t* hi) __attribute__((weak));
   static inline int vgc_noscan_ranges(uintptr_t* los, uintptr_t* his, int max_ranges) {
-      if (max_ranges < 1 || &__start_vnoscan[0] == 0 || &__stop_vnoscan[0] == 0) return 0;
-      if ((uintptr_t)__stop_vnoscan <= (uintptr_t)__start_vnoscan) return 0;
-      los[0] = (uintptr_t)__start_vnoscan;
-      his[0] = (uintptr_t)__stop_vnoscan;
-      return 1;
+      int n = 0;
+      if (n < max_ranges && &__start_vnoscan[0] != 0 && &__stop_vnoscan[0] != 0
+          && (uintptr_t)__stop_vnoscan > (uintptr_t)__start_vnoscan) {
+          los[n] = (uintptr_t)__start_vnoscan;
+          his[n] = (uintptr_t)__stop_vnoscan;
+          n++;
+      }
+      if (n < max_ranges && vgc_noscanz_bounds != 0) {
+          uintptr_t a = 0, b = 0;
+          vgc_noscanz_bounds(&a, &b);
+          if (b > a) {
+              los[n] = a;
+              his[n] = b;
+              n++;
+          }
+      }
+      return n;
   }
 #else
   static inline int vgc_noscan_ranges(uintptr_t* los, uintptr_t* his, int max_ranges) {

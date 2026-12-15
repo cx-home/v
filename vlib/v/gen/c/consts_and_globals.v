@@ -56,7 +56,11 @@ fn (g &Gen) vgc_noscan_storage(typ ast.Type, zero bool) string {
 			}
 		}
 		.linux, .freebsd, .openbsd, .netbsd, .dragonfly {
-			'__attribute__ ((section ("vnoscan"))) '
+			if zero && g.vgc_noscan_elf_zero() {
+				vgc_noscan_attr_elf_zero
+			} else {
+				vgc_noscan_attr_elf
+			}
 		}
 		else {
 			''
@@ -83,18 +87,73 @@ fn (g &Gen) vgc_noscan_type(typ ast.Type) bool {
 		.char, .rune, .enum, .int_literal, .float_literal]
 }
 
+// ELF: a section the compiler types by its name. `vnoscan` is a section of
+// file bytes (the linker gives it __start_vnoscan / __stop_vnoscan), so zero
+// tables there cost their size in the file: a -gc e hello_world grew from
+// 419,544 B to 761,752 B (gcc 11, aarch64), the collector's own zero tables.
+// A name under `.bss.` is a no-bits section for gcc and clang, and the linker
+// folds it into .bss, where it has no bounds of its own: cgen writes them
+// (vgc_noscanz_bounds_def).
+const vgc_noscan_attr_elf = '__attribute__ ((section ("vnoscan"))) '
+const vgc_noscan_attr_elf_zero = '__attribute__ ((section (".bss.vnoscanz"))) '
+
+// vgc_noscan_elf_zero: the zero tables of an ELF program go to .bss.vnoscanz
+// only when every definition lands in one object file — the range cgen
+// reports is one input section's, and two objects' sections have other .bss
+// storage between them.
+fn (g &Gen) vgc_noscan_elf_zero() bool {
+	return !g.pref.parallel_cc && !g.pref.use_cache && g.pref.build_mode != .build_module
+}
+
 // vgc_noscan_zero_def moves a global's finished definition to the zero-filled
 // section when it ends with no initialiser or a zero one (the attribute is
 // written before the initialiser is known; vgc_noscan_storage doc).
-fn vgc_noscan_zero_def(def string) string {
-	if !def.contains(vgc_noscan_attr_macho) {
+fn (g &Gen) vgc_noscan_zero_def(def string) string {
+	from, to := if def.contains(vgc_noscan_attr_macho) {
+		vgc_noscan_attr_macho, vgc_noscan_attr_macho_zero
+	} else if def.contains(vgc_noscan_attr_elf) && g.vgc_noscan_elf_zero() {
+		vgc_noscan_attr_elf, vgc_noscan_attr_elf_zero
+	} else {
 		return def
 	}
 	d := def.all_before('; // global').trim_space()
 	if !d.contains(' = ') || d.ends_with(' = {0}') || d.ends_with(' = 0') {
-		return def.replace(vgc_noscan_attr_macho, vgc_noscan_attr_macho_zero)
+		return def.replace(from, to)
 	}
 	return def
+}
+
+// vgc_noscanz_bounds_def writes the function the collector asks for the range
+// of the ELF zero tables (vgc_noscan_ranges, vgc_platform.h): the lowest
+// address and the highest end among the definitions that carry the
+// .bss.vnoscanz attribute. They are one input section of one object file, so
+// nothing else lies between those two addresses, whatever order the compiler
+// and the linker gave them. '' when no definition carries it.
+fn (g &Gen) vgc_noscanz_bounds_def() string {
+	mut sb := strings.new_builder(4096)
+	mut n := 0
+	for var_name in g.sorted_global_const_names {
+		var := g.global_const_defs[var_name] or { continue }
+		if !var.def.contains(vgc_noscan_attr_elf_zero) {
+			continue
+		}
+		for part in var.def.split(vgc_noscan_attr_elf_zero)[1..] {
+			mut end := 0
+			for end < part.len && (part[end].is_alnum() || part[end] == `_`) {
+				end++
+			}
+			if end == 0 {
+				continue
+			}
+			name := part[..end]
+			sb.writeln('\tp = (uintptr_t)&${name}; if (p < a) a = p; p += sizeof(${name}); if (p > b) b = p;')
+			n++
+		}
+	}
+	if n == 0 {
+		return ''
+	}
+	return '// https://github.com/cx-home/v/issues/133: the bounds of .bss.vnoscanz (${n} definitions)\nvoid vgc_noscanz_bounds(uintptr_t* lo, uintptr_t* hi) {\n\tuintptr_t a = (uintptr_t)-1, b = 0, p;\n${sb.str()}\t*lo = a; *hi = b;\n}'
 }
 
 fn (mut g Gen) const_decl(node ast.ConstDecl) {
@@ -1057,7 +1116,7 @@ fn (mut g Gen) global_decl(node ast.GlobalDecl) {
 		}
 		g.global_const_defs[name] = GlobalConstDef{
 			mod:       node.mod
-			def:       vgc_noscan_zero_def(def_builder.str())
+			def:       g.vgc_noscan_zero_def(def_builder.str())
 			init:      init
 			dep_names: g.table.dependent_names_in_expr(field.expr)
 		}

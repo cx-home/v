@@ -868,6 +868,11 @@ pub fn gen(files []&ast.File, mut table ast.Table, pref_ &pref.Preferences) GenO
 				}
 			}
 		}
+		// https://github.com/cx-home/v/issues/133: the ELF zero tables' range
+		noscanz_bounds := g.vgc_noscanz_bounds_def()
+		if noscanz_bounds != '' {
+			b.writeln(noscanz_bounds)
+		}
 	}
 	interface_table := g.interface_table()
 	if interface_table.len > 0 {
