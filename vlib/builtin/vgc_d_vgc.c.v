@@ -6589,6 +6589,39 @@ fn vgc_pool_trim() {
 		}
 		o = unsafe { nxt }
 	}
+	// https://github.com/cx-home/v/issues/125 V4: past the goal, sized pooled
+	// spans go back at once too, largest first (the oldest of each size first),
+	// until the hot pool is no more than the headroom — the rule cx-private#2052
+	// gave oversized spans, extended to the sized lists, under the same switch
+	// (VGC_POOL_GOAL_COMP). A burst (the store's rotation page: ~5 MB against a
+	// 5 to 7 MB goal) left its freed spans committed for vgc_pool_trim_age
+	// collections, and the next burst, which did not fit them, carved beside a
+	// hot pool of up to 5.8 MB (2,048 KB headroom): 3 MB of the 768,000 row's
+	// peak. Under the goal nothing changes (a growing heap, the parallel rows'
+	// per-thread headroom), so no syscall is paid there; the age gate below
+	// stays for the rest. The decommit cap does not bound this walk — the target
+	// does: it stops at the headroom.
+	if over_goal {
+		keep := vgc_headroom
+		for idx := vgc_max_pooled_pages; idx >= 1 && vgc_heap.pool_bytes > keep; idx-- {
+			if idx & 63 == 63 && vgc_pool_hot_bits[idx >> 6] == 0 {
+				idx -= 63 // no hot span of these 64 sizes (the summary bits)
+				continue
+			}
+			mut s := vgc_heap.free_spans_tail[idx]
+			for s != unsafe { nil } && vgc_heap.pool_bytes > keep {
+				prv := s.prev
+				if cyc - s.pool_gen >= vgc_pool_trim_age {
+					vgc_trim_aged_ret += u64(s.npages) * u64(vgc_page_size)
+				} else {
+					vgc_trim_goal_ret += u64(s.npages) * u64(vgc_page_size)
+				}
+				vgc_pool_trim_decommit(mut s)
+				decommits++
+				s = unsafe { prv }
+			}
+		}
+	}
 	// Sized lists, high npages -> low (larger spans return more per syscall).
 	// Walk each HOT chain from its TAIL: LIFO push/pop means age grows toward
 	// the tail, so the first insufficiently-aged span ends the chain's walk
