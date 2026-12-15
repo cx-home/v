@@ -10271,6 +10271,7 @@ fn vgc_update_trigger() {
 			vgc_acct_flush_cur = f
 		}
 	}
+
 	// cx-examples#249: many slow threads (vgc_acct_flush_slow_for)
 	flush_counted := vgc_acct_flush_cur // the one counted thread keeps this flush
 	slow_live := u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads))

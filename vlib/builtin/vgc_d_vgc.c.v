@@ -3862,6 +3862,8 @@ pub fn vgc_init() {
 	vgc_owner_stash_on = vgc_env_pct(c'VGC_OWNER_STASH', vgc_owner_stash_on)
 	// cx-examples#249: VGC_ACCT_FLUSH_SLOW=0 keeps the 1 MB flush for threads no stop counted
 	vgc_acct_flush_slow = vgc_env_pct(c'VGC_ACCT_FLUSH_SLOW', vgc_acct_flush_slow)
+	// https://github.com/cx-home/v/issues/125 V9: VGC_ACCT_LARGE_PUB=0 leaves the step alone
+	vgc_acct_large_pub = vgc_env_pct(c'VGC_ACCT_LARGE_PUB', vgc_acct_large_pub)
 	// cx-examples#249: VGC_LARGE_FREE_POOL=0 leaves a freed large object's span to the sweep
 	vgc_large_free_pool_on = vgc_env_pct(c'VGC_LARGE_FREE_POOL', vgc_large_free_pool_on)
 	// cx-home/v#99: VGC_LARGE_FREE_POOL_BIG=0 leaves a freed span of 16 pages or more to the sweep
@@ -9333,6 +9335,7 @@ fn vgc_malloc_typed_opts(n usize, ptrmap u64, ptr_words u8, zero_fill bool) void
 
 	// Large allocation (> 32KB) - get dedicated span
 	if n > usize(vgc_max_small_size) {
+		vgc_acct_large(cache_idx)
 		vgc_maybe_gc()
 		return vgc_alloc_large(n, false, zero_fill)
 	}
@@ -9340,6 +9343,7 @@ fn vgc_malloc_typed_opts(n usize, ptrmap u64, ptr_words u8, zero_fill bool) void
 	// Small allocation - use size class and cache
 	class_idx := C.vgc_size_class(u32(n))
 	if class_idx == 0 {
+		vgc_acct_large(cache_idx)
 		vgc_maybe_gc()
 		return vgc_alloc_large(n, false, zero_fill)
 	}
@@ -9580,6 +9584,8 @@ __global vgc_acct_flush_late = u64(1048576)
 __global vgc_acct_flush_slow = u64(1)
 __global vgc_acct_flush_slow_threads = u64(8)
 __global vgc_acct_flush_slow_min = u64(4096)
+// https://github.com/cx-home/v/issues/125 V9: publish before a large allocation (vgc_acct_large)
+__global vgc_acct_large_pub = u64(1)
 // cx-examples#249: the slot of the one thread the last stop counted (vgc_acct_threads == 1), else
 // -1 — that thread keeps its flush while the others are many slow threads
 // (vgc_acct_flush_slow_for)
@@ -9759,25 +9765,50 @@ fn vgc_acct_alloc(cache_idx int, live_sz u64, total_n u64) {
 		vgc_cache(cache_idx).live_delta += i64(live_sz)
 		vgc_cache(cache_idx).alloc_delta += total_n
 		if vgc_cache(cache_idx).alloc_delta >= vgc_cache(cache_idx).flush_at {
-			// cx-home/v#16 / cx-private#1916: the pacer counts a thread as
-			// allocating this cycle once it has allocated ~1 MB: a server's
-			// many request threads that each allocate a little no longer scale
-			// the headroom cap and floor as if each were an allocation stream
-			vgc_cache(cache_idx).gen_bytes += vgc_cache(cache_idx).alloc_delta
-			if vgc_cache(cache_idx).gen_bytes >= vgc_acct_flush {
-				vgc_cache(cache_idx).alloc_gen = u32(vgc_heap.gc_cycle)
-			}
-			ld := vgc_cache(cache_idx).live_delta
-			if ld >= 0 {
-				C.vgc_atomic_add_u64(&vgc_heap.heap_live, u64(ld))
-			} else {
-				C.vgc_atomic_sub_u64(&vgc_heap.heap_live, u64(-ld))
-			}
-			C.vgc_atomic_add_u64(&vgc_heap.total_alloc, vgc_cache(cache_idx).alloc_delta)
-			vgc_cache(cache_idx).alloc_flushed += vgc_cache(cache_idx).alloc_delta
-			vgc_cache(cache_idx).live_delta = 0
-			vgc_cache(cache_idx).alloc_delta = 0
+			vgc_acct_publish(cache_idx)
 		}
+	}
+}
+
+// vgc_acct_publish folds the calling thread's private deltas into the shared account: at the
+// thread's step (vgc_acct_alloc) and before a large allocation asks the trigger
+// (vgc_acct_large). cache_idx is the caller's own slot.
+@[inline]
+fn vgc_acct_publish(cache_idx int) {
+	unsafe {
+		// cx-home/v#16 / cx-private#1916: the pacer counts a thread as
+		// allocating this cycle once it has allocated ~1 MB: a server's
+		// many request threads that each allocate a little no longer scale
+		// the headroom cap and floor as if each were an allocation stream
+		vgc_cache(cache_idx).gen_bytes += vgc_cache(cache_idx).alloc_delta
+		if vgc_cache(cache_idx).gen_bytes >= vgc_acct_flush {
+			vgc_cache(cache_idx).alloc_gen = u32(vgc_heap.gc_cycle)
+		}
+		ld := vgc_cache(cache_idx).live_delta
+		if ld >= 0 {
+			C.vgc_atomic_add_u64(&vgc_heap.heap_live, u64(ld))
+		} else {
+			C.vgc_atomic_sub_u64(&vgc_heap.heap_live, u64(-ld))
+		}
+		C.vgc_atomic_add_u64(&vgc_heap.total_alloc, vgc_cache(cache_idx).alloc_delta)
+		vgc_cache(cache_idx).alloc_flushed += vgc_cache(cache_idx).alloc_delta
+		vgc_cache(cache_idx).live_delta = 0
+		vgc_cache(cache_idx).alloc_delta = 0
+	}
+}
+
+// https://github.com/cx-home/v/issues/125 V9: a large object's bytes reach the account at once
+// (vgc_alloc_large), the thread's small ones a step at a time (1 MB while one allocating thread is
+// counted). A run of large blocks then carried the account over the goal while the thread still
+// held most of a step: the collection started up to 1 MB past a 2 MB headroom. So the thread
+// publishes what it holds before the trigger is asked for a large object; a program that makes
+// none is unchanged. VGC_ACCT_LARGE_PUB=0 = the step alone.
+fn vgc_acct_large(cache_idx int) {
+	if vgc_acct_large_pub == 0 || cache_idx < 0 {
+		return
+	}
+	if unsafe { vgc_cache(cache_idx).alloc_delta } > 0 {
+		vgc_acct_publish(cache_idx)
 	}
 }
 
@@ -9885,12 +9916,14 @@ fn vgc_malloc_noscan_opts(n usize, zero_fill bool) voidptr {
 	cache_idx := C.vgc_get_cache_idx()
 
 	if n > usize(vgc_max_small_size) {
+		vgc_acct_large(cache_idx)
 		vgc_maybe_gc()
 		return vgc_alloc_large(n, true, zero_fill)
 	}
 
 	class_idx := C.vgc_size_class(u32(n))
 	if class_idx == 0 {
+		vgc_acct_large(cache_idx)
 		vgc_maybe_gc()
 		return vgc_alloc_large(n, true, zero_fill)
 	}
