@@ -597,6 +597,10 @@ fn vgc_gc_start() {
 	mut fast_idx := -1 // cx-examples#249: the one counted thread's slot (vgc_acct_fast_idx)
 	mut unseen := u64(0) // cx-examples#249: allocated and not flushed at this stop
 	mut unseen_max := u64(0)
+	vgc_v9_n = 0
+	vgc_v9_by = C.vgc_get_cache_idx()
+	vgc_v9_live = C.vgc_atomic_load_u64(&vgc_heap.heap_live)
+	vgc_v9_goal = C.vgc_atomic_load_u64(&vgc_heap.next_gc)
 	stop_top := vgc_acct_stop_max() // https://github.com/cx-home/cx-core-code/issues/414
 	vgc_acct_stop_top = stop_top
 	for ci in 0 .. vgc_heap.ncaches {
@@ -613,6 +617,13 @@ fn vgc_gc_start() {
 			if stop_bytes >= vgc_acct_flush_min && vgc_acct_share(two, stop_top, vgc_acct_share_div) {
 				acct_threads++
 				fast_idx = ci
+			}
+			if stop_bytes > 0 && vgc_v9_n < 12 {
+				vgc_v9_idx[vgc_v9_n] = ci
+				vgc_v9_gen[vgc_v9_n] = vgc_cache(ci).gen_bytes
+				vgc_v9_delta[vgc_v9_n] = vgc_cache(ci).alloc_delta
+				vgc_v9_at[vgc_v9_n] = vgc_cache(ci).flush_at
+				vgc_v9_n++
 			}
 			unseen += vgc_cache(ci).alloc_delta
 			if vgc_cache(ci).alloc_delta > unseen_max {
@@ -4282,6 +4293,10 @@ fn vgc_gc_start_concurrent() {
 	mut fast_idx := -1 // cx-examples#249: the one counted thread's slot (vgc_acct_fast_idx)
 	mut unseen := u64(0) // cx-examples#249: allocated and not flushed at this stop
 	mut unseen_max := u64(0)
+	vgc_v9_n = 0
+	vgc_v9_by = C.vgc_get_cache_idx()
+	vgc_v9_live = C.vgc_atomic_load_u64(&vgc_heap.heap_live)
+	vgc_v9_goal = C.vgc_atomic_load_u64(&vgc_heap.next_gc)
 	stop_top := vgc_acct_stop_max() // https://github.com/cx-home/cx-core-code/issues/414
 	vgc_acct_stop_top = stop_top
 	for ci in 0 .. vgc_heap.ncaches {
@@ -4298,6 +4313,13 @@ fn vgc_gc_start_concurrent() {
 			if stop_bytes >= vgc_acct_flush_min && vgc_acct_share(two, stop_top, vgc_acct_share_div) {
 				acct_threads++
 				fast_idx = ci
+			}
+			if stop_bytes > 0 && vgc_v9_n < 12 {
+				vgc_v9_idx[vgc_v9_n] = ci
+				vgc_v9_gen[vgc_v9_n] = vgc_cache(ci).gen_bytes
+				vgc_v9_delta[vgc_v9_n] = vgc_cache(ci).alloc_delta
+				vgc_v9_at[vgc_v9_n] = vgc_cache(ci).flush_at
+				vgc_v9_n++
 			}
 			unseen += vgc_cache(ci).alloc_delta
 			if vgc_cache(ci).alloc_delta > unseen_max {
@@ -4434,6 +4456,39 @@ fn vgc_gctrace_emit() {
 		// cx-examples#249: what the trigger did not see in the interval this stop ended
 		C.vgc_gctrace_unseen(u64(vgc_heap.gc_cycle), vgc_acct_unseen / 1024, vgc_acct_unseen_max / 1024,
 			vgc_acct_flush_cur / 1024)
+	}
+	if vgc_gctrace >= 2 {
+		// V9a: who collected, the account the trigger saw (live) against its goal, each cache's
+		// flushed + unflushed bytes of the interval, and the exited threads' bytes
+		C.vgc__ws(c'[gc ')
+		C.vgc__wdec(u64(vgc_heap.gc_cycle))
+		C.vgc__ws(c'] acct by=')
+		C.vgc__wdec(u64(vgc_v9_by + 1))
+		C.vgc__ws(c' live=')
+		C.vgc__wdec(vgc_v9_live / 1024)
+		C.vgc__ws(c'KB goal=')
+		C.vgc__wdec(vgc_v9_goal / 1024)
+		C.vgc__ws(c'KB caches=')
+		for k in 0 .. vgc_v9_n {
+			C.vgc__wdec(u64(vgc_v9_idx[k] + 1))
+			C.vgc__ws(c':')
+			C.vgc__wdec(vgc_v9_gen[k] / 1024)
+			C.vgc__ws(c'+')
+			C.vgc__wdec(vgc_v9_delta[k] / 1024)
+			C.vgc__ws(c'@')
+			C.vgc__wdec(vgc_v9_at[k] / 1024)
+			C.vgc__ws(c',')
+		}
+		C.vgc__ws(c' exits=')
+		C.vgc__wdec(vgc_v9_ex_n)
+		C.vgc__ws(c' exKB=')
+		C.vgc__wdec(vgc_v9_ex_all / 1024)
+		C.vgc__ws(c' exdelta=')
+		C.vgc__wdec(vgc_v9_ex_delta / 1024)
+		C.vgc__ws(c'\n')
+		vgc_v9_ex_n = 0
+		vgc_v9_ex_all = 0
+		vgc_v9_ex_delta = 0
 	}
 	if vgc_gctrace >= 2 {
 		// cx-examples#249: the explicit large frees since the last collection
@@ -10152,6 +10207,15 @@ fn vgc_update_trigger() {
 		}
 		if f < vgc_acct_flush {
 			vgc_acct_flush_cur = f
+		}
+	}
+	if vgc_acct_flush_one > 0 && vgc_acct_threads <= 1 && goal > marked {
+		mut f1 := (goal - marked) / vgc_acct_flush_one
+		if f1 < vgc_acct_flush_min {
+			f1 = vgc_acct_flush_min
+		}
+		if f1 < vgc_acct_flush {
+			vgc_acct_flush_cur = f1
 		}
 	}
 	// cx-examples#249: many slow threads (vgc_acct_flush_slow_for)

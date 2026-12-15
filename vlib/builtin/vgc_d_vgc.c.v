@@ -3862,6 +3862,7 @@ pub fn vgc_init() {
 	vgc_owner_stash_on = vgc_env_pct(c'VGC_OWNER_STASH', vgc_owner_stash_on)
 	// cx-examples#249: VGC_ACCT_FLUSH_SLOW=0 keeps the 1 MB flush for threads no stop counted
 	vgc_acct_flush_slow = vgc_env_pct(c'VGC_ACCT_FLUSH_SLOW', vgc_acct_flush_slow)
+	vgc_acct_flush_one = vgc_env_pct(c'VGC_ACCT_FLUSH_ONE', vgc_acct_flush_one)
 	// cx-examples#249: VGC_LARGE_FREE_POOL=0 leaves a freed large object's span to the sweep
 	vgc_large_free_pool_on = vgc_env_pct(c'VGC_LARGE_FREE_POOL', vgc_large_free_pool_on)
 	// cx-home/v#99: VGC_LARGE_FREE_POOL_BIG=0 leaves a freed span of 16 pages or more to the sweep
@@ -4676,6 +4677,9 @@ fn vgc_thread_exit_cb(idx int) {
 			C.vgc_atomic_sub_u64(&vgc_heap.heap_live, u64(-ld))
 		}
 		C.vgc_atomic_add_u64(&vgc_heap.total_alloc, vgc_cache(idx).alloc_delta)
+		vgc_v9_ex_n++
+		vgc_v9_ex_all += vgc_cache(idx).gen_bytes + vgc_cache(idx).alloc_delta
+		vgc_v9_ex_delta += vgc_cache(idx).alloc_delta
 		vgc_cache(idx).live_delta = 0
 		vgc_cache(idx).alloc_delta = 0
 		vgc_cache(idx).gen_bytes = 0
@@ -9596,6 +9600,22 @@ __global vgc_acct_stop_top = u64(0)
 // ended (VGC_GCTRACE=2's unseen line; vgc_acct_unseen_probe)
 __global vgc_acct_unseen = u64(0)
 __global vgc_acct_unseen_max = u64(0)
+// V9a (https://github.com/cx-home/v/issues/125), a read: the account at the stop, by cache, before
+// the fold zeroes it (VGC_GCTRACE=2's acct line), and the threads that exited since the last stop
+__global vgc_v9_n = int(0)
+__global vgc_v9_idx = [12]int{}
+__global vgc_v9_gen = [12]u64{}
+__global vgc_v9_delta = [12]u64{}
+__global vgc_v9_at = [12]u64{}
+__global vgc_v9_by = int(0)
+__global vgc_v9_live = u64(0)
+__global vgc_v9_goal = u64(0)
+__global vgc_v9_ex_n = u64(0)
+__global vgc_v9_ex_all = u64(0)
+__global vgc_v9_ex_delta = u64(0)
+// VGC_ACCT_FLUSH_ONE=<n>: with one allocating thread counted, every thread flushes at budget / n
+// (at least vgc_acct_flush_min); 0 = the shipped 1 MB
+__global vgc_acct_flush_one = u64(0)
 
 // vgc_acct_unseen_probe answers the bytes the last stop's fold found allocated and not flushed,
 // and the most one thread held (vgc_acct_flush_slow_threads_test).
