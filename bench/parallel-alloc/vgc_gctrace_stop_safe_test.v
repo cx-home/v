@@ -49,7 +49,7 @@ fn test_trace_lines_under_the_stop_do_not_wait_on_libc_locks() {
 		assert ok, 'run ${run}: no completion in 60 s at VGC_GCTRACE=2 (a stop waiting on a libc lock); last trace: ${err#[-400..]}'
 		assert out.contains('done'), 'run ${run}: ${out}'
 		lines := err.split_into_lines()
-		gc := lines.filter(it.starts_with('[gc ') && it.contains(' marked=')).len
+		gc := lines.filter(it.starts_with('[gc ') && it.contains('] marked=')).len
 		pace := lines.filter(it.starts_with('[gc ') && it.contains('] pace nt=')).len
 		assert gc > 100, 'run ${run}: ${gc} collections (want > 100 for the churn to mean anything)'
 		assert pace == gc, 'run ${run}: ${pace} pace lines for ${gc} collections'
