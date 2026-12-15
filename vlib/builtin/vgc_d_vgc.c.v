@@ -8744,10 +8744,8 @@ fn vgc_alloc_black_hook(span &VGC_Span, obj_idx u32) {
 			}
 			// https://github.com/cx-home/v/issues/125 V1d: the span's bits are no
 			// longer clear; the next stop clears them (vgc_sweep_clear_marks)
-			if (old & mask) == 0 && vgc_clean_bits != unsafe { nil } {
-				unsafe {
-					C.vgc_atomic_fetch_and_u8(&vgc_clean_bits[span.slot >> 3], ~u8(1 << (span.slot & 7)))
-				}
+			if (old & mask) == 0 {
+				vgc_span_unclean(span)
 			}
 			$if vgc_concurrent ? {
 				// alloc-GRAY (cx-private#1910): the newborn's span is re-scanned at
@@ -8758,6 +8756,7 @@ fn vgc_alloc_black_hook(span &VGC_Span, obj_idx u32) {
 					unsafe {
 						C.vgc_atomic_store_u32(&(&VGC_Span(span)).born, 1)
 					}
+					vgc_span_unclean(span) // https://github.com/cx-home/v/issues/125 V1d: after the flag
 				}
 				// cut 1: a bit this hook set (not one the markers reached first)
 				// is a birth the count will read as marked

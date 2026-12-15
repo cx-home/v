@@ -1301,6 +1301,7 @@ pub fn vgc_test_span_born(p voidptr) {
 		unsafe {
 			C.vgc_atomic_store_u32(&(&VGC_Span(span)).born, 1)
 		}
+		vgc_span_unclean(span) // as the hook does (https://github.com/cx-home/v/issues/125 V1d)
 	}
 }
 
@@ -4596,10 +4597,10 @@ fn vgc_walk_clear(w int, n int) {
 	// already equal perm_bits (the verifier's clear from zero takes them all)
 	skip := !vgc_perm_clear_zero && vgc_settled_bits != unsafe { nil }
 	// https://github.com/cx-home/v/issues/125 V1d: the spans the last sweep
-	// cleared are skipped; a concurrent cycle's first stop still visits every
-	// span for its flags (vgc_clear_np_flags). The table is zeroed either way.
+	// cleared (their bits and their dirty / born flags) are skipped; the
+	// table is zeroed either way.
 	clean := vgc_clean_bits != unsafe { nil }
-	use_clean := clean && !vgc_clear_np_flags && vgc_perm_on == 0 && vgc_young_mode == 0
+	use_clean := clean && vgc_perm_on == 0 && vgc_young_mode == 0
 	mut cleared := u64(0) // the spans whose bits this stop wrote (the '] fixed' line's cleared=)
 	for {
 		w1 := C.vgc_atomic_add_u32(&vgc_walk_cursor, vgc_walk_chunk)
@@ -4769,6 +4770,27 @@ fn vgc_sweep_clear_marks(span &VGC_Span) {
 	unsafe {
 		C.vgc_atomic_fetch_or_u8(&vgc_clean_bits[span.slot >> 3], u8(1 << (span.slot & 7)))
 		C.memset(span.mark_bits, 0, (span.nelems + 7) / 8)
+		// the cycle's dirty and born flags were read at its termination: a
+		// concurrent cycle's first stop clears them, so a clean span's go here
+		// (each later setter clears the span's bit after its flag: the
+		// barrier, vgc_wb_store, and the alloc-black hook)
+		if C.vgc_atomic_load_u32(&span.dirty) != 0 {
+			C.vgc_atomic_store_u32(&(&VGC_Span(span)).dirty, 0)
+		}
+		if C.vgc_atomic_load_u32(&span.born) != 0 {
+			C.vgc_atomic_store_u32(&(&VGC_Span(span)).born, 0)
+		}
+	}
+}
+
+// vgc_span_unclean: the span's mark bits or flags were written after its
+// sweep; the next stop clears them (vgc_clean_bits)
+@[inline]
+fn vgc_span_unclean(span &VGC_Span) {
+	if vgc_clean_bits != unsafe { nil } {
+		unsafe {
+			C.vgc_atomic_fetch_and_u8(&vgc_clean_bits[span.slot >> 3], ~u8(1 << (span.slot & 7)))
+		}
 	}
 }
 
@@ -7583,6 +7605,7 @@ pub fn vgc_wb_store(obj voidptr) {
 					unsafe {
 						C.vgc_atomic_store_u32(&(&VGC_Span(span)).dirty, 1)
 					}
+					vgc_span_unclean(span) // https://github.com/cx-home/v/issues/125 V1d: after the flag
 				}
 			}
 		}
