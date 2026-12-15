@@ -4107,6 +4107,10 @@ pub fn vgc_init() {
 	if pcu_env != unsafe { nil } {
 		vgc_pool_comp_unlocked = if C.atoll(pcu_env) != 0 { u64(1) } else { u64(0) }
 	}
+	sfl_env := C.getenv(c'VGC_STOP_FLUSH')
+	if sfl_env != unsafe { nil } {
+		vgc_stop_flush = C.atoll(sfl_env) != 0
+	}
 	pgc_env := C.getenv(c'VGC_POOL_GOAL_COMP')
 	if pgc_env != unsafe { nil } {
 		vgc_pool_goal_comp = C.atoll(pgc_env) != 0
