@@ -42,24 +42,47 @@ struct GlobalConstDef {
 // outside the section (vgc_fixed_word_selftest). `zero` says the definition
 // carries no initialiser or an all-zero one: on mach-o that storage goes to a
 // zero-filled section of its own (__DATA,__vnoscanz), so a zero table costs no
-// file bytes there, as it cost none in __bss; ELF keeps the one section.
+// file bytes there, as it cost none in __bss.
+//
+// The scalars keep `vnoscan` to themselves, zero or not, as before that
+// change; a table with initial values has a section of its own (`vnoscant`).
+// Sharing one section in definition order put a program's scalar words
+// between its tables: cx-dev touched five more 16 KB pages at start-up
+// (vgc_scalar_pack_test).
 fn (g &Gen) vgc_noscan_storage(typ ast.Type, zero bool) string {
 	if g.pref.gc_mode != .vgc || !g.vgc_noscan_type(typ) {
 		return ''
 	}
+	return g.vgc_noscan_attr(g.table.final_sym(typ).kind == .array_fixed, zero)
+}
+
+// vgc_noscan_table_storage: the same for a fixed array given by its element
+// type (a const table written as an array literal).
+fn (g &Gen) vgc_noscan_table_storage(elem_typ ast.Type) string {
+	if g.pref.gc_mode != .vgc || !g.vgc_noscan_type(elem_typ) {
+		return ''
+	}
+	return g.vgc_noscan_attr(true, false)
+}
+
+fn (g &Gen) vgc_noscan_attr(table bool, zero bool) string {
 	return match g.pref.os {
 		.macos, .ios {
-			if zero {
+			if !table {
+				vgc_noscan_attr_macho
+			} else if zero {
 				vgc_noscan_attr_macho_zero
 			} else {
-				vgc_noscan_attr_macho
+				vgc_noscan_attr_macho_table
 			}
 		}
 		.linux, .freebsd, .openbsd, .netbsd, .dragonfly {
-			if zero && g.vgc_noscan_elf_zero() {
+			if !table {
+				vgc_noscan_attr_elf
+			} else if zero && g.vgc_noscan_elf_zero() {
 				vgc_noscan_attr_elf_zero
 			} else {
-				vgc_noscan_attr_elf
+				vgc_noscan_attr_elf_table
 			}
 		}
 		else {
@@ -69,6 +92,7 @@ fn (g &Gen) vgc_noscan_storage(typ ast.Type, zero bool) string {
 }
 
 const vgc_noscan_attr_macho = '__attribute__ ((section ("__DATA,__vnoscan"))) '
+const vgc_noscan_attr_macho_table = '__attribute__ ((section ("__DATA,__vnoscant"))) '
 const vgc_noscan_attr_macho_zero = '__attribute__ ((section ("__DATA,__vnoscanz,zerofill"))) '
 
 // vgc_noscan_type answers whether no word of a value of `typ` is a reference:
@@ -95,6 +119,7 @@ fn (g &Gen) vgc_noscan_type(typ ast.Type) bool {
 // folds it into .bss, where it has no bounds of its own: cgen writes them
 // (vgc_noscanz_bounds_def).
 const vgc_noscan_attr_elf = '__attribute__ ((section ("vnoscan"))) '
+const vgc_noscan_attr_elf_table = '__attribute__ ((section ("vnoscant"))) '
 const vgc_noscan_attr_elf_zero = '__attribute__ ((section (".bss.vnoscanz"))) '
 
 // vgc_noscan_elf_zero: the zero tables of an ELF program go to .bss.vnoscanz
@@ -105,14 +130,15 @@ fn (g &Gen) vgc_noscan_elf_zero() bool {
 	return !g.pref.parallel_cc && !g.pref.use_cache && g.pref.build_mode != .build_module
 }
 
-// vgc_noscan_zero_def moves a global's finished definition to the zero-filled
-// section when it ends with no initialiser or a zero one (the attribute is
-// written before the initialiser is known; vgc_noscan_storage doc).
+// vgc_noscan_zero_def moves a global table's finished definition to the
+// zero-filled section when it ends with no initialiser or a zero one (the
+// attribute is written before the initialiser is known; vgc_noscan_storage
+// doc). A scalar's definition is left where it is.
 fn (g &Gen) vgc_noscan_zero_def(def string) string {
-	from, to := if def.contains(vgc_noscan_attr_macho) {
-		vgc_noscan_attr_macho, vgc_noscan_attr_macho_zero
-	} else if def.contains(vgc_noscan_attr_elf) && g.vgc_noscan_elf_zero() {
-		vgc_noscan_attr_elf, vgc_noscan_attr_elf_zero
+	from, to := if def.contains(vgc_noscan_attr_macho_table) {
+		vgc_noscan_attr_macho_table, vgc_noscan_attr_macho_zero
+	} else if def.contains(vgc_noscan_attr_elf_table) && g.vgc_noscan_elf_zero() {
+		vgc_noscan_attr_elf_table, vgc_noscan_attr_elf_zero
 	} else {
 		return def
 	}
@@ -225,9 +251,9 @@ fn (mut g Gen) const_decl(node ast.ConstDecl) {
 						}
 					}
 					// https://github.com/cx-home/v/issues/133: pointer-free elements are not roots
-					noscan := g.vgc_noscan_storage(field.expr.elem_type, false)
+					noscan := g.vgc_noscan_table_storage(field.expr.elem_type)
 					g.global_const_defs[name] = GlobalConstDef{
-						mod:   field.mod
+						mod: field.mod
 						// https://github.com/cx-home/cx-core-code/issues/268: the array value itself is static
 						// too (builtin__new_array_static's fields), so _vinit stores nothing for it.
 						def:   '${g.static_non_parallel}${elem_styp} ${noscan}${const_name}__sdata[${n}] = {${vals.join(', ')}};\n${g.static_non_parallel}${g.styp(field.typ)} ${const_name} = {.data = ${const_name}__sdata, .offset = 0, .len = ${n}, .cap = ${n}, .flags = ArrayFlags__nofree, .element_size = sizeof(${elem_styp})}; // a const array of literals: static data'
@@ -1024,11 +1050,13 @@ fn (mut g Gen) global_decl(node ast.GlobalDecl) {
 			}
 			if g.pref.translated {
 				def_builder.write_string(' = ${g.expr_string(field.expr)}')
-			} else if (field.expr.is_literal() && should_init && !g.global_c_value_calls(field.expr))
+			} else if
+				(field.expr.is_literal() && should_init && !g.global_c_value_calls(field.expr))
 				|| cinit || (field.expr is ast.ArrayInit && field.expr.is_fixed)
-				|| (is_simple_unsafe_expr && should_init)
-				|| (should_init && field.typ != ast.string_type && field.expr !is ast.StructInit
-				&& g.global_const_expr_is_c_const(field.expr) && !g.global_c_value_calls(field.expr)) {
+				|| (is_simple_unsafe_expr && should_init) || (should_init
+				&& field.typ != ast.string_type && field.expr !is ast.StructInit
+				&& g.global_const_expr_is_c_const(field.expr)
+				&& !g.global_c_value_calls(field.expr)) {
 				// Simple literals can be initialized right away in global scope in C.
 				// e.g. `int myglobal = 10;`
 				// So can any C constant expression (`usize(0)`, `&u8(unsafe { nil })`):
@@ -1073,8 +1101,8 @@ fn (mut g Gen) global_decl(node ast.GlobalDecl) {
 			default_initializer := g.type_default(field.typ)
 			if default_initializer == '{0}' && should_init {
 				def_builder.write_string(' = {0}')
-			} else if should_init && g.type_default_vars.len == 0
-				&& (default_initializer == '0' || default_initializer == '(string){.str=(byteptr)"", .is_lit=1}') {
+			} else if should_init && g.type_default_vars.len == 0 && (default_initializer == '0'
+				|| default_initializer == '(string){.str=(byteptr)"", .is_lit=1}') {
 				// https://github.com/cx-home/cx-core-code/issues/268: a scalar, pointer or string
 				// global's zero default is its static definition's, not a `_vinit` store (cx's kit
 				// stored 374 of them: their code and the pages they dirty at every start).
@@ -1209,8 +1237,8 @@ fn (mut g Gen) const_array_is_static(node ast.ArrayInit) bool {
 	}
 	elem_sym := g.table.final_sym(node.elem_type)
 	is_str := node.elem_type == ast.string_type
-	if !is_str && elem_sym.kind !in [.bool, .i8, .i16, .i32, .int, .i64, .u8, .u16, .u32, .u64,
-		.f32, .f64, .char, .rune, .isize, .usize] {
+	if !is_str
+		&& elem_sym.kind !in [.bool, .i8, .i16, .i32, .int, .i64, .u8, .u16, .u32, .u64, .f32, .f64, .char, .rune, .isize, .usize] {
 		return false
 	}
 	for e in node.exprs {

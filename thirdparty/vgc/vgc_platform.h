@@ -355,15 +355,18 @@ static inline unsigned long long vgc_ull(uint64_t v) { return (unsigned long lon
 // Elsewhere: no range (the section attribute is not emitted there either).
 // https://github.com/cx-home/v/issues/133: fixed arrays of pointer-free
 // elements live there too, and on mach-o the zero-initialised ones sit in a
-// zero-filled section of their own, __DATA,__vnoscanz (no file bytes): two
-// ranges an image, so the callers' tables hold four.
+// zero-filled section of their own, __DATA,__vnoscanz (no file bytes). The
+// tables with initial values have theirs too (__vnoscant; ELF `vnoscant`), so
+// the scalars of `vnoscan` stay together in a few pages. Up to three ranges
+// an image; the callers' tables hold four, and a range past that is scanned
+// as it was before.
 // ============================================================
 #if defined(__APPLE__)
   static inline int vgc__image_noscan(const struct mach_header_64* mh, uintptr_t* los,
                                       uintptr_t* his, int max_ranges, int n) {
-      static const char* const names[2] = {"__vnoscan", "__vnoscanz"};
+      static const char* const names[3] = {"__vnoscan", "__vnoscant", "__vnoscanz"};
       if (mh == 0) return n;
-      for (int k = 0; k < 2 && n < max_ranges; k++) {
+      for (int k = 0; k < 3 && n < max_ranges; k++) {
           unsigned long sz = 0;
           uint8_t* p = getsectiondata(mh, "__DATA", names[k], &sz);
           if (p != 0 && sz > 0) {
@@ -387,6 +390,8 @@ static inline unsigned long long vgc_ull(uint64_t v) { return (unsigned long lon
 #elif defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
   extern char __start_vnoscan[] __attribute__((weak));
   extern char __stop_vnoscan[] __attribute__((weak));
+  extern char __start_vnoscant[] __attribute__((weak));
+  extern char __stop_vnoscant[] __attribute__((weak));
   // https://github.com/cx-home/v/issues/133: the zero tables sit in .bss.vnoscanz,
   // a no-bits section (in `vnoscan` they cost their size in the file), which the
   // linker folds into .bss; cgen writes vgc_noscanz_bounds, the lowest address
@@ -398,6 +403,12 @@ static inline unsigned long long vgc_ull(uint64_t v) { return (unsigned long lon
           && (uintptr_t)__stop_vnoscan > (uintptr_t)__start_vnoscan) {
           los[n] = (uintptr_t)__start_vnoscan;
           his[n] = (uintptr_t)__stop_vnoscan;
+          n++;
+      }
+      if (n < max_ranges && &__start_vnoscant[0] != 0 && &__stop_vnoscant[0] != 0
+          && (uintptr_t)__stop_vnoscant > (uintptr_t)__start_vnoscant) {
+          los[n] = (uintptr_t)__start_vnoscant;
+          his[n] = (uintptr_t)__stop_vnoscant;
           n++;
       }
       if (n < max_ranges && vgc_noscanz_bounds != 0) {
