@@ -1688,6 +1688,7 @@ __global vgc_survivor_np = [16]u64{}
 // spans (pfc) and from central's partial spans (ppc) — beside the free slots the class holds (cls)
 __global vgc_tm_pfc = [136]u64{}
 __global vgc_tm_ppc = [136]u64{}
+__global vgc_tm_lpc = [136]u64{}
 // VGC_TM_STOP_AT (see the env read)
 __global vgc_tm_stop_at = [8]u64{}
 __global vgc_tm_stop_n = 0
@@ -8980,7 +8981,7 @@ fn vgc_central_get_span(span_class int) &VGC_Span {
 			C.vgc_atomic_add_u64(&vgc_tm_pp, 1)
 			if span.nelems > span.alloc_count {
 				C.vgc_atomic_add_u64(&vgc_tm_ppb, u64(span.nelems - span.alloc_count) * u64(span.elem_size))
-				C.vgc_atomic_add_u64(unsafe { &vgc_tm_ppc[span.class_idx] }, u64(span.nelems - span.alloc_count) * u64(span.elem_size))
+				C.vgc_atomic_add_u64(unsafe { &vgc_tm_ppc[span_class] }, u64(span.nelems - span.alloc_count) * u64(span.elem_size))
 			}
 		}
 		return span
@@ -9030,7 +9031,7 @@ fn vgc_central_get_fresh(span_class int) &VGC_Span {
 		// https://github.com/cx-home/v/issues/125 V5a: a fresh span's slots
 		C.vgc_atomic_add_u64(&vgc_tm_pf, 1)
 		C.vgc_atomic_add_u64(&vgc_tm_pfb, u64(new_span.nelems) * u64(new_span.elem_size))
-		C.vgc_atomic_add_u64(unsafe { &vgc_tm_pfc[class_idx] }, u64(new_span.nelems) * u64(new_span.elem_size))
+		C.vgc_atomic_add_u64(unsafe { &vgc_tm_pfc[span_class] }, u64(new_span.nelems) * u64(new_span.elem_size))
 	}
 	if C.vgc_start_ladder_on() != 0 {
 		vgc_start_ladder_check()

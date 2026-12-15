@@ -673,6 +673,9 @@ fn vgc_gc_start() {
 	// Protect mcache-RESIDENT spans from reclamation this cycle (residual #4 fix — see
 	// vgc_protect_cached_spans). MUST run under STW, after mark, before sweep, while
 	// gc_cycle still holds THIS cycle's value (it is bumped only after the sweep).
+	if vgc_gctrace >= 2 {
+		vgc_tm_leftover_scan() // V6 read
+	}
 	vgc_stop_cache_drain_stw(self_idx) // https://github.com/cx-home/v/issues/125 V5
 	vgc_protect_cached_spans()
 	C.vgc_trace(9, self_idx, u64(vgc_heap.gc_cycle), 0) // SWEEP0
@@ -4326,6 +4329,9 @@ fn vgc_gc_start_concurrent() {
 	C.vgc_atomic_store_u32(&vgc_heap.gc_phase, vgc_phase_sweep)
 	// https://github.com/cx-home/v/issues/125 V5: the mark is complete here (re-scan
 	// and count above), so the drain's quarantine may set mark bits directly
+	if vgc_gctrace >= 2 {
+		vgc_tm_leftover_scan() // V6 read
+	}
 	vgc_stop_cache_drain_stw(self_idx)
 	vgc_protect_cached_spans()
 	C.vgc_trace(9, self_idx, u64(vgc_heap.gc_cycle), 0) // SWEEP0
@@ -10331,8 +10337,9 @@ fn vgc_tm_split_emit() {
 		free := slots - marked
 		fi += free
 		nfi++
-		if span.class_idx < 136 {
-			vgc_tm_cls[span.class_idx] += free
+		tsc := int(span.class_idx) * 2 + if span.noscan { 1 } else { 0 } // V6: by span class
+		if tsc < 136 {
+			vgc_tm_cls[tsc] += free
 		}
 	}
 	// (iv): the cache slots' spans (and each class's shared span), stamped by
@@ -10409,34 +10416,21 @@ fn vgc_tm_split_emit() {
 	C.vgc__wdec(C.vgc_atomic_load_u64(&vgc_tm_pf))
 	C.vgc__ws(c' pfkb=')
 	C.vgc__wdec(C.vgc_atomic_load_u64(&vgc_tm_pfb) / 1024)
-	// the three classes whose partly-live spans hold the most free slots
-	// V6a: top five, size:freeKB/freshKB/partialKB of the interval
+	// V6 (https://github.com/cx-home/v/issues/125): by span class (s scan, n noscan), the six that
+	// took the most fresh bytes, then the five holding the most free slots:
+	// size s|n : free after this sweep / fresh / partial pops of the interval / free left
+	// unpopped on central.partial at this stop before the sweep (KB)
+	C.vgc__ws(c' fr=')
+	vgc_tm_top(6, 1)
 	C.vgc__ws(c' top=')
-	for _ in 0 .. 5 {
-		mut best := -1
-		for k in 0 .. 136 {
-			if vgc_tm_cls[k] > 0 && (best < 0 || vgc_tm_cls[k] > vgc_tm_cls[best]) {
-				best = k
-			}
-		}
-		if best < 0 {
-			break
-		}
-		C.vgc__wdec(u64(C.vgc_get_class_size(best)))
-		C.vgc__ws(c':')
-		C.vgc__wdec(vgc_tm_cls[best] / 1024)
-		C.vgc__ws(c'/')
-		C.vgc__wdec(C.vgc_atomic_load_u64(unsafe { &vgc_tm_pfc[best] }) / 1024)
-		C.vgc__ws(c'/')
-		C.vgc__wdec(C.vgc_atomic_load_u64(unsafe { &vgc_tm_ppc[best] }) / 1024)
-		C.vgc__ws(c'KB,')
-		vgc_tm_cls[best] = 0
-	}
+	vgc_tm_top(5, 0)
+	C.vgc__ws(c'\n')
 	for k in 0 .. 136 {
 		C.vgc_atomic_store_u64(unsafe { &vgc_tm_pfc[k] }, 0)
 		C.vgc_atomic_store_u64(unsafe { &vgc_tm_ppc[k] }, 0)
+		vgc_tm_lpc[k] = 0
+		vgc_tm_cls[k] = 0
 	}
-	C.vgc__ws(c'\n')
 	C.vgc_atomic_store_u64(&vgc_tm_pp, 0)
 	C.vgc_atomic_store_u64(&vgc_tm_ppb, 0)
 	C.vgc_atomic_store_u64(&vgc_tm_pf, 0)
@@ -10860,5 +10854,52 @@ fn vgc_owner_stash_hand(self_idx int) {
 		if o >= 0 && o < vgc_own_slots {
 			vgc_own_tally[o] = 0
 		}
+	}
+}
+
+// https://github.com/cx-home/v/issues/125 V6: the n span classes with the largest fresh bytes
+// (by_fresh 1) or free slots (0), each size s|n:free/fresh/partial/leftover KB
+fn vgc_tm_top(n int, by_fresh int) {
+	mut done := [136]bool{}
+	for _ in 0 .. n {
+		mut best := -1
+		mut bv := u64(0)
+		for k in 0 .. 136 {
+			v := if by_fresh == 1 { C.vgc_atomic_load_u64(unsafe { &vgc_tm_pfc[k] }) } else { vgc_tm_cls[k] }
+			if !done[k] && v > 0 && (best < 0 || v > bv) {
+				best = k
+				bv = v
+			}
+		}
+		if best < 0 {
+			break
+		}
+		done[best] = true
+		C.vgc__wdec(u64(C.vgc_get_class_size(best / 2)))
+		C.vgc__ws(if best % 2 == 1 { c'n:' } else { c's:' })
+		C.vgc__wdec(vgc_tm_cls[best] / 1024)
+		C.vgc__ws(c'/')
+		C.vgc__wdec(C.vgc_atomic_load_u64(unsafe { &vgc_tm_pfc[best] }) / 1024)
+		C.vgc__ws(c'/')
+		C.vgc__wdec(C.vgc_atomic_load_u64(unsafe { &vgc_tm_ppc[best] }) / 1024)
+		C.vgc__ws(c'/')
+		C.vgc__wdec(vgc_tm_lpc[best] / 1024)
+		C.vgc__ws(c'KB,')
+	}
+}
+
+// V6: at the stop, before the sweep relinks, the free slots still on each central.partial
+// list (the collector holds every central lock across the cycle)
+fn vgc_tm_leftover_scan() {
+	for sc in 0 .. 136 {
+		mut sp := vgc_heap.central[sc].partial
+		mut t := u64(0)
+		for sp != unsafe { nil } {
+			if sp.nelems > sp.alloc_count {
+				t += u64(sp.nelems - sp.alloc_count) * u64(sp.elem_size)
+			}
+			sp = sp.next
+		}
+		vgc_tm_lpc[sc] = t
 	}
 }
