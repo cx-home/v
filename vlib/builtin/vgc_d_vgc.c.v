@@ -6552,6 +6552,12 @@ const vgc_pool_trim_max_decommits = 128
 const vgc_pool_trim_max_examined = 2048
 
 fn vgc_pool_trim() {
+	vgc_trim_goal_ret = 0
+	vgc_trim_aged_ret = 0
+	defer {
+		vgc_trim_end_pool = vgc_heap.pool_bytes
+		vgc_trim_end_cycle = vgc_heap.gc_cycle + 1 // gc_cycles() once this collection ends
+	}
 	if vgc_heap.pool_bytes == 0 {
 		return
 	}
@@ -6573,6 +6579,11 @@ fn vgc_pool_trim() {
 		examined++
 		nxt := o.next // capture: a decommit re-pushes o at the list head
 		if !o.decommitted && (over_goal || cyc - o.pool_gen >= vgc_pool_trim_age) {
+			if cyc - o.pool_gen >= vgc_pool_trim_age {
+				vgc_trim_aged_ret += u64(o.npages) * u64(vgc_page_size)
+			} else {
+				vgc_trim_goal_ret += u64(o.npages) * u64(vgc_page_size)
+			}
 			vgc_pool_trim_decommit(mut o)
 			decommits++
 		}
@@ -6594,6 +6605,7 @@ fn vgc_pool_trim() {
 			examined++
 			if cyc - s.pool_gen >= vgc_pool_trim_age {
 				prv := s.prev
+				vgc_trim_aged_ret += u64(s.npages) * u64(vgc_page_size)
 				vgc_pool_trim_decommit(mut s)
 				decommits++
 				s = unsafe { prv }
@@ -6807,6 +6819,12 @@ fn vgc_committed_above_goal() bool {
 	if !vgc_pool_goal_comp {
 		return false
 	}
+	return vgc_committed_span_bytes() > C.vgc_atomic_load_u64(&vgc_heap.next_gc)
+}
+
+// vgc_committed_span_bytes: the committed span pages — carved arena bytes less
+// the cold (decommitted) pool. Racy reads outside the stop: a pacing hint.
+fn vgc_committed_span_bytes() u64 {
 	n := int(C.vgc_atomic_load_u32(&u32(voidptr(&vgc_heap.narenas))))
 	mut carved := u64(0)
 	for i in 0 .. n {
@@ -6814,9 +6832,48 @@ fn vgc_committed_above_goal() bool {
 	}
 	cold := vgc_heap.pool_trimmed_bytes
 	if carved <= cold {
-		return false
+		return 0
 	}
-	return carved - cold > C.vgc_atomic_load_u64(&vgc_heap.next_gc)
+	return carved - cold
+}
+
+// https://github.com/cx-home/v/issues/125 V4a: the VGC_GCTRACE=2 commit line's
+// inputs. vgc_trace_past is what the mutators had allocated past the goal when
+// the world stopped (heap_live plus the un-flushed per-thread deltas, less the
+// goal the collection was triggered at, vgc_trace_goal_was); vgc_trim_goal_ret /
+// vgc_trim_aged_ret are the bytes this collection's trim returned past the goal
+// with no age gate and by the age gate. vgc_trim_end_pool / vgc_trim_end_cycle:
+// the hot pool at the end of the last aged trim and that collection's number as
+// gc_cycles() reads it once the collection ends (vgc_pool_stats). All written
+// under the stop by the collector.
+__global vgc_trace_past = u64(0)
+__global vgc_trace_goal_was = u64(0)
+__global vgc_trim_goal_ret = u64(0)
+__global vgc_trim_aged_ret = u64(0)
+__global vgc_trim_end_pool = u64(0)
+__global vgc_trim_end_cycle = u64(0)
+
+// vgc_trace_past_note reads what was allocated past the goal at this stop; the
+// stop's accounting loop calls it before it clears the per-thread deltas.
+fn vgc_trace_past_note() {
+	mut live := i64(C.vgc_atomic_load_u64(&vgc_heap.heap_live))
+	for ci in 0 .. vgc_heap.ncaches {
+		unsafe {
+			live += vgc_cache(ci).live_delta
+		}
+	}
+	goal := C.vgc_atomic_load_u64(&vgc_heap.next_gc)
+	vgc_trace_goal_was = goal
+	vgc_trace_past = if live > i64(goal) { u64(live) - goal } else { u64(0) }
+}
+
+// vgc_pool_stats answers the hot pool (committed pooled bytes), the cold pool
+// (returned to the OS), the pacer's headroom, the completed collections, and the
+// hot pool at the end of the last collection's trim with that collection's
+// number (https://github.com/cx-home/v/issues/125 V4; vgc_pool_burst_return_test).
+// Racy reads: exact once the threads are quiet.
+pub fn vgc_pool_stats() (u64, u64, u64, u64, u64, u64) {
+	return vgc_heap.pool_bytes, vgc_heap.pool_trimmed_bytes, vgc_headroom, vgc_heap.gc_cycle, vgc_trim_end_pool, vgc_trim_end_cycle
 }
 
 // vgc_pool_compensate decommits up to `nbytes` of committed pooled memory,

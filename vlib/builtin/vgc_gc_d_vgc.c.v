@@ -593,6 +593,7 @@ fn vgc_gc_start() {
 	mut unseen_max := u64(0)
 	stop_top := vgc_acct_stop_max() // https://github.com/cx-home/cx-core-code/issues/414
 	vgc_acct_stop_top = stop_top
+	vgc_trace_past_note() // https://github.com/cx-home/v/issues/125 V4a: before the deltas clear
 	for ci in 0 .. vgc_heap.ncaches {
 		unsafe {
 			// cx-home/v#56: a thread that allocated vgc_acct_flush_min or more
@@ -4120,6 +4121,7 @@ fn vgc_gc_start_concurrent() {
 	mut unseen_max := u64(0)
 	stop_top := vgc_acct_stop_max() // https://github.com/cx-home/cx-core-code/issues/414
 	vgc_acct_stop_top = stop_top
+	vgc_trace_past_note() // https://github.com/cx-home/v/issues/125 V4a: before the deltas clear
 	for ci in 0 .. vgc_heap.ncaches {
 		unsafe {
 			// cx-home/v#56: a thread that allocated vgc_acct_flush_min or more
@@ -4262,6 +4264,27 @@ fn vgc_gctrace_emit() {
 		C.vgc_gctrace_pace(u64(vgc_heap.gc_cycle), u64(vgc_trace_pace_nt), u64(vgc_acct_threads),
 			u64(vgc_acct_threads_prev), u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads)),
 			u64(if vgc_trace_pace_one { 1 } else { 0 }))
+	}
+	if vgc_gctrace >= 2 {
+		// https://github.com/cx-home/v/issues/125 V4a: the committed span pages after the trim
+		// (carved arena bytes less the cold pool), the hot pool, what the mutators allocated
+		// past the goal before this stop (and that goal), and what the trim returned this
+		// collection: past the goal with no age gate, and by the age gate
+		C.vgc__ws(c'[gc ')
+		C.vgc__wdec(u64(vgc_heap.gc_cycle))
+		C.vgc__ws(c'] commit spans=')
+		C.vgc__wdec(vgc_committed_span_bytes() / 1024)
+		C.vgc__ws(c'KB hot=')
+		C.vgc__wdec(vgc_heap.pool_bytes / 1024)
+		C.vgc__ws(c'KB past=')
+		C.vgc__wdec(vgc_trace_past / 1024)
+		C.vgc__ws(c'KB goal_was=')
+		C.vgc__wdec(vgc_trace_goal_was / 1024)
+		C.vgc__ws(c'KB ret_goal=')
+		C.vgc__wdec(vgc_trim_goal_ret / 1024)
+		C.vgc__ws(c'KB ret_aged=')
+		C.vgc__wdec(vgc_trim_aged_ret / 1024)
+		C.vgc__ws(c'KB\n')
 	}
 	if vgc_gctrace >= 2 {
 		// cx-examples#249: what the trigger did not see in the interval this stop ended
