@@ -10173,6 +10173,16 @@ fn vgc_update_trigger() {
 			vgc_acct_flush_cur = f
 		}
 	}
+	if vgc_acct_flush_one > 0 && vgc_acct_threads <= 1 && goal > marked {
+		// https://github.com/cx-home/v/issues/125 V9, a read switch: budget / n for one thread
+		mut f1 := (goal - marked) / vgc_acct_flush_one
+		if f1 < vgc_acct_flush_min {
+			f1 = vgc_acct_flush_min
+		}
+		if f1 < vgc_acct_flush {
+			vgc_acct_flush_cur = f1
+		}
+	}
 	// cx-examples#249: many slow threads (vgc_acct_flush_slow_for)
 	flush_counted := vgc_acct_flush_cur // the one counted thread keeps this flush
 	slow_live := u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads))
