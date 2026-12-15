@@ -4309,6 +4309,7 @@ fn vgc_gctrace_emit() {
 	}
 	if vgc_gctrace >= 2 {
 		vgc_tm_emit()
+		vgc_tm_split_emit()
 	}
 	if vgc_gctrace >= 2 {
 		// cx-examples#249: the explicit large frees since the last collection
@@ -10097,6 +10098,188 @@ fn vgc_tm_inuse() u64 {
 		}
 	}
 	return n
+}
+
+// https://github.com/cx-home/v/issues/125 V5a: the split of "in-use span pages
+// less marked, after the sweep" (a diagnostic at VGC_GCTRACE=2; nothing reads it
+// back). One walk of allspans after the sweep, under the stop (the trace is
+// written before the cycle's bump, so gc_cycle is the swept cycle):
+//   mk     = marked bytes in in-use spans (mark bits x slot size; settled spans'
+//            settled_n) — the count's own figure, births of a concurrent middle
+//            included (heap_marked is that less the births)
+//   fi     = (i) free slots of swept small-object spans that still hold a marked
+//            object, with the three classes holding the most (elem size: KB)
+//   tail   = a small-object span's pages past its last slot (span rounding)
+//   lr     = (iii) a marked large object's span pages past the object
+//   sk / skm = spans the sweep skipped (acquisition stamp sweep_gen == the swept
+//            cycle, or in flight to an owner): their bytes not marked / marked
+//   ch     = (iv) the free and dead slots of spans a thread cache slot (or a
+//            class's shared span) holds — a part of sk, the stamp's main source
+//   em     = swept spans in use with nothing marked (expected 0)
+// and (ii), slot size less requested size, is 0 here by construction: the count
+// counts slot sizes, so the rounding sits inside mk. inuse1 = mk + fi + tail +
+// lr + sk + em exactly. The interval's span acquisitions since the last
+// collection: from central.partial (pp: spans, ppkb: their free slots' KB) and
+// fresh (pf: spans, pfkb: their slots' KB, pooled or carved), and the spans on
+// central.partial after the sweep (np).
+__global vgc_tm_pp = u64(0)
+__global vgc_tm_ppb = u64(0)
+__global vgc_tm_pf = u64(0)
+__global vgc_tm_pfb = u64(0)
+__global vgc_tm_cls = [136]u64{}
+
+fn vgc_tm_span_marked(span &VGC_Span) u64 {
+	if span.mark_bits == unsafe { nil } {
+		return 0
+	}
+	mut count := if vgc_perm_settled(span) {
+		span.settled_n
+	} else {
+		C.vgc_bits_popcount(span.mark_bits, (span.nelems + 7) / 8)
+	}
+	if count > span.nelems {
+		count = span.nelems
+	}
+	return u64(count)
+}
+
+fn vgc_tm_split_emit() {
+	cyc := u32(vgc_heap.gc_cycle) // the swept cycle: the trace runs before the bump
+	mut mk := u64(0)
+	mut fi := u64(0)
+	mut tail := u64(0)
+	mut lr := u64(0)
+	mut sk := u64(0)
+	mut skm := u64(0)
+	mut em := u64(0)
+	mut nfi := u64(0)
+	for k in 0 .. 136 {
+		vgc_tm_cls[k] = 0
+	}
+	for i in 0 .. vgc_heap.nspans {
+		span := unsafe { vgc_heap.allspans[i] }
+		if span == unsafe { nil } || !span.in_use {
+			continue
+		}
+		pages := u64(span.npages) * u64(vgc_page_size)
+		cnt := vgc_tm_span_marked(span)
+		marked := cnt * u64(span.elem_size)
+		mk += marked
+		skipped := span.sweep_gen == cyc || C.vgc_atomic_load_u32(&span.inflight) != 0
+		if skipped {
+			skm += marked
+			sk += pages - marked
+			continue
+		}
+		if span.class_idx == 0 {
+			if cnt > 0 {
+				lr += pages - marked
+			} else {
+				em += pages
+			}
+			continue
+		}
+		slots := u64(span.nelems) * u64(span.elem_size)
+		if cnt == 0 {
+			em += pages
+			continue
+		}
+		t := if pages > slots { pages - slots } else { u64(0) }
+		tail += t
+		free := slots - marked
+		fi += free
+		nfi++
+		if span.class_idx < 136 {
+			vgc_tm_cls[span.class_idx] += free
+		}
+	}
+	// (iv): the cache slots' spans (and each class's shared span), stamped by
+	// vgc_protect_cached_spans: their bytes past what is marked
+	mut ch := u64(0)
+	mut nch := u64(0)
+	for sc in 0 .. 136 {
+		s := vgc_heap.central[sc].shared
+		if s != unsafe { nil } && s.in_use {
+			ch += u64(s.npages) * u64(vgc_page_size) - vgc_tm_span_marked(s) * u64(s.elem_size)
+			nch++
+		}
+	}
+	for ci in 0 .. vgc_heap.ncaches {
+		c := unsafe { vgc_cache(ci) }
+		if !c.registered {
+			continue
+		}
+		for sc in 0 .. 136 {
+			s := vgc_cache_span(c, sc)
+			if s != unsafe { nil } && s.in_use {
+				ch += u64(s.npages) * u64(vgc_page_size) - vgc_tm_span_marked(s) * u64(s.elem_size)
+				nch++
+			}
+		}
+	}
+	mut np := u64(0)
+	for sc in 0 .. 136 {
+		mut p := vgc_heap.central[sc].partial
+		for p != unsafe { nil } && np < 1000000 {
+			np++
+			p = p.next
+		}
+	}
+	C.vgc__ws(c'[gc ')
+	C.vgc__wdec(u64(vgc_heap.gc_cycle))
+	C.vgc__ws(c'] split mk=')
+	C.vgc__wdec(mk / 1024)
+	C.vgc__ws(c'KB fi=')
+	C.vgc__wdec(fi / 1024)
+	C.vgc__ws(c'KB nfi=')
+	C.vgc__wdec(nfi)
+	C.vgc__ws(c' tail=')
+	C.vgc__wdec(tail / 1024)
+	C.vgc__ws(c'KB lr=')
+	C.vgc__wdec(lr / 1024)
+	C.vgc__ws(c'KB sk=')
+	C.vgc__wdec(sk / 1024)
+	C.vgc__ws(c'KB skm=')
+	C.vgc__wdec(skm / 1024)
+	C.vgc__ws(c'KB ch=')
+	C.vgc__wdec(ch / 1024)
+	C.vgc__ws(c'KB nch=')
+	C.vgc__wdec(nch)
+	C.vgc__ws(c' em=')
+	C.vgc__wdec(em / 1024)
+	C.vgc__ws(c'KB np=')
+	C.vgc__wdec(np)
+	C.vgc__ws(c' pp=')
+	C.vgc__wdec(C.vgc_atomic_load_u64(&vgc_tm_pp))
+	C.vgc__ws(c' ppkb=')
+	C.vgc__wdec(C.vgc_atomic_load_u64(&vgc_tm_ppb) / 1024)
+	C.vgc__ws(c' pf=')
+	C.vgc__wdec(C.vgc_atomic_load_u64(&vgc_tm_pf))
+	C.vgc__ws(c' pfkb=')
+	C.vgc__wdec(C.vgc_atomic_load_u64(&vgc_tm_pfb) / 1024)
+	// the three classes whose partly-live spans hold the most free slots
+	C.vgc__ws(c' top=')
+	for _ in 0 .. 3 {
+		mut best := -1
+		for k in 0 .. 136 {
+			if vgc_tm_cls[k] > 0 && (best < 0 || vgc_tm_cls[k] > vgc_tm_cls[best]) {
+				best = k
+			}
+		}
+		if best < 0 {
+			break
+		}
+		C.vgc__wdec(u64(C.vgc_get_class_size(best)))
+		C.vgc__ws(c':')
+		C.vgc__wdec(vgc_tm_cls[best] / 1024)
+		C.vgc__ws(c'KB,')
+		vgc_tm_cls[best] = 0
+	}
+	C.vgc__ws(c'\n')
+	C.vgc_atomic_store_u64(&vgc_tm_pp, 0)
+	C.vgc_atomic_store_u64(&vgc_tm_ppb, 0)
+	C.vgc_atomic_store_u64(&vgc_tm_pf, 0)
+	C.vgc_atomic_store_u64(&vgc_tm_pfb, 0)
 }
 
 fn vgc_tm_note_start() {
