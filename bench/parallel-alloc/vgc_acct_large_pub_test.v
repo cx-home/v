@@ -88,7 +88,8 @@ fn kb(line string, key string) int {
 }
 
 fn run(mode string, env string) []Cycle {
-	r := os.execute('VGC_ACCT_PUB_CHILD=${mode} VGC_GCTRACE=2 ${env} ${os.quoted_path(os.executable())}')
+	r :=
+		os.execute('VGC_ACCT_PUB_CHILD=${mode} VGC_GCTRACE=2 ${env} ${os.quoted_path(os.executable())}')
 	assert r.exit_code == 0, r.output#[-2000..]
 	assert r.output.contains('CHILD-DONE kept=${live_bytes / 56} '), r.output#[-2000..]
 	mut cs := []Cycle{}
