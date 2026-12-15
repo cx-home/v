@@ -298,6 +298,9 @@ fn vgc_gc_start() {
 		vgc_cm_this_cycle = false
 	}
 	vgc_gc_t0 = C.vgc_now_ns() // cycle-cost measurement for the adaptive pacer (#71)
+	if vgc_gctrace >= 2 {
+		vgc_tm_note_start()
+	}
 	vgc_gc_cpu_t0 = C.vgc_thread_cpu_ns() // cx-home/v#42: the cost in CPU time
 	vgc_gc_proc_cpu_t0 = C.vgc_process_cpu_ns() // cx-home/v#101: the program's CPU up to this cycle
 	vgc_gc_wait_cpu = 0
@@ -3930,6 +3933,9 @@ fn vgc_gc_start_concurrent() {
 	vgc_cm_this_cycle = true
 	vgc_minor_this_cycle = false
 	vgc_gc_t0 = C.vgc_now_ns() // the pacer's cycle cost (#71): the whole cycle, middle included
+	if vgc_gctrace >= 2 {
+		vgc_tm_note_start()
+	}
 	vgc_gc_cpu_t0 = C.vgc_thread_cpu_ns() // cx-home/v#42: the cost in CPU time
 	vgc_gc_proc_cpu_t0 = C.vgc_process_cpu_ns() // cx-home/v#101: the program's CPU up to this cycle
 	vgc_gc_wait_cpu = 0
@@ -4267,6 +4273,9 @@ fn vgc_gctrace_emit() {
 		// cx-examples#249: what the trigger did not see in the interval this stop ended
 		C.vgc_gctrace_unseen(u64(vgc_heap.gc_cycle), vgc_acct_unseen / 1024, vgc_acct_unseen_max / 1024,
 			vgc_acct_flush_cur / 1024)
+	}
+	if vgc_gctrace >= 2 {
+		vgc_tm_emit()
 	}
 	if vgc_gctrace >= 2 {
 		// cx-examples#249: the explicit large frees since the last collection
@@ -9923,6 +9932,64 @@ fn vgc_thread_allocated() u64 {
 		return vgc_total_allocated()
 	}
 	return unsafe { vgc_cache(idx).alloc_flushed + vgc_cache(idx).alloc_delta }
+}
+
+// https://github.com/cx-home/v/issues/125 V4a: the collection's memory line at
+// VGC_GCTRACE=2 (a diagnostic; nothing reads it back). inuse0 = the in-use span
+// pages when the collection starts, since0 = the bytes the program allocated
+// between the last collection's end and this one's start (what passed the
+// trigger), since1 = the same at this collection's end (a concurrent mark's
+// mutators allocate beside it), inuse1 = the in-use span pages after the sweep,
+// committed = carved arena bytes less the cold pool (vgc_committed_above_goal's
+// figure), pool = the hot pool after the trim.
+__global vgc_tm_inuse0 = u64(0)
+__global vgc_tm_since0 = u64(0)
+
+fn vgc_tm_inuse() u64 {
+	mut n := u64(0)
+	for i in 0 .. vgc_heap.nspans {
+		span := unsafe { vgc_heap.allspans[i] }
+		if span != unsafe { nil } && span.in_use {
+			n += u64(span.npages) * u64(vgc_page_size)
+		}
+	}
+	return n
+}
+
+fn vgc_tm_note_start() {
+	vgc_tm_inuse0 = vgc_tm_inuse()
+	all := vgc_total_allocated()
+	vgc_tm_since0 = if all > vgc_heap.total_alloc_at_gc { all - vgc_heap.total_alloc_at_gc } else { u64(0) }
+}
+
+fn vgc_tm_emit() {
+	mut carved := u64(0)
+	for i in 0 .. vgc_heap.narenas {
+		carved += u64(vgc_heap.arenas[i].used)
+	}
+	cold := vgc_heap.pool_trimmed_bytes
+	committed := if carved > cold { carved - cold } else { u64(0) }
+	all := vgc_total_allocated()
+	since1 := if all > vgc_heap.total_alloc_at_gc { all - vgc_heap.total_alloc_at_gc } else { u64(0) }
+	C.vgc__ws(c'[gc ')
+	C.vgc__wdec(u64(vgc_heap.gc_cycle))
+	C.vgc__ws(c'] mem inuse0=')
+	C.vgc__wdec(vgc_tm_inuse0 / 1024)
+	C.vgc__ws(c'KB since0=')
+	C.vgc__wdec(vgc_tm_since0 / 1024)
+	C.vgc__ws(c'KB since1=')
+	C.vgc__wdec(since1 / 1024)
+	C.vgc__ws(c'KB inuse1=')
+	C.vgc__wdec(vgc_tm_inuse() / 1024)
+	C.vgc__ws(c'KB committed=')
+	C.vgc__wdec(committed / 1024)
+	C.vgc__ws(c'KB pool=')
+	C.vgc__wdec(vgc_heap.pool_bytes / 1024)
+	C.vgc__ws(c'KB goal=')
+	C.vgc__wdec(C.vgc_atomic_load_u64(&vgc_heap.next_gc) / 1024)
+	C.vgc__ws(c'KB marked=')
+	C.vgc__wdec(C.vgc_atomic_load_u64(&vgc_heap.heap_marked) / 1024)
+	C.vgc__ws(c'KB\n')
 }
 
 fn vgc_heap_usage() (usize, usize, usize, usize, usize) {
