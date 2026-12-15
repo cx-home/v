@@ -53,7 +53,14 @@ fn (g &Gen) vgc_noscan_storage(typ ast.Type, zero bool) string {
 	if g.pref.gc_mode != .vgc || !g.vgc_noscan_type(typ) {
 		return ''
 	}
-	return g.vgc_noscan_attr(g.table.final_sym(typ).kind == .array_fixed, zero)
+	mut table := g.table.final_sym(typ).kind == .array_fixed
+	if table {
+		// a table of a few words stays with the scalars: the collector's small
+		// tallies are as hot as its scalar words
+		size, _ := g.table.type_size(typ)
+		table = size > vgc_noscan_small_table
+	}
+	return g.vgc_noscan_attr(table, zero)
 }
 
 // vgc_noscan_table_storage: the same for a fixed array given by its element
@@ -91,6 +98,13 @@ fn (g &Gen) vgc_noscan_attr(table bool, zero bool) string {
 	}
 }
 
+// vgc_noscan_small_table: a fixed array of at most this many bytes stays in
+// the scalars' section. The collector's tallies and a program's small flag
+// sets are read as often as its scalar words; in the tables' sections each
+// lay between tables of kilobytes and cx-dev's start-up touched four more
+// 16 KB pages than before (7,602,176 B against 7,536,640 B; with them beside
+// the scalars 7,520,256 B).
+const vgc_noscan_small_table = 256
 const vgc_noscan_attr_macho = '__attribute__ ((section ("__DATA,__vnoscan"))) '
 const vgc_noscan_attr_macho_table = '__attribute__ ((section ("__DATA,__vnoscant"))) '
 const vgc_noscan_attr_macho_zero = '__attribute__ ((section ("__DATA,__vnoscanz,zerofill"))) '
