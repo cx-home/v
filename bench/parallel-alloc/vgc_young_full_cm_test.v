@@ -188,12 +188,17 @@ fn test_a_minor_cycle_plans_its_markers_from_the_last_minor() {
 // young/minor_pause.v: 48 MB live, a full cycle (a ~10 ms stop), then young
 // garbage until one minor has run (a ~1 ms stop). Red: pause1 reads the
 // minor's stop; green: pause1 == pause0.
+// VGC_CM=0: the collection gc_collect asks for is then the stop-the-world full
+// this case is about (~14 ms over 48 MB). With the concurrent cycle on, that
+// collection could run concurrently, and pause0 was the stop of whichever
+// earlier full, over a smaller heap, last ran stop-the-world (1.7 ms, or 0.6 ms
+// once https://github.com/cx-home/v/issues/125 V9 moved the collections).
 fn test_a_minor_cycle_is_not_the_pause_the_concurrent_cycle_is_judged_by() {
 	exe := build('young/minor_pause.v')
 	defer {
 		os.rm(exe) or {}
 	}
-	r := os.execute('VGC_YOUNG=1 VGC_YOUNG_LIVE_MB=0 VGC_ONE_THREAD_PCT=100 ${os.quoted_path(exe)}')
+	r := os.execute('VGC_CM=0 VGC_YOUNG=1 VGC_YOUNG_LIVE_MB=0 VGC_ONE_THREAD_PCT=100 ${os.quoted_path(exe)}')
 	assert r.exit_code == 0, r.output
 	lines := r.output.split_into_lines().filter(it.starts_with('done bad='))
 	assert lines.len == 1, r.output
