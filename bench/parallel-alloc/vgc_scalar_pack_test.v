@@ -8,8 +8,10 @@
 // pages at start-up (peak resident size 7,536,640 B before, 7,618,560 B
 // after; dev2, 5 runs of 5 alike). The scalars now keep the section they had
 // before (`vnoscan`), zero or not, and the tables have their own two.
-//   - scalar_pack/words.v declares six scalars between five tables of 64 KB:
-//     the scalars' addresses span under 16 KB;
+//   - scalar_pack/words.v declares six scalars and a four-word tally between
+//     seven tables of 64 KB: their addresses span under 16 KB (a table of at
+//     most 256 B stays with the scalars: with the small tables in the tables'
+//     sections cx-dev still touched four of the five pages);
 //   - every scalar and table word it asks about is inside an excluded range.
 //
 // Run: ./v -gc e test bench/parallel-alloc/vgc_scalar_pack_test.v
