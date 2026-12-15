@@ -1143,10 +1143,19 @@ __global vgc_stop_flush = true
 // and parked threads' (the split line's dself= / dpark=, VGC_GCTRACE=2)
 __global vgc_stop_drained_self = u64(0)
 __global vgc_stop_drained_park = u64(0)
+// stack and register words the quarantine read by itself at the last stop, past
+// the mark's own scan of the same stacks (the split line's qw=); entries of the
+// root scan's log it read instead (ql=); free slots it claimed (qn=)
+__global vgc_stop_quar_walked = u64(0)
+__global vgc_stop_quar_logged = u64(0)
+__global vgc_stop_quar_claimed = u64(0)
 
 fn vgc_stop_cache_drain_stw(self_idx int) {
 	vgc_stop_drained_self = 0
 	vgc_stop_drained_park = 0
+	vgc_stop_quar_walked = 0
+	vgc_stop_quar_logged = 0
+	vgc_stop_quar_claimed = 0
 	if !vgc_stop_flush {
 		return
 	}
@@ -1177,6 +1186,7 @@ fn vgc_stop_cache_drain_stw(self_idx int) {
 			for k in 0 .. vgc_safe_spill_words {
 				vgc_stop_quarantine_word(mut c, regs[k])
 			}
+			vgc_stop_quar_walked += u64(vgc_safe_spill_words)
 			vgc_stop_quarantine_range(mut c, sp, c.stack_base)
 		} else {
 			vgc_stop_drained_park++
@@ -1196,6 +1206,9 @@ fn vgc_stop_quarantine_range(mut c VGC_Cache, lo usize, hi usize) {
 	}
 	w := usize(sizeof(usize))
 	mut a := (lo + w - 1) & ~(w - 1)
+	if a + w <= hi {
+		vgc_stop_quar_walked += u64((hi - a) / w)
+	}
 	for a + w <= hi {
 		vgc_stop_quarantine_word(mut c, C.vgc_load_word(a))
 		a += w
@@ -1239,6 +1252,7 @@ fn vgc_stop_quarantine_word(mut c VGC_Cache, v usize) {
 		span.alloc_count++
 		C.memset(voidptr(span.base + usize(idx) * usize(span.elem_size)), 0, span.elem_size)
 	}
+	vgc_stop_quar_claimed++
 }
 
 // vgc_stw_resume releases the locks vgc_stw_stop took (reverse order), lets the
@@ -10414,6 +10428,12 @@ fn vgc_tm_split_emit() {
 	C.vgc__wdec(vgc_stop_drained_self)
 	C.vgc__ws(c' dpark=')
 	C.vgc__wdec(vgc_stop_drained_park)
+	C.vgc__ws(c' qw=')
+	C.vgc__wdec(vgc_stop_quar_walked)
+	C.vgc__ws(c' ql=')
+	C.vgc__wdec(vgc_stop_quar_logged)
+	C.vgc__ws(c' qn=')
+	C.vgc__wdec(vgc_stop_quar_claimed)
 	C.vgc__ws(c' nreg=')
 	C.vgc__wdec(nreg)
 	C.vgc__ws(c' em=')
