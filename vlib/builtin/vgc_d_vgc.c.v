@@ -4107,6 +4107,10 @@ pub fn vgc_init() {
 	if pcu_env != unsafe { nil } {
 		vgc_pool_comp_unlocked = if C.atoll(pcu_env) != 0 { u64(1) } else { u64(0) }
 	}
+	pbr_env := C.getenv(c'VGC_POOL_BURST_RETURN')
+	if pbr_env != unsafe { nil } {
+		vgc_pool_burst_return = C.atoll(pbr_env) != 0
+	}
 	pgc_env := C.getenv(c'VGC_POOL_GOAL_COMP')
 	if pgc_env != unsafe { nil } {
 		vgc_pool_goal_comp = C.atoll(pgc_env) != 0
@@ -6578,6 +6582,34 @@ fn vgc_pool_trim() {
 		}
 		o = unsafe { nxt }
 	}
+	// https://github.com/cx-home/v/issues/125 V4 (PROBE): what a burst leaves. A
+	// burst's spans are freed in one sweep and the working set re-pops only a
+	// headroom's worth before the next collection, yet the age gate keeps the
+	// rest committed two full cycles, and a recurring burst that does not fit
+	// what the last one left carves beside it. Once the hot pool is past one
+	// and a half headrooms, spans a cycle old (never one this sweep pooled:
+	// the owner stash may hand those back) go at once, largest first, until
+	// the hot pool is down to the headroom. Under that line nothing changes.
+	// VGC_POOL_BURST_RETURN=0 switches it off.
+	if vgc_pool_burst_return && vgc_heap.pool_bytes > vgc_headroom + vgc_headroom / 2 {
+		for idx := vgc_max_pooled_pages; idx >= 1; idx-- {
+			if vgc_heap.pool_bytes <= vgc_headroom || decommits >= vgc_pool_trim_max_decommits {
+				break
+			}
+			mut s := vgc_heap.free_spans_tail[idx]
+			for s != unsafe { nil } && vgc_heap.pool_bytes > vgc_headroom
+				&& decommits < vgc_pool_trim_max_decommits {
+				if cyc - s.pool_gen < 1 {
+					break
+				}
+				prv := s.prev
+				vgc_pool_trim_decommit(mut s)
+				decommits++
+				vgc_pool_burst_returned++
+				s = unsafe { prv }
+			}
+		}
+	}
 	// Sized lists, high npages -> low (larger spans return more per syscall).
 	// Walk each HOT chain from its TAIL: LIFO push/pop means age grows toward
 	// the tail, so the first insufficiently-aged span ends the chain's walk
@@ -6802,6 +6834,8 @@ const vgc_compensate_min_run = u64(2)
 // changes and no syscall is paid. Racy reads: a pacing hint, not an invariant.
 // VGC_POOL_GOAL_COMP=0 switches it off.
 __global vgc_pool_goal_comp = true
+__global vgc_pool_burst_return = true
+__global vgc_pool_burst_returned = u64(0)
 
 fn vgc_committed_above_goal() bool {
 	if !vgc_pool_goal_comp {

@@ -9987,7 +9987,9 @@ fn vgc_tm_emit() {
 	C.vgc__wdec(vgc_heap.pool_bytes / 1024)
 	C.vgc__ws(c'KB goal=')
 	C.vgc__wdec(C.vgc_atomic_load_u64(&vgc_heap.next_gc) / 1024)
-	C.vgc__ws(c'KB marked=')
+	C.vgc__ws(c'KB burst_spans=')
+	C.vgc__wdec(vgc_pool_burst_returned)
+	C.vgc__ws(c' marked=')
 	C.vgc__wdec(C.vgc_atomic_load_u64(&vgc_heap.heap_marked) / 1024)
 	C.vgc__ws(c'KB\n')
 }
