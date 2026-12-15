@@ -3865,6 +3865,7 @@ pub fn vgc_init() {
 	// https://github.com/cx-home/v/issues/125 V9: VGC_ACCT_LARGE_PUB=0 leaves the step alone
 	vgc_acct_large_pub = vgc_env_pct(c'VGC_ACCT_LARGE_PUB', vgc_acct_large_pub)
 	vgc_acct_flush_one = vgc_env_pct(c'VGC_ACCT_FLUSH_ONE', vgc_acct_flush_one)
+	vgc_acct_aim = vgc_env_pct(c'VGC_ACCT_AIM', vgc_acct_aim)
 	// cx-examples#249: VGC_LARGE_FREE_POOL=0 leaves a freed large object's span to the sweep
 	vgc_large_free_pool_on = vgc_env_pct(c'VGC_LARGE_FREE_POOL', vgc_large_free_pool_on)
 	// cx-home/v#99: VGC_LARGE_FREE_POOL_BIG=0 leaves a freed span of 16 pages or more to the sweep
@@ -9589,6 +9590,10 @@ __global vgc_acct_flush_slow_min = u64(4096)
 // and, a read switch, the step of one counted thread = budget / n (VGC_ACCT_FLUSH_ONE; 0 = 1 MB)
 __global vgc_acct_large_pub = u64(1)
 __global vgc_acct_flush_one = u64(0)
+// VGC_ACCT_AIM=1, a read switch: the one counted thread's step ends at the goal when a whole step
+// would cross it (vgc_acct_aimed); vgc_acct_step_one is that thread's whole step this cycle
+__global vgc_acct_aim = u64(0)
+__global vgc_acct_step_one = u64(1048576)
 // cx-examples#249: the slot of the one thread the last stop counted (vgc_acct_threads == 1), else
 // -1 — that thread keeps its flush while the others are many slow threads
 // (vgc_acct_flush_slow_for)
@@ -9797,7 +9802,21 @@ fn vgc_acct_publish(cache_idx int) {
 		vgc_cache(cache_idx).alloc_flushed += vgc_cache(cache_idx).alloc_delta
 		vgc_cache(cache_idx).live_delta = 0
 		vgc_cache(cache_idx).alloc_delta = 0
+		if vgc_acct_aim != 0 && cache_idx == vgc_acct_fast_idx {
+			vgc_cache(cache_idx).flush_at = vgc_acct_aimed(C.vgc_atomic_load_u64(&vgc_heap.heap_live))
+		}
 	}
+}
+
+// vgc_acct_aimed answers the counted thread's next step with the account at `live`: what is left
+// to the goal when that is less than a whole step, at least vgc_acct_flush_min (VGC_ACCT_AIM)
+fn vgc_acct_aimed(live u64) u64 {
+	goal := C.vgc_atomic_load_u64(&vgc_heap.next_gc)
+	left := if goal > live { goal - live } else { u64(0) }
+	if left >= vgc_acct_step_one {
+		return vgc_acct_step_one
+	}
+	return if left < vgc_acct_flush_min { vgc_acct_flush_min } else { left }
 }
 
 // https://github.com/cx-home/v/issues/125 V9: a large object's bytes reach the account at once
@@ -10163,6 +10182,10 @@ fn vgc_alloc_large(n usize, noscan bool, zero_fill bool) voidptr {
 	if lidx >= 0 {
 		unsafe {
 			vgc_cache(lidx).alloc_flushed += u64(n)
+			if vgc_acct_aim != 0 && lidx == vgc_acct_fast_idx {
+				// the large object moved the account: the step still open ends nearer the goal
+				vgc_cache(lidx).flush_at = vgc_acct_aimed(C.vgc_atomic_load_u64(&vgc_heap.heap_live))
+			}
 		}
 	}
 

@@ -10184,7 +10184,7 @@ fn vgc_update_trigger() {
 		}
 	}
 	// cx-examples#249: many slow threads (vgc_acct_flush_slow_for)
-	flush_counted := vgc_acct_flush_cur // the one counted thread keeps this flush
+	mut flush_counted := vgc_acct_flush_cur // the one counted thread keeps this flush
 	slow_live := u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads))
 	if goal > marked {
 		sf := vgc_acct_flush_slow_for(goal - marked, slow_live, vgc_acct_threads, vgc_acct_flush_cur)
@@ -10200,6 +10200,10 @@ fn vgc_update_trigger() {
 		if lf < vgc_acct_flush_late {
 			vgc_acct_flush_late = lf
 		}
+	}
+	vgc_acct_step_one = flush_counted
+	if vgc_acct_aim != 0 && vgc_acct_fast_idx >= 0 {
+		flush_counted = vgc_acct_aimed(marked)
 	}
 	// cx-private#2040: every registered thread flushes at this cycle's flush (a late
 	// thread's lower one ends here), read from its own slot by vgc_acct_alloc
