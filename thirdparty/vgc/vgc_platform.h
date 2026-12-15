@@ -2695,6 +2695,36 @@ static inline int vgc_thread_regs(int idx, uintptr_t* sp_out, uintptr_t* regs, i
   // thread_resume first — a suspend no return pairs is a thread frozen for the
   // process's life (pbm1: 121 threads held in time.sleep's nanosleep for hours,
   // the world running). thread_resume on a genuinely dead port fails harmlessly.
+  // https://github.com/cx-home/v/issues/125 (JUDGE-125 (7)), VGC_GCTRACE=2 only: where each
+  // mach-suspended thread stands. The suspend records the thread's pc, the first return
+  // address of its frame-pointer chain and the thread's identity (the return address three
+  // frames in from the chain's outer end: inside the routine thread_start / _pthread_start
+  // called, e.g. a V spawn wrapper), counted by (pc, identity) on the collector thread (the
+  // settle is serial); vgc_sw_print writes the table every 64 collections, with the text
+  // anchor for atos. The stack is read while the thread is suspended.
+  #define VGC_SW_N 512
+  static int vgc_sw_on;
+  static uint64_t vgc_sw_pc[VGC_SW_N], vgc_sw_id[VGC_SW_N], vgc_sw_ret[VGC_SW_N], vgc_sw_cnt[VGC_SW_N];
+  static uint64_t vgc_sw_total, vgc_sw_drop;
+  static void vgc_sw_enable(int on) { vgc_sw_on = on; }
+  static inline void vgc_sw_note(uintptr_t pc, uintptr_t fp, uintptr_t sp) {
+      uintptr_t r[256]; int k = 0;
+      while (k < 256 && fp != 0 && (fp & 7) == 0 && fp >= sp && fp - sp < ((uintptr_t)64 << 20)) {
+          uintptr_t nfp = ((uintptr_t*)fp)[0];
+          r[k++] = ((uintptr_t*)fp)[1];
+          if (nfp <= fp) break;
+          fp = nfp;
+      }
+      uintptr_t id = k >= 3 ? r[k - 3] : (k > 0 ? r[k - 1] : 0);
+      uintptr_t ret = k > 0 ? r[0] : 0;
+      uint64_t h = ((uint64_t)pc * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)id * 0xc2b2ae3d27d4eb4full);
+      for (int i = 0; i < VGC_SW_N; i++) {
+          int j = (int)((h + (uint64_t)i) % VGC_SW_N);
+          if (vgc_sw_cnt[j] == 0) { vgc_sw_pc[j] = pc; vgc_sw_id[j] = id; vgc_sw_ret[j] = ret; }
+          if (vgc_sw_pc[j] == pc && vgc_sw_id[j] == id) { vgc_sw_cnt[j]++; vgc_sw_total++; return; }
+      }
+      vgc_sw_drop++;
+  }
   static inline int vgc_suspend_settle(int idx, uint32_t t) {
       vgc_susp* s = vgc_susp_at(idx);
       if (s == 0) return 0; // the request found no record either: it suspended nothing
@@ -2738,6 +2768,7 @@ static inline int vgc_thread_regs(int idx, uintptr_t* sp_out, uintptr_t* regs, i
           return 0;
       }
       sp = (uintptr_t)arm_thread_state64_get_sp(st);
+      if (vgc_sw_on) vgc_sw_note((uintptr_t)arm_thread_state64_get_pc(st), (uintptr_t)arm_thread_state64_get_fp(st), sp);
       for (int i = 0; i < 29 && c < VGC_MAC_MAXREG; i++) s->regs[c++] = (uintptr_t)st.__x[i];
       if (c < VGC_MAC_MAXREG) s->regs[c++] = (uintptr_t)arm_thread_state64_get_fp(st);
       if (c < VGC_MAC_MAXREG) s->regs[c++] = (uintptr_t)arm_thread_state64_get_lr(st);
@@ -3448,6 +3479,34 @@ static void vgc__wdec(uint64_t v) {
     while (v > 0 && i > 0) { b[--i] = (char)('0' + (v % 10)); v /= 10; }
     (void)!write(2, b + i, 24 - i);
 }
+static void vgc__whex(uint64_t v) {
+    char b[24]; int i = 24;
+    if (v == 0) { b[--i] = '0'; }
+    while (v > 0 && i > 0) { int d = (int)(v & 15); b[--i] = (char)(d < 10 ? '0' + d : 'a' + d - 10); v >>= 4; }
+    b[--i] = 'x'; b[--i] = '0';
+    (void)!write(2, b + i, 24 - i);
+}
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+// https://github.com/cx-home/v/issues/125: the suspend table (vgc_sw_note), largest 16 rows.
+// base = the main image's load address: atos -o <bin> -l <base> <pc>...
+static void vgc_sw_print(uint64_t cycle) {
+    if (!vgc_sw_on) return;
+    vgc__ws("[gc "); vgc__wdec(cycle); vgc__ws("] suspended where total="); vgc__wdec(vgc_sw_total);
+    vgc__ws(" drop="); vgc__wdec(vgc_sw_drop); vgc__ws(" base="); vgc__whex((uint64_t)(uintptr_t)_dyld_get_image_header(0));
+    uint8_t used[VGC_SW_N] = {0};
+    for (int r = 0; r < 16; r++) {
+        int b = -1;
+        for (int j = 0; j < VGC_SW_N; j++) if (!used[j] && vgc_sw_cnt[j] && (b < 0 || vgc_sw_cnt[j] > vgc_sw_cnt[b])) b = j;
+        if (b < 0) break;
+        used[b] = 1;
+        vgc__ws(" | n="); vgc__wdec(vgc_sw_cnt[b]); vgc__ws(" pc="); vgc__whex(vgc_sw_pc[b]);
+        vgc__ws(" ret="); vgc__whex(vgc_sw_ret[b]); vgc__ws(" thr="); vgc__whex(vgc_sw_id[b]);
+    }
+    vgc__ws("\n");
+}
+#else
+static void vgc_sw_print(uint64_t cycle) { (void)cycle; }
+#endif
 // cx-home/v#46 (-d vgc_rootdiag): one heavy root word on stderr. A data word is
 // named by its symbol (dladdr, darwin); a word on the collecting thread's own
 // stack by the function whose frame holds it: the frame-pointer chain is walked

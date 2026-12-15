@@ -3845,6 +3845,8 @@ pub fn vgc_init() {
 	if trace_env != unsafe { nil } && C.atoll(trace_env) > 0 {
 		// 1: the pacing line per cycle; 2: the phase line too (cx-home/v#15)
 		vgc_gctrace = u32(C.atoll(trace_env))
+		// https://github.com/cx-home/v/issues/125: where the suspended threads stand
+		C.vgc_sw_enable(if vgc_gctrace >= 2 { 1 } else { 0 })
 	}
 	// decimal digits only, 0..100; anything else keeps the default (atoll read
 	// `abc`, `0x1e` and an empty value as 0 — the gate silently off)

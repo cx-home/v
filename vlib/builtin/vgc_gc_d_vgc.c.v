@@ -110,6 +110,8 @@ fn C.proc_pid_rusage(pid int, flavor int, buf voidptr) int
 fn C.getpid() int
 fn C.vgc__ws(s &char) // the collector's own writer: write(2), no lock (vgc_platform.h)
 fn C.vgc__wdec(v u64) // a decimal through vgc__ws
+fn C.vgc_sw_enable(on int) // https://github.com/cx-home/v/issues/125: the suspend table on (VGC_GCTRACE=2)
+fn C.vgc_sw_print(cycle u64) // the suspend table's line
 
 __global vgc_phi = [16]u64{}
 // 0 drain objs, 1 drain bytes, 2 drain perm objs, 3 drain perm bytes, 4 drain
@@ -4491,6 +4493,9 @@ fn vgc_gctrace_emit() {
 		C.vgc__wdec(C.vgc_dsc_get(15))
 		C.vgc__ws(c'\n')
 		C.vgc_dsc_reset()
+		if vgc_heap.gc_cycle % 64 == 0 {
+			C.vgc_sw_print(u64(vgc_heap.gc_cycle))
+		}
 	}
 }
 
