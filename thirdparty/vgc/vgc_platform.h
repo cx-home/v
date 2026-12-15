@@ -4548,4 +4548,81 @@ VGC_NO_ASAN VGC_STACK_SCAN_FN int vgc_stack_candidates(uintptr_t a, uintptr_t hi
     return vgc_stack_candidates2(a, hi, alo, ahi, 0, 0, out, cap, next);
 }
 
+// https://github.com/cx-home/v/issues/125 V7b, a read (built only with -DVGC_OSREC): every
+// collector mapping recorded by the C function and line that asked for it; vgc_osrec_dump
+// writes, per call site, the mappings' count, virtual KB and resident KB (mincore) — the
+// collector's maps outside the span pages, table by table. No effect on a normal build.
+#if defined(VGC_OSREC) && !defined(_WIN32)
+#include <string.h>
+typedef struct { void* p; size_t n; const char* fn; int line; } vgc_osrec_t;
+static vgc_osrec_t vgc_osrec[8192];
+static int vgc_osrec_n = 0;
+static inline void* vgc_osrec_note(void* p, size_t n, const char* fn, int line) {
+    if (p != NULL) {
+        int i = __atomic_fetch_add(&vgc_osrec_n, 1, __ATOMIC_RELAXED);
+        if (i < 8192) { vgc_osrec[i].p = p; vgc_osrec[i].n = n; vgc_osrec[i].fn = fn; vgc_osrec[i].line = line; }
+    }
+    return p;
+}
+static inline void vgc_osrec_free(void* p, size_t n) {
+    int m = vgc_osrec_n < 8192 ? vgc_osrec_n : 8192;
+    for (int i = 0; i < m; i++) if (vgc_osrec[i].p == p) { vgc_osrec[i].n = 0; break; }
+    (vgc_os_free)(p, n);
+}
+static inline size_t vgc_osrec_resident(void* p, size_t n) {
+    static unsigned char vec[4096];
+    size_t pg = (size_t)getpagesize(), res = 0;
+    char* a = (char*)((uintptr_t)p & ~(uintptr_t)(pg - 1));
+    char* e = (char*)p + n;
+    while (a < e) {
+        size_t chunk = (size_t)(e - a);
+        if (chunk > pg * 4096) chunk = pg * 4096;
+        if (mincore(a, chunk, (char*)vec) != 0) return res;
+        size_t np = (chunk + pg - 1) / pg;
+        for (size_t k = 0; k < np; k++) if (vec[k] & 1) res += pg;
+        a += chunk;
+    }
+    return res;
+}
+static inline void vgc_osrec_w(int fd, const char* s) { (void)!write(fd, s, strlen(s)); }
+static inline void vgc_osrec_wd(int fd, unsigned long long v) {
+    char b[24]; int i = 23; b[i] = 0;
+    do { b[--i] = (char)('0' + v % 10); v /= 10; } while (v);
+    vgc_osrec_w(fd, b + i);
+}
+static inline void vgc_osrec_dump(unsigned long long cyc) {
+    int m = vgc_osrec_n < 8192 ? vgc_osrec_n : 8192;
+    static char done[8192];
+    memset(done, 0, sizeof(done));
+    for (int i = 0; i < m; i++) {
+        if (done[i]) continue;
+        unsigned long long cnt = 0, virt = 0, res = 0;
+        for (int j = i; j < m; j++) {
+            if (done[j] || vgc_osrec[j].line != vgc_osrec[i].line || vgc_osrec[j].fn != vgc_osrec[i].fn) continue;
+            done[j] = 1;
+            if (vgc_osrec[j].n == 0) continue;
+            cnt++; virt += vgc_osrec[j].n; res += vgc_osrec_resident(vgc_osrec[j].p, vgc_osrec[j].n);
+        }
+        if (cnt == 0) continue;
+        vgc_osrec_w(2, "[gc "); vgc_osrec_wd(2, cyc); vgc_osrec_w(2, "] osrec ");
+        vgc_osrec_w(2, vgc_osrec[i].fn); vgc_osrec_w(2, ":"); vgc_osrec_wd(2, (unsigned long long)vgc_osrec[i].line);
+        vgc_osrec_w(2, " n="); vgc_osrec_wd(2, cnt); vgc_osrec_w(2, " virtKB="); vgc_osrec_wd(2, virt / 1024);
+        vgc_osrec_w(2, " resKB="); vgc_osrec_wd(2, res / 1024); vgc_osrec_w(2, "\n");
+    }
+    if (vgc_osrec_n > 8192) { vgc_osrec_w(2, "[osrec] OVERFLOW "); vgc_osrec_wd(2, (unsigned long long)vgc_osrec_n); vgc_osrec_w(2, "\n"); }
+}
+#define vgc_os_alloc(sz) vgc_osrec_note((vgc_os_alloc)(sz), (sz), __func__, __LINE__)
+#define vgc_os_alloc_lazy(sz) vgc_osrec_note((vgc_os_alloc_lazy)(sz), (sz), __func__, __LINE__)
+#define vgc_os_alloc_aligned(sz, al) vgc_osrec_note((vgc_os_alloc_aligned)((sz), (al)), (sz), __func__, __LINE__)
+#define vgc_os_alloc_at_aligned(sz, at, al) vgc_osrec_note((vgc_os_alloc_at_aligned)((sz), (at), (al)), (sz), __func__, __LINE__)
+#define vgc_os_alloc_at(sz, at) vgc_osrec_note((vgc_os_alloc_at)((sz), (at)), (sz), __func__, __LINE__)
+#define vgc_os_reserve(sz) vgc_osrec_note((vgc_os_reserve)(sz), (sz), __func__, __LINE__)
+#define vgc_os_reserve_aligned(sz, al) vgc_osrec_note((vgc_os_reserve_aligned)((sz), (al)), (sz), __func__, __LINE__)
+#define vgc_os_free(p, n) vgc_osrec_free((p), (n))
+#define VGC_OSREC_ON 1
+#else
+#define VGC_OSREC_ON 0
+static inline void vgc_osrec_dump(unsigned long long cyc) { (void)cyc; }
+#endif
+
 #endif // VGC_PLATFORM_H

@@ -108,6 +108,8 @@ $if macos {
 
 fn C.proc_pid_rusage(pid int, flavor int, buf voidptr) int
 fn C.getpid() int
+
+fn C.vgc_osrec_dump(cyc u64)
 fn C.vgc__ws(s &char) // the collector's own writer: write(2), no lock (vgc_platform.h)
 fn C.vgc__wdec(v u64) // a decimal through vgc__ws
 
@@ -10440,6 +10442,7 @@ fn vgc_tm_split_emit() {
 			C.vgc__ws(c'[gc ')
 			C.vgc__wdec(u64(cyc))
 			C.vgc__ws(c'] tmstop\n')
+			C.vgc_osrec_dump(u64(cyc)) // V7b: the collector's maps by call site (-DVGC_OSREC builds)
 			C.kill(i32(C.getpid()), 17) // SIGSTOP (Darwin)
 		}
 	}
