@@ -1684,6 +1684,13 @@ __global vgc_survivor_epochs_n = u32(0)
 __global vgc_survivor_epoch_max = u32(1)
 __global vgc_survivor_at = u64(0)
 __global vgc_survivor_np = [16]u64{}
+// https://github.com/cx-home/v/issues/125 V6a: per class, the bytes the interval took from fresh
+// spans (pfc) and from central's partial spans (ppc) — beside the free slots the class holds (cls)
+__global vgc_tm_pfc = [136]u64{}
+__global vgc_tm_ppc = [136]u64{}
+// VGC_TM_STOP_AT (see the env read)
+__global vgc_tm_stop_at = [8]u64{}
+__global vgc_tm_stop_n = 0
 __global vgc_survivor_np_n = u32(0)
 __global vgc_survivor_np_i = u32(0)
 __global vgc_survivor_last_kb = u64(0)

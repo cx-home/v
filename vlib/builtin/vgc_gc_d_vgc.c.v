@@ -10261,12 +10261,6 @@ __global vgc_tm_ppb = u64(0)
 __global vgc_tm_pf = u64(0)
 __global vgc_tm_pfb = u64(0)
 __global vgc_tm_cls = [136]u64{}
-// https://github.com/cx-home/v/issues/125 V6a: per class, the bytes the interval took from fresh
-// spans (pfc) and from central's partial spans (ppc) — beside the free slots the class holds (cls)
-__global vgc_tm_pfc = [136]u64{}
-__global vgc_tm_ppc = [136]u64{}
-__global vgc_tm_stop_at = [8]u64{}
-__global vgc_tm_stop_n = 0
 
 fn vgc_tm_span_marked(span &VGC_Span) u64 {
 	if span.mark_bits == unsafe { nil } {
