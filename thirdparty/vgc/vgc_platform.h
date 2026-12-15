@@ -3503,6 +3503,23 @@ static void vgc_sw_print(uint64_t cycle) {
         vgc__ws(" ret="); vgc__whex(vgc_sw_ret[b]); vgc__ws(" thr="); vgc__whex(vgc_sw_id[b]);
     }
     vgc__ws("\n");
+    // by thread: every row's count summed by its identity, largest 8
+    uint64_t tid[32], tn[32]; int nt = 0;
+    for (int j = 0; j < VGC_SW_N; j++) {
+        if (!vgc_sw_cnt[j]) continue;
+        int k = 0;
+        while (k < nt && tid[k] != vgc_sw_id[j]) k++;
+        if (k == nt) { if (nt == 32) continue; tid[nt] = vgc_sw_id[j]; tn[nt] = 0; nt++; }
+        tn[k] += vgc_sw_cnt[j];
+    }
+    vgc__ws("[gc "); vgc__wdec(cycle); vgc__ws("] suspended by thread threads="); vgc__wdec((uint64_t)nt);
+    for (int r = 0; r < 8 && r < nt; r++) {
+        int b = r;
+        for (int k = r + 1; k < nt; k++) if (tn[k] > tn[b]) b = k;
+        uint64_t x = tid[r]; tid[r] = tid[b]; tid[b] = x; x = tn[r]; tn[r] = tn[b]; tn[b] = x;
+        vgc__ws(" | n="); vgc__wdec(tn[r]); vgc__ws(" thr="); vgc__whex(tid[r]);
+    }
+    vgc__ws("\n");
 }
 #else
 static void vgc_sw_print(uint64_t cycle) { (void)cycle; }
