@@ -191,3 +191,8 @@ pub fn vgc_closure_marked() u64 {
 pub fn vgc_closure_stats() (u64, u64, u64, u64) {
 	return 0, 0, 0, 0
 }
+
+// vgc_pool_stats: no collector, no pool (see the vgc build's vgc_pool_stats).
+pub fn vgc_pool_stats() (u64, u64, u64, u64, u64, u64) {
+	return 0, 0, 0, 0, 0, 0
+}

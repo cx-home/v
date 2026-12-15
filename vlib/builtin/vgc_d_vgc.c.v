@@ -6556,6 +6556,10 @@ const vgc_pool_trim_max_decommits = 128
 const vgc_pool_trim_max_examined = 2048
 
 fn vgc_pool_trim() {
+	defer {
+		vgc_trim_end_pool = vgc_heap.pool_bytes
+		vgc_trim_end_cycle = vgc_heap.gc_cycle + 1 // gc_cycles() once this collection ends
+	}
 	if vgc_heap.pool_bytes == 0 {
 		return
 	}
@@ -6836,6 +6840,22 @@ const vgc_compensate_min_run = u64(2)
 __global vgc_pool_goal_comp = true
 __global vgc_pool_burst_return = true
 __global vgc_pool_burst_returned = u64(0)
+
+// The hot pool at the end of the last collection's aged trim, and that
+// collection's number as gc_cycles() reads it once the collection ends
+// (vgc_pool_stats; https://github.com/cx-home/v/issues/125 V4). Written under
+// the stop by the collector.
+__global vgc_trim_end_pool = u64(0)
+__global vgc_trim_end_cycle = u64(0)
+
+// vgc_pool_stats answers the hot pool (committed pooled bytes), the cold pool
+// (returned to the OS), the pacer's headroom, the completed collections, and the
+// hot pool at the end of the last collection's trim with that collection's
+// number (https://github.com/cx-home/v/issues/125 V4; vgc_pool_burst_return_test).
+// Racy reads: exact once the threads are quiet.
+pub fn vgc_pool_stats() (u64, u64, u64, u64, u64, u64) {
+	return vgc_heap.pool_bytes, vgc_heap.pool_trimmed_bytes, vgc_headroom, vgc_heap.gc_cycle, vgc_trim_end_pool, vgc_trim_end_cycle
+}
 
 fn vgc_committed_above_goal() bool {
 	if !vgc_pool_goal_comp {
