@@ -5951,15 +5951,21 @@ fn vgc_scan_thread_stack(idx int, lo usize, hi usize, spill_hi usize, w int) {
 
 // Shade marks an object grey (discovered but not yet scanned).
 // Translated from Go's shade() in mgcmark.go.
-fn vgc_shade(addr usize, w int) {
+fn vgc_shade(word usize, w int) {
+	mut addr := word
 	// cx-home/v#105: a closure slot keeps its context. Checked first: the closure
 	// range may lie between two arenas, inside [vgc_arena_lo, vgc_arena_hi).
+	// The context takes the slot's place here (vgc_closure_ctx_of never answers
+	// another slot). It is not a call of vgc_shade on itself: clang inlines no
+	// recursive function, so whether the marking loops held this body hung on an
+	// earlier pass turning that call into a loop, which moved with the profile —
+	// `cx fmt` took 57 G instructions from one profile-guided build and 102 G
+	// from another (https://github.com/cx-home/cx-core-code/issues/464).
 	if addr - vgc_closure_lo < vgc_closure_len {
-		ctx := vgc_closure_ctx_of(addr)
-		if ctx != 0 {
-			vgc_shade(ctx, w)
+		addr = vgc_closure_ctx_of(addr)
+		if addr == 0 {
+			return
 		}
-		return
 	}
 	if addr < vgc_arena_lo || addr >= vgc_arena_hi {
 		return
