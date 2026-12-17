@@ -125,8 +125,12 @@ __global vgc_mtr_w = [256]u64{}
 __global vgc_mtr_rs = [256]u64{}
 // the deferred candidates (cx-home/v#115) still named at the last pass: count, bytes
 __global vgc_mtr_defer = [2]u64{}
-// the objects the promotion's own scan read (vgc_perm_promote_scan, cx-home/v#134 V2): count, bytes
-__global vgc_mtr_promo = [2]u64{}
+// the objects the promotion's own scan read (vgc_perm_promote_scan, cx-home/v#134 V2): count,
+// bytes; 2 the objects of earlier promotions an exclusion took back (each such
+// promotion dirties every permanent span)
+__global vgc_mtr_promo = [3]u64{}
+// the objects of earlier promotions the current promotion's exclusion took back
+__global vgc_perm_excluded_old = u64(0)
 // the heap pointers resolved (vgc_meter_ptr), by marker at stride 8, and the
 // phase the collector is in for them: 0 none, 1 the permanent re-scan, 2 the drain
 __global vgc_mtr_ptr = [256]u64{}
@@ -2639,7 +2643,22 @@ fn vgc_perm_promote() {
 		// remaining initialising stores carry no barrier (rule (3) above). It is
 		// not promoted by this promotion: it stays young and is traced as any
 		// young object, until a later promotion or for good.
+		vgc_perm_excluded_old = 0
 		vgc_perm_excluded = vgc_perm_exclude_stack_refs()
+		if vgc_perm_excluded_old != 0 {
+			// an object an earlier promotion made permanent lost its bit: the
+			// permanent objects pointing at it carry no young bit for it, so every
+			// permanent span is re-scanned at the next stop, which takes young_bits
+			// from its permanent objects
+			for i in 0 .. vgc_heap.nspans {
+				span := unsafe { vgc_heap.allspans[i] }
+				if span != unsafe { nil } && span.in_use && span.perm != 0 {
+					vgc_perm_quiet_drop(span)
+					unsafe { C.vgc_atomic_store_u32(&(&VGC_Span(span)).dirty, 1) }
+				}
+			}
+			vgc_mtr_promo[2] += vgc_perm_excluded_old
+		}
 		if epoch || vgc_perm_excluded != 0 {
 			// rule (1) no longer holds for an excluded object or one born after
 			// the epoch: a promoted object may point at one. The promoted objects
@@ -2669,11 +2688,11 @@ fn vgc_perm_promote() {
 //   exclusion), so its young bit is exact at the stop; it is named by no stack,
 //   register or spill word (else excluded), so it is past its initialising
 //   stores and every later store into it takes the barrier;
-// - an OLD permanent object's referents that were permanent stay permanent (the
-//   exclusion clears only this promotion's bits, vgc_perm_exclude_one), so its
-//   words name no non-permanent object they did not name before, and those are
-//   covered by its kept young bit (this stop's re-scan re-took it) or a record
-//   still pending — it is not read again;
+// - an OLD permanent object's referents that were permanent stay permanent
+//   unless the exclusion took one back (then every permanent span is dirtied,
+//   vgc_perm_excluded_old), so its words name no non-permanent object they did
+//   not name before, and those are covered by its kept young bit (this stop's
+//   re-scan re-took it) or a record still pending — it is not read again;
 // - a referent found young was marked by this cycle's closed mark; the shading
 //   vgc_scan_perm_obj does is drained here in case one was not.
 // Issue comment: https://github.com/cx-home/v/issues/134#issuecomment-7804502172
@@ -3279,15 +3298,15 @@ fn vgc_perm_exclude_one(a usize) u64 {
 	if (unsafe { *pp } & m) == 0 {
 		return 0
 	}
-	// https://github.com/cx-home/v/issues/134 V2: with an epoch, only a bit THIS
-	// promotion set (the candidate row keeps them for the stop, vgc_perm_promote).
-	// An older permanent object stays: its holders carry no young bit for it, and
-	// it is past its initialising stores — it was named by no word at the
-	// promotion that made it permanent (or by a deferred pass's), or it is a
-	// named permanent, scanned whole at every stop while named.
+	// https://github.com/cx-home/v/issues/134 V2: a bit an EARLIER promotion set
+	// (with an epoch, the candidate row keeps for the stop the bits THIS one set,
+	// vgc_perm_promote). Its holders carry no young bit for the object, so the
+	// promotion dirties every permanent span after such an exclusion, as before
+	// the slice (vgc_perm_excluded_old); an exclusion of this promotion's own
+	// objects dirties nothing.
 	if vgc_perm_epoch && (span.perm_cand == unsafe { nil }
 		|| (unsafe { span.perm_cand[idx >> 3] } & m) == 0) {
-		return 0
+		vgc_perm_excluded_old++
 	}
 	// https://github.com/cx-home/v/issues/124: the bit may be an earlier
 	// promotion's, in a span settled since — the span leaves the settled set
@@ -4726,11 +4745,14 @@ fn vgc_gctrace_emit() {
 		C.vgc__wdec(u64(vgc_mtr_promo[0]))
 		C.vgc__ws(c' promo_scan_KB=')
 		C.vgc__wdec(u64(vgc_mtr_promo[1] / 1024))
+		C.vgc__ws(c' promo_excl_old=')
+		C.vgc__wdec(u64(vgc_mtr_promo[2]))
 		C.vgc__ws(c'\n')
 		vgc_mtr_defer[0] = 0
 		vgc_mtr_defer[1] = 0
 		vgc_mtr_promo[0] = 0
 		vgc_mtr_promo[1] = 0
+		vgc_mtr_promo[2] = 0
 		mut pt := [6]u64{}
 		for w in 0 .. vgc_max_markers {
 			for k in 0 .. 6 {
