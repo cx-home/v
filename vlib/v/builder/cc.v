@@ -751,7 +751,8 @@ fn (mut v Builder) vgc_auto_var_init_flag(ccompiler string, cc CC) ?string {
 	src := os.join_path(os.vtmp_dir(), 'vgc_auto_var_init_probe_${os.getpid()}.c')
 	obj := src + '.o'
 	os.write_file(src, 'int main(void) { return 0; }\n') or { return none }
-	res := os.execute('${os.quoted_path(ccompiler)} ${flag} -c -o ${os.quoted_path(obj)} ${os.quoted_path(src)}')
+	res :=
+		os.execute('${os.quoted_path(ccompiler)} ${flag} -c -o ${os.quoted_path(obj)} ${os.quoted_path(src)}')
 	os.rm(src) or {}
 	os.rm(obj) or {}
 	ok := res.exit_code == 0
@@ -2847,6 +2848,7 @@ fn thirdparty_compile_failure_reason(res os.Result) string {
 			15 { ' (SIGTERM)' }
 			else { '' }
 		}
+
 		return 'the C compiler was killed by signal ${res.signal}${name}'
 	}
 	if res.exit_code == -1 {
