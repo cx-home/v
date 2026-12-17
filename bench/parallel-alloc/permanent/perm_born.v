@@ -85,7 +85,7 @@ fn body_of(arm string, prev &Body, tag u64) &Body {
 			b := &Body{
 				leaf: lf
 				tag:  tag
-				kids: [voidptr(prev), nil, nil, nil, nil]!
+				kids: [voidptr(prev), voidptr(0), voidptr(0), voidptr(0), voidptr(0)]!
 			}
 			vgc_perm_route(false)
 			return b
@@ -94,7 +94,7 @@ fn body_of(arm string, prev &Body, tag u64) &Body {
 			return &Body{
 				leaf: lf
 				tag:  tag
-				kids: [voidptr(prev), nil, nil, nil, nil]!
+				kids: [voidptr(prev), voidptr(0), voidptr(0), voidptr(0), voidptr(0)]!
 			}
 		}
 	}
@@ -191,7 +191,8 @@ fn main() {
 		scrub_stack()
 		gc_collect()
 		bad += check()
-		println('cyc=${c} holders=${vgc_perm_young_objs_last()} bad=${bad}')
+		held, dropped := vgc_perm_born_last()
+		println('cyc=${c} holders=${vgc_perm_young_objs_last()} held=${held} dropped=${dropped} bad=${bad}')
 	}
 	println('done arm=${arm} bad=${bad} missed=${vgc_cm_verify_missed_count()} born_kb=${vgc_perm_born_bytes() / 1024} ')
 }

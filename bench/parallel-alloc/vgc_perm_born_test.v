@@ -71,8 +71,13 @@ fn test_a_born_bodies_are_not_traced_after_the_build() {
 		r := run(exe, arm, '')
 		assert r.bad == 0, '${arm}: ${r.out#[-2000..]}'
 		assert r.born >= 1250, '${arm}: born ${r.born} KB: ${r.out#[-2000..]}'
-		assert r.grew >= 1000, '${arm}: ${r.out#[-2000..]}'
-		assert r.traced * 4 <= r.grew, '${arm}: the collection traced ${r.traced} KB of the ${r.grew} KB built: ${r.out#[-2000..]}'
+		assert r.grew + 64 >= y.grew, '${arm}: ${r.out#[-2000..]}'
+		// the young leaves and the defs' arrays are traced as before; of the
+		// born bodies at most a quarter is (core's module_def_build_epoch_test
+		// bound): what the young arm traced less what this arm traced
+		assert y.traced >= r.traced + r.born * 3 / 4, '${arm}: traced ${r.traced} KB against the young arm ${y.traced} KB, ${r.born} KB born: ${r.out#[-2000..]}'
+		// no object stays held once the build is over
+		assert r.out.contains('cyc=11 ') && r.out.all_after('cyc=11 ').contains(' held=0 '), '${arm}: ${r.out#[-2000..]}'
 	}
 }
 
@@ -86,6 +91,17 @@ fn test_b_off_switches_fall_back_to_young() {
 	assert r.bad == 0 && r.born == 0, r.out#[-2000..]
 	c := run(exe, 'call', 'VGC_PERM_BORN=0')
 	assert c.bad == 0 && c.born == 0, c.out#[-2000..]
+}
+
+fn test_d_teeth_a_born_object_not_scanned_at_its_first_stop_loses_its_leaf() {
+	// -d vgc_pborn_teeth: no young_bits bit and no hold at birth — the leaf
+	// stored by the struct literal's copy is found by no stop
+	exe := build('-d vgc_pborn_teeth')
+	defer {
+		os.rm(exe) or {}
+	}
+	r := run(exe, 'route', '')
+	assert r.bad > 0, r.out#[-2000..]
 }
 
 fn test_c_no_verifier_miss() {

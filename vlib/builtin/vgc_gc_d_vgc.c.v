@@ -1573,6 +1573,7 @@ fn vgc_rescan_dirty_spans(term bool) {
 		vgc_rescan_sum[w * 16 + 6] = 0
 	}
 	vgc_rescan_term = term
+	vgc_pborn_stop() // https://github.com/cx-home/v/issues/134 V3: before the walk
 	// https://github.com/cx-home/v/issues/124: the quiet spans stay out of the walk
 	// (vgc_quiet_bits doc); the verifier build reads them instead
 	vgc_rescan_quiet = vgc_quiet_ok && !term && vgc_quiet_bits != unsafe { nil }
@@ -1618,6 +1619,7 @@ fn vgc_rescan_dirty_spans(term bool) {
 	vgc_cm_rescan_spans = spans
 	vgc_cm_rescan_objs = objs
 	vgc_perm_young_objs = young
+	vgc_pborn_stop_end() // https://github.com/cx-home/v/issues/134 V3
 	if vgc_perm_named_n != 0 {
 		// cx-core-code#392 K2: every named permanent whole, dirty or not, before
 		// the drain (on the stop's own thread, slot 0's work buffer, as the
@@ -2719,6 +2721,9 @@ __global vgc_perm_stack_mode = 0
 fn vgc_perm_stack_word(a usize) u64 {
 	if vgc_perm_stack_mode == 0 {
 		return vgc_perm_exclude_one(a)
+	}
+	if vgc_perm_stack_mode == 2 {
+		return vgc_pborn_named_word(a) // https://github.com/cx-home/v/issues/134 V3
 	}
 	return vgc_perm_defer_flag(a)
 }
