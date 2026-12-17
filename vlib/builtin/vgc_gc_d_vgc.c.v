@@ -2231,7 +2231,51 @@ fn vgc_minor_cards() {
 // vgc_scan_perm_obj scans one object's words as vgc_scan_range does (every
 // heap pointer shaded) and reports whether any of them refers to an allocated
 // object outside the permanent generation (cx-home/v#15).
+// PROBE (https://github.com/cx-home/v/issues/134 slice V1, on the fix, never landed):
+// VGC_V134_SPLIT=1 runs the fix's tight word loop alone over each re-scanned
+// permanent object first (dry, counting why it stops); =5 runs the real scan twice.
+__global vgc_v134_mode = 0
+__global vgc_v134_c = [12]u64{}
+
+@[noinline]
+fn vgc_v134_dry(lo usize, hi usize) {
+	alo := vgc_arena_lo
+	alen := vgc_arena_hi - alo
+	mut addr := (lo + sizeof(usize) - 1) & ~(usize(sizeof(usize)) - 1)
+	mut nclo := u64(0)
+	mut nheap := u64(0)
+	for {
+		addr = C.vgc_perm_words_skip(addr, hi, alo, alen, vgc_closure_lo, vgc_closure_len)
+		if addr + sizeof(usize) > hi {
+			break
+		}
+		val := C.vgc_load_word(addr)
+		addr += sizeof(usize)
+		if val - alo >= alen {
+			nclo++
+		} else {
+			nheap++
+		}
+	}
+	vgc_v134_c[1] += nclo
+	vgc_v134_c[2] += nheap
+	vgc_v134_c[9]++
+	vgc_v134_c[10] += u64(hi - lo)
+}
+
 fn vgc_scan_perm_obj(lo usize, hi usize, w int) bool {
+	if vgc_v134_mode == 1 {
+		vgc_v134_dry(lo, hi)
+	} else if vgc_v134_mode == 5 {
+		_ = vgc_scan_perm_obj_real(lo, hi, w)
+		vgc_v134_c[9]++
+		vgc_v134_c[10] += u64(hi - lo)
+	}
+	return vgc_scan_perm_obj_real(lo, hi, w)
+}
+
+@[noinline]
+fn vgc_scan_perm_obj_real(lo usize, hi usize, w int) bool {
 	mut young := false
 	start := (lo + sizeof(usize) - 1) & ~(usize(sizeof(usize)) - 1)
 	mut addr := start
@@ -2351,6 +2395,10 @@ fn vgc_perm_obj_dirty_init() {
 	vgc_perm_obj_dirty = if e != unsafe { nil } && unsafe { e[0] } == `0` { 0 } else { 1 }
 	en := C.getenv(c'VGC_PERM_NAMED')
 	vgc_perm_named_on = if en != unsafe { nil } && unsafe { en[0] } == `0` { 0 } else { 1 }
+	ev := C.getenv(c'VGC_V134_SPLIT')
+	if ev != unsafe { nil } && unsafe { ev[0] } >= `1` && unsafe { ev[0] } <= `5` {
+		vgc_v134_mode = int(unsafe { ev[0] } - `0`)
+	}
 }
 
 // vgc_rescan_perm_span_sel (cx-core-code#392 K1): a permanent span at a plain
@@ -4679,6 +4727,19 @@ fn vgc_gctrace_emit() {
 		C.vgc__ws(c'\n')
 		vgc_mtr_defer[0] = 0
 		vgc_mtr_defer[1] = 0
+		if vgc_v134_mode != 0 {
+			C.vgc__ws(c'[gc ')
+			C.vgc__wdec(u64(vgc_heap.gc_cycle))
+			C.vgc__ws(c'] v134 mode=')
+			C.vgc__wdec(u64(vgc_v134_mode))
+			C.vgc__ws(c' c=')
+			for k in 0 .. 11 {
+				C.vgc__wdec(vgc_v134_c[k])
+				C.vgc__ws(c',')
+				vgc_v134_c[k] = 0
+			}
+			C.vgc__ws(c'\n')
+		}
 		mut pt := [6]u64{}
 		for w in 0 .. vgc_max_markers {
 			for k in 0 .. 6 {
