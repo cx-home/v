@@ -9406,17 +9406,22 @@ fn vgc_many_fast_step(hist u32, exp_run int, cheap_run int, state bool, live u64
 	return h, e, c, vgc_many_fast_count(h) >= need || (run > 0 && e >= run)
 }
 
-// vgc_many_fast_note takes one unforced collection into the state (vgc_update_trigger; the
-// world may run: the per-class counts are hints). VGC_GCTRACE=1 prints the state's changes and
+// vgc_many_fast_note takes one collection into the state (vgc_update_trigger; the world may
+// run: the per-class counts are hints); `skip`: a forced collection or the start-up one. VGC_GCTRACE=1 prints the state's changes and
 // each new largest reading from two fast readings among twelve or five expensive ones in a row
 // up (mandelbrot 16000's row is read by that line).
-fn vgc_many_fast_note(live u64, acct int, interval u64, expensive bool, cheap bool) {
+fn vgc_many_fast_note(live u64, acct int, interval u64, expensive bool, cheap bool, skip bool) {
 	mut cold := u64(0)
 	for ci in 0 .. 136 {
 		unsafe {
 			cold += u64(vgc_heap.central[ci].cold_n)
 			vgc_heap.central[ci].cold_n = 0
 		}
+	}
+	if skip {
+		// a forced collection or the start-up one is no reading; its objects are dropped so
+		// the next reading counts its own interval's
+		return
 	}
 	fast := vgc_many_fast_rate(cold, interval, vgc_many_fast_rate_ms, vgc_many_fast_least)
 	was := vgc_many_fast
@@ -10159,9 +10164,13 @@ fn vgc_update_trigger() {
 		lift_live := u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads))
 		// https://github.com/cx-home/v/issues/136: many fast threads (vgc_many_fast_min doc,
 		// vgc_d_vgc.c.v) — the same reading, so a lifted pacer is judged as the quarter would read
-		if !vgc_own_forced && vgc_heap.gc_cycle > 0 {
-			vgc_many_fast_note(lift_live, vgc_acct_threads, interval, lexp, lcheap)
+		// a concurrent cycle's mutators ran, and carved, through the cycle itself
+		mut carve_ns := interval
+		if vgc_cm_this_cycle && now > vgc_gc_t0 {
+			carve_ns += now - vgc_gc_t0
 		}
+		vgc_many_fast_note(lift_live, vgc_acct_threads, carve_ns, lexp, lcheap, vgc_own_forced
+			|| vgc_heap.gc_cycle == 0)
 		lift_one := vgc_many_fast || vgc_one_lift_applies(lift_live, vgc_acct_threads)
 		if vgc_own_forced {
 			vgc_one_lift_runs, vgc_one_lifted = 0, false
