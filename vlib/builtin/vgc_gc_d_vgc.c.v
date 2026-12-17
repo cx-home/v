@@ -9010,17 +9010,17 @@ fn vgc_acct_take(count int, fast int, interval u64) {
 				vgc_cache(ci).win_bytes = 0
 			}
 		}
+		vgc_acct_win_stops = 0
 		vgc_acct_win_ns = 0
 		vgc_acct_fast_idx = if count == 1 { fast } else { -1 }
 		vgc_acct_threads_prev = vgc_acct_threads
 		vgc_acct_threads = count
 		return
 	}
+	vgc_acct_win_stops++
 	vgc_acct_win_ns += interval
-	if vgc_acct_win_ns < vgc_acct_window_ns {
-		// the last count stands until the short intervals cover the window (DESIGN-136: a count by
-		// stops counted mandelbrot's 28 slow workers at their start, 4.2-4.8 MB of headroom for 17-19
-		// collections, 18.4 MB peak against 14.3: pv136-p2a's M2 read)
+	if vgc_acct_win_stops < vgc_acct_window_stops {
+		// the last count stands
 		return
 	}
 	mut top := u64(0)
@@ -9043,6 +9043,7 @@ fn vgc_acct_take(count int, fast int, interval u64) {
 			vgc_cache(ci).win_bytes = 0
 		}
 	}
+	vgc_acct_win_stops = 0
 	vgc_acct_win_ns = 0
 	vgc_acct_win_takes++
 	vgc_acct_fast_idx = if n == 1 { idx } else { -1 }
