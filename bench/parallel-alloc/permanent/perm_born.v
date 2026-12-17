@@ -184,6 +184,14 @@ fn main() {
 	grew := if marked1 > marked0 { marked1 - marked0 } else { u64(0) }
 	tgrew := if traced1 > traced0 { traced1 - traced0 } else { u64(0) }
 	println('built arm=${arm} grew_kb=${grew / 1024} traced_kb=${tgrew / 1024} marked_kb=${marked0 / 1024}->${marked1 / 1024} perm_kb=${perm0 / 1024}->${perm1 / 1024}')
+	if os.getenv('PERM_BORN_EPOCH') == '1' {
+		// an epoch after the build: the promotion must leave the born spans
+		// as they are (no young_bits cleared, no span dirtied for the stop after)
+		vgc_set_permanent()
+		gc_collect()
+		gc_collect()
+		println('epoch dirt_objs=${vgc_perm_rescan_dirt_last()} excluded=${vgc_perm_excluded_last()} ')
+	}
 	mut bad := check()
 	for c in 0 .. 12 {
 		restore(c)

@@ -2804,6 +2804,12 @@ pub fn vgc_perm_born_bytes() u64 {
 	return C.vgc_atomic_load_u64(&vgc_pborn_bytes)
 }
 
+// vgc_perm_rescan_dirt_last reports the permanent objects the last stop's
+// re-scan read because their span was dirty (vgc_perm_born_test e).
+pub fn vgc_perm_rescan_dirt_last() u64 {
+	return vgc_cm_rescan_objs
+}
+
 // vgc_perm_born_last reports the held objects the last stop left and the
 // holds it dropped.
 pub fn vgc_perm_born_last() (u64, u64) {

@@ -93,6 +93,23 @@ fn test_b_off_switches_fall_back_to_young() {
 	assert c.bad == 0 && c.born == 0, c.out#[-2000..]
 }
 
+fn test_e_an_epoch_after_the_build_is_sound() {
+	// a vgc_set_permanent epoch after the build: its promotion takes no born
+	// span (no candidate row) and the born bodies keep their young leaves.
+	// (The stop after the promotion still re-reads every permanent span the
+	// stack exclusion dirtied — slice V2's; the dirt is printed, not bounded.)
+	exe := build('-d vgc_cm_verify')
+	defer {
+		os.rm(exe) or {}
+	}
+	for arm in ['call', 'route'] {
+		r := run(exe, arm, 'PERM_BORN_EPOCH=1')
+		assert r.bad == 0 && r.missed == 0, '${arm}: ${r.out#[-2000..]}'
+		assert r.out.contains('epoch dirt_objs='), '${arm}: ${r.out#[-2000..]}'
+		eprintln('BORN ${arm} epoch: ${r.out.all_after('epoch ').all_before('\n')}')
+	}
+}
+
 fn test_d_teeth_a_born_object_not_scanned_at_its_first_stop_loses_its_leaf() {
 	// -d vgc_pborn_teeth: no young_bits bit and no hold at birth — the leaf
 	// stored by the struct literal's copy is found by no stop
