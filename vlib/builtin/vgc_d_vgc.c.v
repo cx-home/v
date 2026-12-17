@@ -763,6 +763,9 @@ mut:
 	shared &VGC_Span = unsafe { nil }
 	// 1 while one thread carves the next shared span outside `lock`.
 	cold_refill u32
+	// https://github.com/cx-home/v/issues/136: the objects carved from the shared span since
+	// the last collection, counted under `lock` (vgc_many_fast_rate_ms doc)
+	cold_n u32
 }
 
 // VGC_Arena tracks a chunk of memory obtained from the OS.
@@ -1536,6 +1539,44 @@ __global vgc_one_thread_lift = true
 // cx-examples#249: true = the lift applies whatever the live count (the head); false = not for
 // eight or more live mutators none of which a stop counted (vgc_one_lift_applies). VGC_ONE_LIFT_MANY.
 __global vgc_one_lift_many = false
+// https://github.com/cx-home/v/issues/136: many FAST threads. The cx-examples#249 rules (the
+// slow-thread flush, no lift for eight or more live threads none of which a stop counted, every
+// class on its shared span) are for threads that allocate slowly. Eight or more threads that
+// allocate fast under the 256 KB one-thread headroom get ~9 KB each between two stops, so no
+// stop counts one (64 KB), the headroom is never raised, and every allocation takes one shared
+// span's lock: cx sql-roundtrips at 28 [par] workers ran 2,900 ms for 170 ms in 12 of 27 runs
+// (2,714 collections, all at 256 KB; pbm1 dv136a/e1/status.txt).
+// What tells the two apart (dev2, 28 workers, probe 0caecda13a, STREAMS state/measure/dv136c):
+//   - the objects the threads together carve from the shared spans a millisecond of mutator
+//     time: mandelbrot 16000 561-586 (median), 1,220-1,302 (99th percentile), 2,000 or more at
+//     1 of 4,021 collections; the stalled runs 3,031-3,477 (median), 2,000 or more at 97-99 %
+//     of their collections (sql-roundtrips and the test's fixture alike). The lock's waits do
+//     not tell them apart (9 % of mandelbrot's carves, 11-14 % of the stalled runs');
+//   - expensive collections in a row (the lift's reading, vgc_one_lift_reading): mandelbrot 5
+//     at most (a map's start; 7 among any twelve), stalled sql-roundtrips 600 and more; the
+//     fixture's stall on 28 cores reads none (the lock stretches the interval: 0.23 ms of cost
+//     against 4 ms), so this reading alone does not find it.
+// The state: at the unforced collections with eight or more live mutators and at most one
+// counted, vgc_many_fast_min (4) of the last twelve read vgc_many_fast_rate_ms (2,000) shared
+// objects a millisecond or more (and vgc_many_fast_least, 1,024, at least), or vgc_many_fast_run
+// (12: three times mandelbrot's longest, 5 at load 35-44 on the fix) in a row read expensive. In it the one-thread lift applies (vgc_update_trigger) and no
+// class is held on its shared span (vgc_cold_alloc); it ends after vgc_many_fast_quiet (4) cheap
+// collections in a row, or with fewer than eight live. The slow-thread flush stays: the pacer
+// keeps seeing every thread's bytes. The count of allocating threads is not touched.
+// VGC_MANY_FAST_MIN=0 = the head; VGC_MANY_FAST_RATE / VGC_MANY_FAST_RUN set the two lines
+// (0: that reading is not taken).
+__global vgc_many_fast_min = int(4)
+__global vgc_many_fast_rate_ms = u64(2000)
+__global vgc_many_fast_least = u64(1024)
+__global vgc_many_fast_run = int(12)
+__global vgc_many_fast_quiet = int(4)
+__global vgc_many_fast_hist = u32(0)
+__global vgc_many_fast_exp_run = int(0)
+__global vgc_many_fast_cheap_run = int(0)
+__global vgc_many_fast = false
+__global vgc_many_fast_entered = u64(0)
+__global vgc_many_fast_max = int(0)
+__global vgc_many_fast_max_run = int(0)
 // RULING (OPERATOR) 94-CARVE (b), 07:45 ET 11-27 (https://github.com/cx-home/v/issues/94): the
 // bounded carve allowance for an expensive one-thread program. A lifted one-thread pacer (above:
 // two readings in a row over the band's tenth) may pace up to vgc_one_lift_pct % of its marked
@@ -3966,6 +4007,18 @@ pub fn vgc_init() {
 	pace_blocked_env := C.getenv(c'VGC_PACE_BLOCKED')
 	if pace_blocked_env != unsafe { nil } && C.atoll(pace_blocked_env) == 0 {
 		vgc_pace_blocked = false
+	}
+	many_fast_env := C.getenv(c'VGC_MANY_FAST_MIN')
+	if many_fast_env != unsafe { nil } {
+		vgc_many_fast_min = int(C.atoll(many_fast_env))
+	}
+	many_rate_env := C.getenv(c'VGC_MANY_FAST_RATE')
+	if many_rate_env != unsafe { nil } {
+		vgc_many_fast_rate_ms = u64(C.atoll(many_rate_env))
+	}
+	many_run_env := C.getenv(c'VGC_MANY_FAST_RUN')
+	if many_run_env != unsafe { nil } {
+		vgc_many_fast_run = int(C.atoll(many_run_env))
 	}
 	lift_many_env := C.getenv(c'VGC_ONE_LIFT_MANY')
 	if lift_many_env != unsafe { nil } && C.atoll(lift_many_env) != 0 {
@@ -9150,7 +9203,8 @@ fn vgc_cold_alloc(cache_idx int, span_class int) (voidptr, &VGC_Span) {
 	}
 	mut c := unsafe { vgc_cache(cache_idx) }
 	live := C.vgc_atomic_load_u32(&vgc_heap.live_threads)
-	if vgc_cold_shared(live, vgc_acct_threads, vgc_acct_threads_prev, c.gen_bytes + c.alloc_delta) {
+	// https://github.com/cx-home/v/issues/136: not for many fast threads (vgc_many_fast_min doc)
+	if !vgc_many_fast && vgc_cold_shared(live, vgc_acct_threads, vgc_acct_threads_prev, c.gen_bytes + c.alloc_delta) {
 		// https://github.com/cx-home/cx-examples/issues/249: every class on its shared span. A
 		// slot span with room serves first (vgc_cache_span_ready); a full one is dropped
 		// as vgc_cache_get_span drops it (B18: the sweep puts it back in circulation) and
@@ -9216,6 +9270,9 @@ fn vgc_cold_alloc(cache_idx int, span_class int) (voidptr, &VGC_Span) {
 		C.vgc_yield()
 	}
 	ptr := unsafe { vgc_span_alloc_obj(mut span) }
+	unsafe {
+		vgc_heap.central[span_class].cold_n++
+	}
 	C.vgc_mutex_unlock(&central.lock)
 	if ptr == unsafe { nil } {
 		return unsafe { nil }, unsafe { nil }

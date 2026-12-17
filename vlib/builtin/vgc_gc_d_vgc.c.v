@@ -9354,6 +9354,217 @@ fn vgc_one_lift_applies(live u64, acct int) bool {
 	return vgc_one_lift_many || live < vgc_acct_flush_slow_threads || acct != 0
 }
 
+// vgc_many_fast_rate answers whether `cold` objects carved from the classes' shared spans over
+// `interval` ns of mutator time is many fast threads' rate (https://github.com/cx-home/v/issues/136;
+// vgc_many_fast_rate_ms doc, vgc_d_vgc.c.v): `per_ms` objects a millisecond or more, and at
+// least `least` objects (a short interval's few objects are no rate).
+@[inline]
+fn vgc_many_fast_rate(cold u64, interval u64, per_ms u64, least u64) bool {
+	if per_ms == 0 || interval == 0 || cold < least {
+		return false
+	}
+	return cold * 1000000 >= per_ms * interval
+}
+
+// vgc_many_fast_count: the set readings among a history's twelve.
+fn vgc_many_fast_count(hist u32) int {
+	mut n := 0
+	mut h := hist & u32(0xfff)
+	for h != 0 {
+		n += int(h & 1)
+		h >>= 1
+	}
+	return n
+}
+
+// vgc_many_fast_step answers (history, expensive run, cheap run, state) after one unforced
+// collection with `live` live mutators of which the stop counted `acct` past 64 KB. `fast`: the
+// shared spans' rate over the interval (vgc_many_fast_rate); `expensive` / `cheap`: the lift's
+// reading of the collection (vgc_one_lift_reading). `need` / `run`: the fast readings among twelve
+// and the expensive readings in a row that enter the state; `quiet`: the cheap readings in a row
+// that leave it. Fewer than eight live: nothing kept, no state (the cx-examples#249 rules do not
+// apply to them). Two or more counted: as it was (those rules are off by themselves).
+fn vgc_many_fast_step(hist u32, exp_run int, cheap_run int, state bool, live u64, acct int, fast bool, expensive bool, cheap bool, need int, run int, quiet int) (u32, int, int, bool) {
+	if live < vgc_acct_flush_slow_threads || need <= 0 {
+		return 0, 0, 0, false
+	}
+	if acct > 1 {
+		return hist, exp_run, cheap_run, state
+	}
+	bit := if fast { u32(1) } else { u32(0) }
+	h := ((hist << 1) | bit) & u32(0xfff)
+	e := if expensive { exp_run + 1 } else { 0 }
+	c := if cheap { cheap_run + 1 } else { 0 }
+	if state {
+		// in the state no object comes from a shared span, so the rate reads nothing: only
+		// cheap collections in a row say that the threads are slow now
+		if c >= quiet {
+			return 0, 0, 0, false
+		}
+		return h, e, c, true
+	}
+	return h, e, c, vgc_many_fast_count(h) >= need || (run > 0 && e >= run)
+}
+
+// vgc_many_fast_note takes one collection into the state (vgc_update_trigger; the world may
+// run: the per-class counts are hints); `skip`: a forced collection or the start-up one. VGC_GCTRACE=1 prints the state's changes and
+// each new largest reading from two fast readings among twelve or five expensive ones in a row
+// up (mandelbrot 16000's row is read by that line).
+fn vgc_many_fast_note(live u64, acct int, interval u64, expensive bool, cheap bool, skip bool) {
+	mut cold := u64(0)
+	for ci in 0 .. 136 {
+		unsafe {
+			cold += u64(vgc_heap.central[ci].cold_n)
+			vgc_heap.central[ci].cold_n = 0
+		}
+	}
+	if skip {
+		// a forced collection or the start-up one is no reading; its objects are dropped so
+		// the next reading counts its own interval's
+		return
+	}
+	fast := vgc_many_fast_rate(cold, interval, vgc_many_fast_rate_ms, vgc_many_fast_least)
+	was := vgc_many_fast
+	h, e, c, now := vgc_many_fast_step(vgc_many_fast_hist, vgc_many_fast_exp_run, vgc_many_fast_cheap_run,
+		was, live, acct, fast, expensive, cheap, vgc_many_fast_min, vgc_many_fast_run, vgc_many_fast_quiet)
+	vgc_many_fast_hist = h
+	vgc_many_fast_exp_run = e
+	vgc_many_fast_cheap_run = c
+	vgc_many_fast = now
+	if now && !was {
+		vgc_many_fast_entered++
+	}
+	n := vgc_many_fast_count(h)
+	mut newmax := false
+	if !was && n > vgc_many_fast_max {
+		vgc_many_fast_max = n
+		newmax = n >= 2
+	}
+	if !was && e > vgc_many_fast_max_run {
+		vgc_many_fast_max_run = e
+		newmax = newmax || e >= 5
+	}
+	if vgc_gctrace >= 1 && (now != was || newmax) {
+		C.vgc__ws(c'[gc ')
+		C.vgc__wdec(u64(vgc_heap.gc_cycle))
+		C.vgc__ws(c'] many-fast state=')
+		C.vgc__wdec(u64(int(now)))
+		C.vgc__ws(c' fast=')
+		C.vgc__wdec(u64(n))
+		C.vgc__ws(c'of12 expensive-run=')
+		C.vgc__wdec(u64(e))
+		C.vgc__ws(c' shared=')
+		C.vgc__wdec(cold)
+		C.vgc__ws(c' interval=')
+		C.vgc__wdec(interval / 1000)
+		C.vgc__ws(c'us live=')
+		C.vgc__wdec(live)
+		C.vgc__ws(c' entered=')
+		C.vgc__wdec(vgc_many_fast_entered)
+		C.vgc__ws(c'\n')
+	}
+}
+
+// vgc_many_fast_probe answers (the state, how often it was entered, the most fast readings
+// among twelve and the longest run of expensive readings outside the state) since the start.
+pub fn vgc_many_fast_probe() (bool, u64, int, int) {
+	return vgc_many_fast, vgc_many_fast_entered, vgc_many_fast_max, vgc_many_fast_max_run
+}
+
+// vgc_many_fast_selftest checks vgc_many_fast_rate / vgc_many_fast_step
+// (bench/parallel-alloc/vgc_many_fast_state_test.v): 0 = ok, else the number of the first
+// failed case.
+pub fn vgc_many_fast_selftest() u32 {
+	ms := u64(1000000)
+	// the stalled runs (dev2, 28 workers): sql-roundtrips 4,522 objects in 1.45 ms, the test's
+	// fixture 13,500 in 4 ms
+	if !vgc_many_fast_rate(4522, 1450 * 1000, 2000, 1024) || !vgc_many_fast_rate(13500, 4 * ms, 2000, 1024) {
+		return 1
+	}
+	// mandelbrot 16000: 13,060 objects in 22.5 ms (its median), 48,164 in 37 ms (its largest
+	// count), 1,300 a ms (its 99th percentile)
+	if vgc_many_fast_rate(13060, 22500 * 1000, 2000, 1024) || vgc_many_fast_rate(48164, 37 * ms, 2000, 1024)
+		|| vgc_many_fast_rate(13000, 10 * ms, 2000, 1024) {
+		return 2
+	}
+	// a short interval's few objects are no rate; no clock, no rate; the switch
+	if vgc_many_fast_rate(500, 100 * 1000, 2000, 1024) || vgc_many_fast_rate(5000, 0, 2000, 1024)
+		|| vgc_many_fast_rate(5000, ms, 0, 1024) {
+		return 3
+	}
+	// four fast readings enter the state, three do not
+	mut h := u32(0)
+	mut e := 0
+	mut c := 0
+	mut st := false
+	for i in 0 .. 4 {
+		if st {
+			return 4
+		}
+		h, e, c, st = vgc_many_fast_step(h, e, c, st, 30, 0, true, false, false, 4, 8, 4)
+		_ = i
+	}
+	if !st {
+		return 5
+	}
+	// in the state: readings that are neither fast nor cheap keep it; three cheap ones in a
+	// row keep it; the fourth leaves it with nothing kept
+	for _ in 0 .. 40 {
+		h, e, c, st = vgc_many_fast_step(h, e, c, st, 30, 0, false, false, false, 4, 8, 4)
+	}
+	if !st {
+		return 6
+	}
+	for _ in 0 .. 3 {
+		h, e, c, st = vgc_many_fast_step(h, e, c, st, 30, 0, false, false, true, 4, 8, 4)
+	}
+	if !st {
+		return 7
+	}
+	h, e, c, st = vgc_many_fast_step(h, e, c, st, 30, 0, false, false, true, 4, 8, 4)
+	if st || h != 0 || e != 0 || c != 0 {
+		return 8
+	}
+	// mandelbrot: one fast reading in a thousand, expensive readings four in a row at most
+	// (a map's start), map after map: never the state
+	for i in 0 .. 3000 {
+		h, e, c, st = vgc_many_fast_step(h, e, c, st, 30, 0, i % 1000 == 0, i % 9 < 4, false, 4, 8, 4)
+		if st {
+			return 9
+		}
+	}
+	// eight expensive readings in a row enter it with no fast reading (a box whose lock is
+	// slower than the rate's line); seven do not
+	h, e, c, st = 0, 0, 0, false
+	for i in 0 .. 8 {
+		if st {
+			return 10
+		}
+		h, e, c, st = vgc_many_fast_step(h, e, c, st, 30, 1, false, true, false, 4, 8, 4)
+		_ = i
+	}
+	if !st {
+		return 11
+	}
+	// a stop that counted the workers changes nothing; fewer than eight live end it
+	h, e, c, st = vgc_many_fast_step(h, e, c, st, 30, 28, false, false, true, 4, 8, 4)
+	if !st {
+		return 12
+	}
+	h, e, c, st = vgc_many_fast_step(h, e, c, st, 7, 0, true, true, false, 4, 8, 4)
+	if st || h != 0 {
+		return 13
+	}
+	// the switch (need 0): never
+	for _ in 0 .. 20 {
+		h, e, c, st = vgc_many_fast_step(h, e, c, st, 30, 0, true, true, false, 0, 8, 4)
+	}
+	if st {
+		return 14
+	}
+	return 0
+}
+
 // vgc_one_lift_many_selftest checks vgc_one_lift_applies
 // (bench/parallel-alloc/vgc_one_lift_many_threads_test.v): 0 = ok, else the number of the first
 // failed case.
@@ -9947,14 +10158,23 @@ fn vgc_update_trigger() {
 		// program asked for a collection, and a lift carried over from the cycles before
 		// it would leave the same 4 MB over the heap it just emptied.
 		// cx-examples#249: many slow threads are not one allocating thread (vgc_one_lift_applies)
-		lift_one := vgc_one_lift_applies(u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads)),
-			vgc_acct_threads)
+		// cx-core-code#396: the lift reads its own reading of the cycle (vgc_one_lift_reading)
+		lift_k := if vgc_one_lifted { vgc_one_lift_k(marked) } else { u64(1) }
+		lexp, lcheap := vgc_one_lift_reading(cost, interval, vgc_one_lifted, lift_k, blocked)
+		lift_live := u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads))
+		// https://github.com/cx-home/v/issues/136: many fast threads (vgc_many_fast_min doc,
+		// vgc_d_vgc.c.v) — the same reading, so a lifted pacer is judged as the quarter would read
+		// a concurrent cycle's mutators ran, and carved, through the cycle itself
+		mut carve_ns := interval
+		if vgc_cm_this_cycle && now > vgc_gc_t0 {
+			carve_ns += now - vgc_gc_t0
+		}
+		vgc_many_fast_note(lift_live, vgc_acct_threads, carve_ns, lexp, lcheap, vgc_own_forced
+			|| vgc_heap.gc_cycle == 0)
+		lift_one := vgc_many_fast || vgc_one_lift_applies(lift_live, vgc_acct_threads)
 		if vgc_own_forced {
 			vgc_one_lift_runs, vgc_one_lifted = 0, false
 		} else {
-			// cx-core-code#396: the lift reads its own reading of the cycle (vgc_one_lift_reading)
-			lift_k := if vgc_one_lifted { vgc_one_lift_k(marked) } else { u64(1) }
-			lexp, lcheap := vgc_one_lift_reading(cost, interval, vgc_one_lifted, lift_k, blocked)
 			vgc_one_lift_runs, vgc_one_lifted = vgc_one_lift_next(vgc_one_lift_runs,
 				vgc_one_lifted, one && vgc_one_thread_small(marked) && vgc_one_thread_lift
 				&& vgc_headroom_adaptive_floor && cpu_read && lift_one, lexp, lcheap)
