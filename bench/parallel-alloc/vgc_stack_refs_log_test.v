@@ -46,7 +46,10 @@ fn field(out string, name string) u64 {
 }
 
 fn run(exe string, env string) string {
-	r := os.execute('${env} ${os.quoted_path(exe)}')
+	// X is an object of the first epoch's promotion: since
+	// https://github.com/cx-home/v/issues/134 V2 the second promotion takes it
+	// back (and remembers it) only under VGC_PERM_EXCL_OLD=1
+	r := os.execute('VGC_PERM_EXCL_OLD=1 ${env} ${os.quoted_path(exe)}')
 	assert r.exit_code == 0, '${env}: ${r.output}'
 	out := ' ' + r.output.trim_space() + ' '
 	println('${env}: ${out.trim_space()}')

@@ -10,6 +10,8 @@
 //   the line before). On b3b32d67e0 the stop after a promotion re-read every
 //   permanent object of every span it promoted into, and with a stack
 //   exclusion every permanent span (the whole set at steps 3 and 4);
+//   VGC_PERM_EXCL_OLD=1 (a stack-named object of an earlier promotion taken
+//   back, which dirties every permanent span) reads it red again;
 // - a settled cycle's mark work (the `instr` line's mark=, median of the
 //   churn's second half) is under 1 M instructions;
 // - every record reads back whole (`bad=0`), and under -d vgc_cm_verify the

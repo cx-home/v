@@ -4,7 +4,10 @@
 // string each; step k's chains end in step k-1's), make them permanent
 // (vgc_set_permanent + the promotion cycle) and store the new chain into a
 // record of step 0 (a pointer store into an old permanent object: the
-// barrier's way, not the promotion's). Then ROUNDS rounds each allocate and
+// barrier's way, not the promotion's); from step 1 on a word of main's frame
+// names a step-0 record (an earlier promotion's object, which the later
+// promotions' stack exclusion leaves permanent; VGC_PERM_EXCL_OLD=1 takes it
+// back as before https://github.com/cx-home/v/issues/134 V2). Then ROUNDS rounds each allocate and
 // drop CHURN_MB megabytes (default 2) and end with a collection. The test
 // (vgc_perm_promote_scan_test.v) reads VGC_GCTRACE=2: what the collector
 // re-reads of the permanent set after each promotion, against the bytes it
@@ -82,6 +85,7 @@ fn main() {
 	mut heads := []&Node{}
 	mut regs := []&Reg{}
 	mut tail := &Node(unsafe { nil }) // the last chain of the step before
+	mut anchor := &Node(unsafe { nil })
 	mut id := u64(0)
 	for k in 0 .. steps {
 		mut head := tail
@@ -98,6 +102,11 @@ fn main() {
 			for _ in 0 .. 64 {
 				regs << &Reg{}
 			}
+		}
+		if k == 1 {
+			// a word of this frame names a step-0 record (a permanent object of
+			// an earlier promotion) at the promotions of steps 1 to 3
+			anchor = heads[0]
 		}
 		vgc_set_permanent()
 		gc_collect() // step k's promotion
@@ -139,6 +148,9 @@ fn main() {
 		} else if !ok(r.last) {
 			bad++
 		}
+	}
+	if anchor == unsafe { nil } || !ok(anchor) {
+		bad++
 	}
 	println('steps=${steps} rounds=${rounds} seen=${seen} s=${s % 1000} bad=${bad}')
 	if bad > 0 {
