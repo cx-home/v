@@ -3864,6 +3864,8 @@ pub fn vgc_init() {
 	vgc_acct_flush_slow = vgc_env_pct(c'VGC_ACCT_FLUSH_SLOW', vgc_acct_flush_slow)
 	// https://github.com/cx-home/v/issues/125 V9: VGC_ACCT_LARGE_PUB=0 leaves the step alone
 	vgc_acct_large_pub = vgc_env_pct(c'VGC_ACCT_LARGE_PUB', vgc_acct_large_pub)
+	// https://github.com/cx-home/v/issues/125 V9c: VGC_ACCT_LARGE_MIN=0 publishes whatever is held
+	vgc_acct_large_min = vgc_env_pct(c'VGC_ACCT_LARGE_MIN', vgc_acct_large_min)
 	// cx-examples#249: VGC_LARGE_FREE_POOL=0 leaves a freed large object's span to the sweep
 	vgc_large_free_pool_on = vgc_env_pct(c'VGC_LARGE_FREE_POOL', vgc_large_free_pool_on)
 	// cx-home/v#99: VGC_LARGE_FREE_POOL_BIG=0 leaves a freed span of 16 pages or more to the sweep
@@ -9586,6 +9588,9 @@ __global vgc_acct_flush_slow_threads = u64(8)
 __global vgc_acct_flush_slow_min = u64(4096)
 // https://github.com/cx-home/v/issues/125 V9: publish before a large allocation (vgc_acct_large)
 __global vgc_acct_large_pub = u64(1)
+// https://github.com/cx-home/v/issues/125 V9c: ... only when the thread holds this much unpublished
+// (vgc_acct_large_pub_test's bound is 64 KB unseen at a collection's start)
+__global vgc_acct_large_min = u64(65536)
 // cx-examples#249: the slot of the one thread the last stop counted (vgc_acct_threads == 1), else
 // -1 — that thread keeps its flush while the others are many slow threads
 // (vgc_acct_flush_slow_for)
@@ -9802,12 +9807,15 @@ fn vgc_acct_publish(cache_idx int) {
 // counted). A run of large blocks then carried the account over the goal while the thread still
 // held most of a step: the collection started up to 1 MB past a 2 MB headroom. So the thread
 // publishes what it holds before the trigger is asked for a large object; a program that makes
-// none is unchanged. VGC_ACCT_LARGE_PUB=0 = the step alone.
+// none is unchanged. VGC_ACCT_LARGE_PUB=0 = the step alone. V9c: the publish waits until the thread
+// holds 64 KB (vgc_acct_large_min), so a run of large blocks between small steps pays one compare
+// and the trigger still sees all but under 64 KB.
 fn vgc_acct_large(cache_idx int) {
 	if vgc_acct_large_pub == 0 || cache_idx < 0 {
 		return
 	}
-	if unsafe { vgc_cache(cache_idx).alloc_delta } > 0 {
+	held := unsafe { vgc_cache(cache_idx).alloc_delta }
+	if held > 0 && held >= vgc_acct_large_min {
 		vgc_acct_publish(cache_idx)
 	}
 }
