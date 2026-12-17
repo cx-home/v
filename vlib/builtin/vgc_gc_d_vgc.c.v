@@ -9354,6 +9354,132 @@ fn vgc_one_lift_applies(live u64, acct int) bool {
 	return vgc_one_lift_many || live < vgc_acct_flush_slow_threads || acct != 0
 }
 
+// vgc_many_fast_next is the history of expensive readings after a collection with `live` live
+// mutators of which the stop counted `acct` past 64 KB (https://github.com/cx-home/v/issues/136;
+// vgc_many_fast_min doc, vgc_d_vgc.c.v): the last twelve readings taken with eight or more live
+// and at most one counted, the newest in bit 0. Fewer than eight live: none (the cx-examples#249
+// rules do not apply to them). Two or more counted: as it was (those rules are off by themselves;
+// the state is the many-uncounted stops' to change).
+fn vgc_many_fast_next(hist u32, live u64, acct int, expensive bool) u32 {
+	if live < vgc_acct_flush_slow_threads {
+		return 0
+	}
+	if acct > 1 {
+		return hist
+	}
+	bit := if expensive { u32(1) } else { u32(0) }
+	return ((hist << 1) | bit) & u32(0xfff)
+}
+
+// vgc_many_fast_count: the expensive readings in a history (vgc_many_fast_next).
+fn vgc_many_fast_count(hist u32) int {
+	mut n := 0
+	mut h := hist & u32(0xfff)
+	for h != 0 {
+		n += int(h & 1)
+		h >>= 1
+	}
+	return n
+}
+
+// vgc_many_fast_note takes one unforced collection's reading into the history and sets the
+// state. World stopped (vgc_update_trigger). VGC_GCTRACE=1 prints the state's changes and each
+// new largest count from four up (mandelbrot 16000's row is read by that line).
+fn vgc_many_fast_note(live u64, acct int, expensive bool) {
+	vgc_many_fast_hist = vgc_many_fast_next(vgc_many_fast_hist, live, acct, expensive)
+	n := vgc_many_fast_count(vgc_many_fast_hist)
+	was := vgc_many_fast
+	now := vgc_many_fast_min > 0 && n >= vgc_many_fast_min
+	vgc_many_fast = now
+	if now && !was {
+		vgc_many_fast_entered++
+	}
+	newmax := n > vgc_many_fast_max
+	if newmax {
+		vgc_many_fast_max = n
+	}
+	if vgc_gctrace >= 1 && (now != was || (newmax && n >= 4)) {
+		C.vgc__ws(c'[gc ')
+		C.vgc__wdec(u64(vgc_heap.gc_cycle))
+		C.vgc__ws(c'] many-fast state=')
+		C.vgc__wdec(u64(int(now)))
+		C.vgc__ws(c' expensive=')
+		C.vgc__wdec(u64(n))
+		C.vgc__ws(c'of12 live=')
+		C.vgc__wdec(live)
+		C.vgc__ws(c' entered=')
+		C.vgc__wdec(vgc_many_fast_entered)
+		C.vgc__ws(c'\n')
+	}
+}
+
+// vgc_many_fast_probe answers (the state, how often it was entered, the largest count of
+// expensive readings among twelve) since the start.
+pub fn vgc_many_fast_probe() (bool, u64, int) {
+	return vgc_many_fast, vgc_many_fast_entered, vgc_many_fast_max
+}
+
+// vgc_many_fast_selftest checks vgc_many_fast_next / vgc_many_fast_count
+// (bench/parallel-alloc/vgc_many_fast_state_test.v): 0 = ok, else the number of the first
+// failed case.
+pub fn vgc_many_fast_selftest() u32 {
+	// sql-roundtrips stalled: 28 workers, none counted, every reading expensive: eight at the
+	// eighth stop, not before
+	mut h := u32(0)
+	for i in 0 .. 8 {
+		if vgc_many_fast_count(h) >= 8 {
+			return 1
+		}
+		h = vgc_many_fast_next(h, 30, 0, true)
+		_ = i
+	}
+	if vgc_many_fast_count(h) != 8 {
+		return 2
+	}
+	// one reading under the line among them does not restart the count
+	h = 0
+	for i in 0 .. 9 {
+		h = vgc_many_fast_next(h, 30, 0, i != 4)
+	}
+	if vgc_many_fast_count(h) != 8 {
+		return 3
+	}
+	// mandelbrot: three expensive readings at a map's start, six cheap ones, map after map:
+	// never over four among twelve
+	h = 0
+	for i in 0 .. 90 {
+		h = vgc_many_fast_next(h, 30, 0, i % 9 < 3)
+		if vgc_many_fast_count(h) > 4 {
+			return 4
+		}
+	}
+	// stops that counted the workers leave the history as it was; cheap uncounted ones age it
+	h = u32(0xfff)
+	h = vgc_many_fast_next(h, 30, 28, false)
+	if vgc_many_fast_count(h) != 12 {
+		return 5
+	}
+	for _ in 0 .. 5 {
+		h = vgc_many_fast_next(h, 30, 1, false)
+	}
+	if vgc_many_fast_count(h) != 7 {
+		return 6
+	}
+	// fewer than eight live mutators: no history
+	if vgc_many_fast_next(u32(0xfff), 7, 0, true) != 0 {
+		return 7
+	}
+	// twelve readings at most
+	h = 0
+	for _ in 0 .. 40 {
+		h = vgc_many_fast_next(h, 8, 0, true)
+	}
+	if vgc_many_fast_count(h) != 12 {
+		return 8
+	}
+	return 0
+}
+
 // vgc_one_lift_many_selftest checks vgc_one_lift_applies
 // (bench/parallel-alloc/vgc_one_lift_many_threads_test.v): 0 = ok, else the number of the first
 // failed case.
@@ -9947,14 +10073,19 @@ fn vgc_update_trigger() {
 		// program asked for a collection, and a lift carried over from the cycles before
 		// it would leave the same 4 MB over the heap it just emptied.
 		// cx-examples#249: many slow threads are not one allocating thread (vgc_one_lift_applies)
-		lift_one := vgc_one_lift_applies(u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads)),
-			vgc_acct_threads)
+		// cx-core-code#396: the lift reads its own reading of the cycle (vgc_one_lift_reading)
+		lift_k := if vgc_one_lifted { vgc_one_lift_k(marked) } else { u64(1) }
+		lexp, lcheap := vgc_one_lift_reading(cost, interval, vgc_one_lifted, lift_k, blocked)
+		lift_live := u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads))
+		// https://github.com/cx-home/v/issues/136: many fast threads (vgc_many_fast_min doc,
+		// vgc_d_vgc.c.v) — the same reading, so a lifted pacer is judged as the quarter would read
+		if !vgc_own_forced && vgc_heap.gc_cycle > 0 {
+			vgc_many_fast_note(lift_live, vgc_acct_threads, lexp)
+		}
+		lift_one := vgc_many_fast || vgc_one_lift_applies(lift_live, vgc_acct_threads)
 		if vgc_own_forced {
 			vgc_one_lift_runs, vgc_one_lifted = 0, false
 		} else {
-			// cx-core-code#396: the lift reads its own reading of the cycle (vgc_one_lift_reading)
-			lift_k := if vgc_one_lifted { vgc_one_lift_k(marked) } else { u64(1) }
-			lexp, lcheap := vgc_one_lift_reading(cost, interval, vgc_one_lifted, lift_k, blocked)
 			vgc_one_lift_runs, vgc_one_lifted = vgc_one_lift_next(vgc_one_lift_runs,
 				vgc_one_lifted, one && vgc_one_thread_small(marked) && vgc_one_thread_lift
 				&& vgc_headroom_adaptive_floor && cpu_read && lift_one, lexp, lcheap)
