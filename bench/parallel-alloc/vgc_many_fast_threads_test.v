@@ -7,22 +7,24 @@
 // allocated 64 KB between two stops. At 256 KB of headroom 28 threads get ~9 KB each between two
 // stops, so none is counted, the headroom cannot rise and every allocation takes one lock:
 // cx sql-roundtrips at 28 workers ran 2,667-2,714 collections, every one at 256 KB, 2.9 s where
-// a run that escaped took 0.17 s (26 of 88 runs, pbm1 18 cores). The count is now also taken by
-// rate over a window of short intervals (vgc_acct_take).
+// a run that escaped took 0.17 s (26 of 88 runs, pbm1 18 cores). The collector now reads such
+// threads by the objects they carve from the shared spans a millisecond, or by expensive
+// collections in a row (the many-fast state, vgc_many_fast_min doc), and then allows the lift
+// and gives the threads their own spans.
 //
 // many_fast/fast.v runs the shape. Graded from its VGC_GCTRACE=1 lines after the workers start:
 //   - at most 24 collections at the 256 KB headroom (the head: 500 or more);
 //   - the 28 threads' CPU cycles per allocation at most 2.1x one thread's (THREADS=1, the same
 //     fixture; 28 cpus or more).
 // Built without -prod, so it runs where a -prod test build is not allowed.
-// VGC_ACCT_WINDOW_MS=0 is the head: the same run reads the stall again.
+// VGC_MANY_FAST_MIN=0 is the head: the same run reads the stall again.
 module main
 
 import os
 import runtime
 
 const threads = 28
-const allocs = 250000
+const allocs = 1000000
 
 fn build() string {
 	src := os.join_path(@DIR, 'many_fast', 'fast.v')
@@ -101,8 +103,10 @@ fn test_many_fast_threads_leave_the_one_thread_headroom() {
 	}
 }
 
-fn test_the_switch_restores_the_count_between_two_stops() {
-	// the head's rule under the switch: the stall is the control that the first test reads it
+fn test_the_switch_restores_the_head() {
+	// the head's rule under the switch: the stall is the control that the first test reads it.
+	// The head stalls in most runs, not in every one (dev2, 28 cores: 9 of 12), so the worst
+	// of three is read
 	if runtime.nr_cpus() < 8 {
 		return
 	}
@@ -110,6 +114,12 @@ fn test_the_switch_restores_the_count_between_two_stops() {
 	defer {
 		os.rm(exe) or {}
 	}
-	_, low, _ := run(exe, 'VGC_ACCT_WINDOW_MS=0', threads)
-	assert low >= 100, 'with VGC_ACCT_WINDOW_MS=0 the run was expected at the 256 KB headroom (the head): ${low} collections there'
+	mut low := 0
+	for _ in 0 .. 3 {
+		_, l, _ := run(exe, 'VGC_MANY_FAST_MIN=0', threads)
+		if l > low {
+			low = l
+		}
+	}
+	assert low >= 100, 'with VGC_MANY_FAST_MIN=0 the run was expected at the 256 KB headroom (the head): ${low} collections there'
 }
