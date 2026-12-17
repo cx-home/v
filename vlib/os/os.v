@@ -28,6 +28,9 @@ pub struct Result {
 pub:
 	exit_code int
 	output    string
+	// signal is the number of the signal that stopped the command, or 0 when
+	// it exited (cx-home/v#135); exit_code then holds the same number.
+	signal int
 	// stderr string // TODO
 }
 

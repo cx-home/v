@@ -359,10 +359,11 @@ pub fn execute(cmd string) Result {
 			output:    soutput
 		}
 	}
-	exit_code, _ := posix_wait4_to_exit_status(status)
+	exit_code, is_signaled := posix_wait4_to_exit_status(status)
 	return Result{
 		exit_code: exit_code
 		output:    soutput
+		signal:    if is_signaled { exit_code } else { 0 }
 	}
 }
 

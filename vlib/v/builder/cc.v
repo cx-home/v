@@ -2713,7 +2713,14 @@ fn (mut v Builder) build_thirdparty_obj_file(mod string, path string, moduleflag
 		// for example thirdparty\tcc\lib\openlibm.o
 		// the best we can do for them is just copy them,
 		// and hope that they work with any compiler...
-		os.cp(obj_path, opath) or { panic(err) }
+		// Copy under a name of this process, then rename: another V process
+		// may be reading or writing the same shared cache entry (cx-home/v#135).
+		opath_tmp := thirdparty_obj_tmp_path(opath)
+		os.cp(obj_path, opath_tmp) or { panic(err) }
+		os.rename(opath_tmp, opath) or {
+			os.rm(opath_tmp) or {}
+			panic(err)
+		}
 		return
 	}
 	if source_kind == .unknown {
@@ -2754,13 +2761,18 @@ fn (mut v Builder) build_thirdparty_obj_file(mod string, path string, moduleflag
 	current_folder := os.getwd()
 	os.chdir(v.pref.vroot) or {}
 
+	// The compiler writes to a name of this process, renamed into the shared
+	// cache only after it succeeds: several V processes with the same options
+	// compile the same object at the same time, and none of them may see (or
+	// link) another one's half-written file (cx-home/v#135).
+	opath_tmp := thirdparty_obj_tmp_path(opath)
 	cc_options := if source_kind == .asm {
-		'-o ${v.tcc_quoted_path(opath)} -c ${v.tcc_quoted_path(source_file)}'
+		'-o ${v.tcc_quoted_path(opath_tmp)} -c ${v.tcc_quoted_path(source_file)}'
 	} else {
 		mut all_options := []string{cap: 4}
 		all_options << v.pref.third_party_option
 		all_options << moduleflags.c_options_before_target()
-		all_options << '-o ${v.tcc_quoted_path(opath)}'
+		all_options << '-o ${v.tcc_quoted_path(opath_tmp)}'
 		all_options << '-c ${v.tcc_quoted_path(source_file)}'
 		cpp_file := source_kind == .cpp
 		v.thirdparty_object_args(v.ccoptions, all_options, cpp_file).map(v.tcc_windows_path_arg(it)).join(' ')
@@ -2780,7 +2792,9 @@ fn (mut v Builder) build_thirdparty_obj_file(mod string, path string, moduleflag
 	}
 	res := os.execute(cmd)
 	os.chdir(current_folder) or {}
-	if res.exit_code != 0 {
+	if res.exit_code != 0 || res.signal != 0 {
+		os.rm(opath_tmp) or {}
+		reason := thirdparty_compile_failure_reason(res)
 		eprintln('> Failed build_thirdparty_obj_file cmd')
 		eprintln('>           mod: ${mod}')
 		eprintln('>          path: ${path}')
@@ -2788,7 +2802,17 @@ fn (mut v Builder) build_thirdparty_obj_file(mod string, path string, moduleflag
 		eprintln('> wd before cmd: ${current_folder}')
 		eprintln('> getwd for cmd: ${v.pref.vroot}')
 		eprintln('>           cmd: ${cmd}')
-		verror(res.output)
+		eprintln('>        status: ${reason}')
+		if res.output.trim_space() == '' {
+			verror('${reason} and wrote no output')
+		} else {
+			verror('${res.output.trim_right('\r\n')}\n${reason}')
+		}
+		return
+	}
+	os.rename(opath_tmp, opath) or {
+		os.rm(opath_tmp) or {}
+		verror('build_thirdparty_obj_file: cannot move ${os.quoted_path(opath_tmp)} to ${os.quoted_path(opath)}: ${err}')
 		return
 	}
 	v.pref.cache_manager.mod_save(mod, '.thirdparty.description.txt', obj_path,
@@ -2802,6 +2826,33 @@ fn (mut v Builder) build_thirdparty_obj_file(mod string, path string, moduleflag
 		}
 		println('>>> build_thirdparty_obj_files done')
 	}
+}
+
+// thirdparty_obj_tmp_path is where this process compiles a third-party object
+// before it renames it into the shared cache path `opath` (cx-home/v#135).
+fn thirdparty_obj_tmp_path(opath string) string {
+	return '${opath}.${os.getpid()}.tmp.o'
+}
+
+// thirdparty_compile_failure_reason says how a third-party compile failed:
+// the signal that stopped the compiler, or its exit status (cx-home/v#135).
+fn thirdparty_compile_failure_reason(res os.Result) string {
+	if res.signal != 0 {
+		name := match res.signal {
+			1 { ' (SIGHUP)' }
+			2 { ' (SIGINT)' }
+			6 { ' (SIGABRT)' }
+			9 { ' (SIGKILL)' }
+			11 { ' (SIGSEGV)' }
+			15 { ' (SIGTERM)' }
+			else { '' }
+		}
+		return 'the C compiler was killed by signal ${res.signal}${name}'
+	}
+	if res.exit_code == -1 {
+		return 'the C compiler could not be started or waited for (status -1)'
+	}
+	return 'the C compiler exited with status ${res.exit_code}'
 }
 
 fn missing_compiler_info() string {
