@@ -132,6 +132,11 @@ fn test_a_promotion_reads_again_only_what_it_promoted() {
 		eprintln('no instruction counter on this platform: the mark bound is not read')
 		return
 	}
+	if os.getenv('VFLAGS').contains('vgc_cm_verify') {
+		// the suite under the verifier: the program's mark carries the re-mark
+		eprintln('a -d vgc_cm_verify build: the mark bound is not read')
+		return
+	}
 	assert med < 1_000_000, 'a settled cycle marks ${med} instructions (bar 1 M)'
 }
 
