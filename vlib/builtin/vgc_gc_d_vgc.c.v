@@ -5608,7 +5608,8 @@ fn vgc_scan_data_range(lo usize, hi usize, worker int) {
 		usize(voidptr(&vgc_mtr_w[0])), usize(voidptr(&vgc_mtr_rs[0])),
 		usize(voidptr(&vgc_mtr_ptr[0])), usize(voidptr(&vgc_mtr_defer[0])),
 		usize(voidptr(&vgc_cmv_watch_lo)), usize(voidptr(&vgc_cmv_watch_hi)),
-		usize(voidptr(&vgc_perm_len)), usize(voidptr(&vgc_wb_len))]!
+		usize(voidptr(&vgc_perm_len)), usize(voidptr(&vgc_wb_len)),
+		usize(voidptr(&vgc_mtr_promo[0]))]!
 	// cx-home/cx-core-code#278: the perm-bits slab's cursor and end (vgc_perm_bits_alloc)
 	// are addresses of the collector's own vgc_os_alloc'd chunk, never references
 	// into the heap — and the end is also the address of whatever the arena
@@ -5630,6 +5631,9 @@ fn vgc_scan_data_range(lo usize, hi usize, worker int) {
 	// verifier's watch, hold a missed span's bounds — the base is its first
 	// object's address, which they rooted in every later cycle
 	// (vgc_meter_word_selftest).
+	// https://github.com/cx-home/v/issues/134 V2: vgc_mtr_promo, the promotion
+	// scan's count and byte tally, is vgc_mtr_defer's kind (zeroed only by the
+	// VGC_GCTRACE=2 line, added to between a cycle's root scan and the verifier's).
 	// https://github.com/cx-home/v/issues/132 (the third cause): vgc_perm_len,
 	// the permanent range's length hi - lo, and vgc_wb_len, the gate's copy of
 	// it. With permanent spans in a low arena and in the high ones the length
@@ -5647,7 +5651,7 @@ fn vgc_scan_data_range(lo usize, hi usize, worker int) {
 		usize(sizeof(vgc_large_seen_bits)), usize(vgc_own_cap) * w, usize(vgc_own_slots) * 8,
 		usize(sizeof(vgc_rescan_sum)), usize(sizeof(vgc_mark_objs)), usize(sizeof(vgc_mtr_w)),
 		usize(sizeof(vgc_mtr_rs)), usize(sizeof(vgc_mtr_ptr)), usize(sizeof(vgc_mtr_defer)), w,
-		w, w, w]!
+		w, w, w, usize(sizeof(vgc_mtr_promo))]!
 	mut cur := lo
 	for cur < hi {
 		// the excluded range that starts first among those ending past cur
