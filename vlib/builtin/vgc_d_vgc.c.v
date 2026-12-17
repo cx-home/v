@@ -1552,14 +1552,14 @@ __global vgc_one_lift_many = false
 //     1 of 4,021 collections; the stalled runs 3,031-3,477 (median), 2,000 or more at 97-99 %
 //     of their collections (sql-roundtrips and the test's fixture alike). The lock's waits do
 //     not tell them apart (9 % of mandelbrot's carves, 11-14 % of the stalled runs');
-//   - expensive collections in a row (the lift's reading, vgc_one_lift_reading): mandelbrot 4
+//   - expensive collections in a row (the lift's reading, vgc_one_lift_reading): mandelbrot 5
 //     at most (a map's start; 7 among any twelve), stalled sql-roundtrips 600 and more; the
 //     fixture's stall on 28 cores reads none (the lock stretches the interval: 0.23 ms of cost
 //     against 4 ms), so this reading alone does not find it.
 // The state: at the unforced collections with eight or more live mutators and at most one
 // counted, vgc_many_fast_min (4) of the last twelve read vgc_many_fast_rate_ms (2,000) shared
 // objects a millisecond or more (and vgc_many_fast_least, 1,024, at least), or vgc_many_fast_run
-// (8) in a row read expensive. In it the one-thread lift applies (vgc_update_trigger) and no
+// (12: three times mandelbrot's longest, 5 at load 35-44 on the fix) in a row read expensive. In it the one-thread lift applies (vgc_update_trigger) and no
 // class is held on its shared span (vgc_cold_alloc); it ends after vgc_many_fast_quiet (4) cheap
 // collections in a row, or with fewer than eight live. The slow-thread flush stays: the pacer
 // keeps seeing every thread's bytes. The count of allocating threads is not touched.
@@ -1568,7 +1568,7 @@ __global vgc_one_lift_many = false
 __global vgc_many_fast_min = int(4)
 __global vgc_many_fast_rate_ms = u64(2000)
 __global vgc_many_fast_least = u64(1024)
-__global vgc_many_fast_run = int(8)
+__global vgc_many_fast_run = int(12)
 __global vgc_many_fast_quiet = int(4)
 __global vgc_many_fast_hist = u32(0)
 __global vgc_many_fast_exp_run = int(0)
