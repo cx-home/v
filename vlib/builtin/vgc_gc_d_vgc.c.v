@@ -612,6 +612,7 @@ fn vgc_gc_start() {
 			two := vgc_acct_two(stop_bytes, vgc_cache(ci).prev_bytes)
 			vgc_cache(ci).stop_bytes = two
 			vgc_cache(ci).prev_bytes = stop_bytes
+			vgc_cache(ci).win_bytes += stop_bytes // https://github.com/cx-home/v/issues/136
 			if stop_bytes >= vgc_acct_flush_min && vgc_acct_share(two, stop_top, vgc_acct_share_div) {
 				acct_threads++
 				fast_idx = ci
@@ -629,9 +630,7 @@ fn vgc_gc_start() {
 	}
 	vgc_acct_unseen = unseen
 	vgc_acct_unseen_max = unseen_max
-	vgc_acct_fast_idx = if acct_threads == 1 { fast_idx } else { -1 }
-	vgc_acct_threads_prev = vgc_acct_threads
-	vgc_acct_threads = acct_threads
+	vgc_acct_take(acct_threads, fast_idx, vgc_acct_interval_ns(false))
 	C.vgc_atomic_store_u64(&vgc_heap.heap_live, marked)
 
 	// === Phase 4: Sweep ===
@@ -4410,6 +4409,7 @@ fn vgc_gc_start_concurrent() {
 			two := vgc_acct_two(stop_bytes, vgc_cache(ci).prev_bytes)
 			vgc_cache(ci).stop_bytes = two
 			vgc_cache(ci).prev_bytes = stop_bytes
+			vgc_cache(ci).win_bytes += stop_bytes // https://github.com/cx-home/v/issues/136
 			if stop_bytes >= vgc_acct_flush_min && vgc_acct_share(two, stop_top, vgc_acct_share_div) {
 				acct_threads++
 				fast_idx = ci
@@ -4427,9 +4427,7 @@ fn vgc_gc_start_concurrent() {
 	}
 	vgc_acct_unseen = unseen
 	vgc_acct_unseen_max = unseen_max
-	vgc_acct_fast_idx = if acct_threads == 1 { fast_idx } else { -1 }
-	vgc_acct_threads_prev = vgc_acct_threads
-	vgc_acct_threads = acct_threads
+	vgc_acct_take(acct_threads, fast_idx, vgc_acct_interval_ns(true))
 	C.vgc_atomic_store_u64(&vgc_heap.heap_live, marked)
 
 	// Sweep, stopped: no span is freed during the middle, so this is the STW
@@ -8966,6 +8964,115 @@ fn vgc_acct_two(cur u64, prev u64) u64 {
 		return 0
 	}
 	return cur + prev
+}
+
+// vgc_acct_interval_ns: the mutator time the stop being folded ended (https://github.com/cx-home/v/issues/136).
+// A stopped cycle: from the last cycle's end to this one's start. A concurrent cycle (`cm`): to
+// now, since the mutators ran through its middle. 0 where a clock was not read.
+fn vgc_acct_interval_ns(cm bool) u64 {
+	if vgc_gc_last_end == 0 {
+		return 0
+	}
+	t := if cm { C.vgc_now_ns() } else { vgc_gc_t0 }
+	return if t > vgc_gc_last_end { t - vgc_gc_last_end } else { 0 }
+}
+
+// vgc_acct_window_fast answers whether `bytes` over `ns` of mutator time is an allocating thread's
+// rate: 64 KB (vgc_acct_flush_min) an interval of `window` ns or more, and `floor` bytes at least.
+@[inline]
+fn vgc_acct_window_fast(bytes u64, ns u64, window u64, floor u64) bool {
+	if bytes < floor || window == 0 {
+		return false
+	}
+	// bytes / ns >= flush_min / window, in KB and microseconds (no overflow in any window)
+	return (bytes / 1024) * (window / 1000) >= (vgc_acct_flush_min / 1024) * (ns / 1000)
+}
+
+// vgc_acct_take sets the count of allocating threads at a stop (https://github.com/cx-home/v/issues/136;
+// vgc_acct_window_ns doc, vgc_d_vgc.c.v). `count` / `fast` are the interval's own count and its
+// one counted slot, as the fold read them; `interval` is the mutator time the stop ended.
+// World stopped; the fold has added each thread's bytes to its win_bytes.
+fn vgc_acct_take(count int, fast int, interval u64) {
+	if vgc_acct_window_ns == 0 || interval == 0 || interval >= vgc_acct_window_ns {
+		// the interval's own count, as before; an open window is dropped
+		for ci in 0 .. vgc_heap.ncaches {
+			unsafe {
+				vgc_cache(ci).win_bytes = 0
+			}
+		}
+		vgc_acct_win_stops = 0
+		vgc_acct_win_ns = 0
+		vgc_acct_fast_idx = if count == 1 { fast } else { -1 }
+		vgc_acct_threads_prev = vgc_acct_threads
+		vgc_acct_threads = count
+		return
+	}
+	vgc_acct_win_stops++
+	vgc_acct_win_ns += interval
+	if vgc_acct_win_stops < vgc_acct_window_stops {
+		// the last count stands
+		return
+	}
+	mut top := u64(0)
+	for ci in 0 .. vgc_heap.ncaches {
+		b := unsafe { vgc_cache(ci).win_bytes }
+		if b > top {
+			top = b
+		}
+	}
+	mut n := 0
+	mut idx := -1
+	for ci in 0 .. vgc_heap.ncaches {
+		unsafe {
+			b := vgc_cache(ci).win_bytes
+			if vgc_acct_window_fast(b, vgc_acct_win_ns, vgc_acct_window_ns, vgc_acct_window_min)
+				&& vgc_acct_share(b, top, vgc_acct_share_div) {
+				n++
+				idx = ci
+			}
+			vgc_cache(ci).win_bytes = 0
+		}
+	}
+	vgc_acct_win_stops = 0
+	vgc_acct_win_ns = 0
+	vgc_acct_win_takes++
+	vgc_acct_fast_idx = if n == 1 { idx } else { -1 }
+	vgc_acct_threads_prev = vgc_acct_threads
+	vgc_acct_threads = n
+}
+
+// vgc_acct_window_probe answers the takes on a window since the start and the last two counts.
+pub fn vgc_acct_window_probe() (u64, int, int) {
+	return vgc_acct_win_takes, vgc_acct_threads, vgc_acct_threads_prev
+}
+
+// vgc_acct_window_selftest checks vgc_acct_window_fast
+// (bench/parallel-alloc/vgc_many_fast_threads_test.v): 0 = ok, else the first failed case.
+pub fn vgc_acct_window_selftest() u32 {
+	kb := u64(1024)
+	ms := u64(1000 * 1000)
+	// sql-roundtrips at 28 workers: 72 KB a thread over eight stops, ~1 ms of mutator time
+	if !vgc_acct_window_fast(72 * kb, 1 * ms, 8 * ms, 16 * kb) {
+		return 1
+	}
+	// 56 workers: 36 KB a thread over the same stops
+	if !vgc_acct_window_fast(36 * kb, 1 * ms, 8 * ms, 16 * kb) {
+		return 2
+	}
+	// a mandelbrot worker's steady rate, under 64 KB over 32 ms, is not an allocating thread's
+	if vgc_acct_window_fast(60 * kb, 32 * ms, 8 * ms, 16 * kb) {
+		return 3
+	}
+	// the boundary agrees with the interval's rule: 64 KB over 8 ms counts, 63 KB does not
+	if !vgc_acct_window_fast(64 * kb, 8 * ms, 8 * ms, 16 * kb)
+		|| vgc_acct_window_fast(63 * kb, 8 * ms, 8 * ms, 16 * kb) {
+		return 4
+	}
+	// a few bytes over forced collections in a row: under the floor
+	if vgc_acct_window_fast(8 * kb, 10 * 1000, 8 * ms, 16 * kb) {
+		return 5
+	}
+	return 0
 }
 
 // vgc_acct_stop_max: the most bytes one thread allocated over the last two intervals

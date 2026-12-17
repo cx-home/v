@@ -101,6 +101,11 @@ fn test_many_fast_threads_leave_the_one_thread_headroom() {
 	}
 }
 
+fn test_the_window_rate_rule() {
+	rc := vgc_acct_window_selftest()
+	assert rc == 0, 'vgc_acct_window_selftest check ${rc}'
+}
+
 fn test_the_switch_restores_the_count_between_two_stops() {
 	// the head's rule under the switch: the stall is the control that the first test reads it
 	if runtime.nr_cpus() < 8 {

@@ -512,6 +512,9 @@ mut:
 	// https://github.com/cx-home/v/issues/123: this thread's bytes in the interval before the last
 	// stop's (the fold shifts them), so a short interval reads beside the one before it
 	prev_bytes u64
+	// https://github.com/cx-home/v/issues/136: this thread's bytes over the open window of short
+	// intervals (vgc_acct_take; the stop's fold adds, a take or a long interval zeroes)
+	win_bytes u64
 	// cx-home/v#77: a thread registered after a stop that left the one-thread
 	// 1 MB flush in force flushes at the cycle's scaled flush instead
 	// (vgc_acct_flush_late) until the next stop.
@@ -3862,6 +3865,8 @@ pub fn vgc_init() {
 	vgc_owner_stash_on = vgc_env_pct(c'VGC_OWNER_STASH', vgc_owner_stash_on)
 	// cx-examples#249: VGC_ACCT_FLUSH_SLOW=0 keeps the 1 MB flush for threads no stop counted
 	vgc_acct_flush_slow = vgc_env_pct(c'VGC_ACCT_FLUSH_SLOW', vgc_acct_flush_slow)
+	// https://github.com/cx-home/v/issues/136: VGC_ACCT_WINDOW_MS=0 counts between two stops, as before
+	vgc_acct_window_ns = vgc_env_pct(c'VGC_ACCT_WINDOW_MS', vgc_acct_window_ns / 1000000) * 1000000
 	// https://github.com/cx-home/v/issues/125 V9: VGC_ACCT_LARGE_PUB=0 leaves the step alone
 	vgc_acct_large_pub = vgc_env_pct(c'VGC_ACCT_LARGE_PUB', vgc_acct_large_pub)
 	// cx-examples#249: VGC_LARGE_FREE_POOL=0 leaves a freed large object's span to the sweep
@@ -4462,6 +4467,7 @@ fn vgc_register_thread_opt(wait bool) bool {
 		vgc_cache(idx).alloc_delta = 0
 		vgc_cache(idx).alloc_flushed = 0
 		vgc_cache(idx).gen_bytes = 0
+		vgc_cache(idx).win_bytes = 0
 		// cx-home/v#77: born after a one-thread stop, this thread flushes at the
 		// scaled flush, so n late threads hold at most n of it unseen, not n MB
 		vgc_cache(idx).flush_at = if vgc_acct_flush_late < vgc_acct_flush_cur {
@@ -4681,6 +4687,7 @@ fn vgc_thread_exit_cb(idx int) {
 		vgc_cache(idx).live_delta = 0
 		vgc_cache(idx).alloc_delta = 0
 		vgc_cache(idx).gen_bytes = 0
+		vgc_cache(idx).win_bytes = 0
 		vgc_cache(idx).registered = false
 		vgc_cache(idx).stack_lo = 0
 		vgc_cache(idx).stack_hi = 0
@@ -9150,7 +9157,7 @@ fn vgc_cold_alloc(cache_idx int, span_class int) (voidptr, &VGC_Span) {
 	}
 	mut c := unsafe { vgc_cache(cache_idx) }
 	live := C.vgc_atomic_load_u32(&vgc_heap.live_threads)
-	if vgc_cold_shared(live, vgc_acct_threads, vgc_acct_threads_prev, c.gen_bytes + c.alloc_delta) {
+	if vgc_cold_shared(live, vgc_acct_threads, vgc_acct_threads_prev, c.win_bytes + c.gen_bytes + c.alloc_delta) {
 		// https://github.com/cx-home/cx-examples/issues/249: every class on its shared span. A
 		// slot span with room serves first (vgc_cache_span_ready); a full one is dropped
 		// as vgc_cache_get_span drops it (B18: the sweep puts it back in circulation) and
@@ -9582,6 +9589,29 @@ __global vgc_acct_flush_late = u64(1048576)
 // cx-examples#249: many slow threads flush at budget / (2 x live) (vgc_acct_flush_slow_for);
 // VGC_ACCT_FLUSH_SLOW=0 = the head
 __global vgc_acct_flush_slow = u64(1)
+// https://github.com/cx-home/v/issues/136: the count of allocating threads (vgc_acct_threads) over short
+// intervals. A stop that ends a mutator interval under vgc_acct_window_ns (8 ms) adds each thread's
+// bytes to its window (win_bytes); after vgc_acct_window_stops such stops in a row the count is
+// taken on the windows by rate — a thread counts when its bytes over the window's mutator time
+// are 64 KB an 8 ms interval or more (and vgc_acct_window_min at least, and a tenth of the largest
+// thread's, as the interval's rule) — and between two takes the last count stands. An interval of
+// 8 ms or more is counted as before and drops an open window.
+// The three rules of cx-examples#249 read the count between two stops (64 KB a thread): 28 [par]
+// workers at the one-thread 256 KB headroom publish every 4 KB (vgc_acct_flush_slow_for), a stop
+// comes at ~9 KB a thread, nobody is counted, the headroom cannot rise (vgc_one_lift_applies) and
+// every class stays on its shared span (vgc_cold_shared): cx sql-roundtrips at 28 workers ran
+// 2,667-2,714 collections, all at 256 KB, 2.9 s for 0.17 s, in 26 of 88 runs (pbm1). The rules
+// are for slow threads (mandelbrot's workers: under 64 KB over ~32 ms); bytes between two stops
+// cannot tell a slow thread from a fast one once the stops are 1 ms apart.
+// VGC_ACCT_WINDOW_MS=0: the count between two stops, as before.
+__global vgc_acct_window_ns = u64(8) * 1000 * 1000
+__global vgc_acct_window_stops = u64(8)
+__global vgc_acct_window_min = u64(16) * 1024
+// the open window: its stops and the mutator time they ended
+__global vgc_acct_win_stops = u64(0)
+__global vgc_acct_win_ns = u64(0)
+// takes on a window since the start (vgc_acct_window_probe)
+__global vgc_acct_win_takes = u64(0)
 __global vgc_acct_flush_slow_threads = u64(8)
 __global vgc_acct_flush_slow_min = u64(4096)
 // https://github.com/cx-home/v/issues/125 V9: publish before a large allocation (vgc_acct_large)
