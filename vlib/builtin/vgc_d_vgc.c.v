@@ -2727,7 +2727,10 @@ __global vgc_pborn_spans = &&VGC_Span(unsafe { nil })
 __global vgc_pborn_bufs = &&u8(unsafe { nil })
 __global vgc_pborn_n = u64(0)
 __global vgc_pborn_cap = u64(0)
-// the extent of the born spans the permanent range does not cover yet
+// the extent of every born span (only widened: a stop that read it while a
+// mutator was frozen half-way through a widening reads the rest at the next
+// one, and the frozen mutator holds vgc_pborn_lock, so no hold drops at that
+// stop)
 __global vgc_pborn_lo = usize(0)
 __global vgc_pborn_hi = usize(0)
 __global vgc_pborn_bytes = u64(0)
@@ -2736,6 +2739,8 @@ __global vgc_pborn_objs = u64(0)
 __global vgc_pborn_held = u64(0)
 __global vgc_pborn_dropped = u64(0)
 __global vgc_pborn_routes = u32(0)
+// a born span was made since the last stop (its pages join the range's bitmap)
+__global vgc_pborn_spans_new = false
 // the buffers: perm_bits (136) + young_bits (136) + the verifier's shadow
 // word (8, vgc_cmv_shadow_of) + hold bits (136) + named bits (136), bump-
 // carved from the mutators' own slab (vgc_perm_bits_alloc's is the collector's)
@@ -2886,6 +2891,7 @@ fn vgc_pborn_span(span_class int) &VGC_Span {
 	if hi > vgc_pborn_hi {
 		vgc_pborn_hi = hi
 	}
+	vgc_pborn_spans_new = true
 	if vgc_perm_on == 0 {
 		vgc_perm_on = 1
 	}
@@ -2911,7 +2917,11 @@ fn vgc_pborn_alloc(n usize, noscan bool, zero_fill bool) voidptr {
 		vgc_ensure_registered()
 		cache_idx := C.vgc_get_cache_idx()
 		span_class := int(class_idx) * 2 + if noscan { 1 } else { 0 }
-		vgc_maybe_gc()
+		// the pacer's check where the ordinary path makes it: at a span's refill
+		cur := vgc_pborn_cur[span_class]
+		if cur == unsafe { nil } || cur.alloc_count >= cur.nelems {
+			vgc_maybe_gc()
+		}
 		C.vgc_mutex_lock(&vgc_pborn_lock)
 		mut span := vgc_pborn_span(span_class)
 		if span == unsafe { nil } {
@@ -3013,10 +3023,12 @@ fn vgc_pborn_stop() {
 			if vgc_pborn_hi > hi {
 				hi = vgc_pborn_hi
 			}
-			// the page bitmap takes the new spans as well
-			vgc_perm_range_set(lo, hi)
-			vgc_pborn_lo = 0
-			vgc_pborn_hi = 0
+			// the page bitmap takes the new spans as well (a new span in the
+			// range: vgc_pborn_spans_new)
+			if lo != vgc_perm_lo || hi != vgc_perm_hi || vgc_pborn_spans_new {
+				vgc_pborn_spans_new = false
+				vgc_perm_range_set(lo, hi)
+			}
 		}
 		mut any_held := false
 		for i in 0 .. n {
