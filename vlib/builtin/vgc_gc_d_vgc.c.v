@@ -10082,6 +10082,50 @@ fn vgc_update_trigger() {
 		if !vgc_own_forced && vgc_heap.gc_cycle > 0 {
 			vgc_many_fast_note(lift_live, vgc_acct_threads, lexp)
 		}
+		mut cold_n := u64(0)
+		mut cold_w := u64(0)
+		for ci in 0 .. 136 {
+			unsafe {
+				cold_n += u64(vgc_heap.central[ci].cold_n)
+				cold_w += u64(vgc_heap.central[ci].cold_waits)
+				vgc_heap.central[ci].cold_n = 0
+				vgc_heap.central[ci].cold_waits = 0
+			}
+		}
+		if vgc_gctrace >= 1 && C.getenv(c'VGC_DBG136') != unsafe { nil } {
+			C.vgc__ws(c'[dbg136] cold=')
+			C.vgc__wdec(cold_n)
+			C.vgc__ws(c' waits=')
+			C.vgc__wdec(cold_w)
+			C.vgc__ws(c' hr=')
+			C.vgc__wdec(vgc_headroom / 1024)
+			C.vgc__ws(c'KB ')
+			C.vgc__ws(c'cost=')
+			C.vgc__wdec(cost / 1000)
+			C.vgc__ws(c'us pause=')
+			C.vgc__wdec(pause / 1000)
+			C.vgc__ws(c'us interval=')
+			C.vgc__wdec(interval / 1000)
+			C.vgc__ws(c'us mutcpu=')
+			C.vgc__wdec(mut_cpu / 1000)
+			C.vgc__ws(c'us blocked=')
+			C.vgc__wdec(u64(int(blocked)))
+			C.vgc__ws(c' over=')
+			C.vgc__wdec(u64(int(over)))
+			C.vgc__ws(c' lexp=')
+			C.vgc__wdec(u64(int(lexp)))
+			C.vgc__ws(c' one=')
+			C.vgc__wdec(u64(int(one)))
+			C.vgc__ws(c' acct=')
+			C.vgc__wdec(u64(vgc_acct_threads))
+			C.vgc__ws(c' live=')
+			C.vgc__wdec(lift_live)
+			C.vgc__ws(c' nblk=')
+			C.vgc__wdec(u64(nblk))
+			C.vgc__ws(c' forced=')
+			C.vgc__wdec(u64(int(vgc_own_forced)))
+			C.vgc__ws(c'\n')
+		}
 		lift_one := vgc_many_fast || vgc_one_lift_applies(lift_live, vgc_acct_threads)
 		if vgc_own_forced {
 			vgc_one_lift_runs, vgc_one_lifted = 0, false

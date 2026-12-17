@@ -763,6 +763,10 @@ mut:
 	shared &VGC_Span = unsafe { nil }
 	// 1 while one thread carves the next shared span outside `lock`.
 	cold_refill u32
+	// https://github.com/cx-home/v/issues/136: objects carved from the shared span since the last
+	// collection, and those of them whose carve found the lock with waiters (its word at 2)
+	cold_n     u32
+	cold_waits u32
 }
 
 // VGC_Arena tracks a chunk of memory obtained from the OS.
@@ -9241,6 +9245,12 @@ fn vgc_cold_alloc(cache_idx int, span_class int) (voidptr, &VGC_Span) {
 		C.vgc_yield()
 	}
 	ptr := unsafe { vgc_span_alloc_obj(mut span) }
+	unsafe {
+		vgc_heap.central[span_class].cold_n++
+		if central.lock == 2 {
+			vgc_heap.central[span_class].cold_waits++
+		}
+	}
 	C.vgc_mutex_unlock(&central.lock)
 	if ptr == unsafe { nil } {
 		return unsafe { nil }, unsafe { nil }
