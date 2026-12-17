@@ -1674,6 +1674,19 @@ fn vgc_rescan_walk(w int, n int) {
 				if span == unsafe { nil } || !span.in_use {
 					continue
 				}
+				$if vgc_cm_verify ? {
+					// https://github.com/cx-home/v/issues/134 (slice V1): a span that
+					// is not settled has no settled page (the verifier's walk reads
+					// every span, the quiet ones too)
+					if span.perm_settled == 0 {
+						for k in 0 .. usize(span.npages) {
+							if C.vgc_spage_in(span.base + k * vgc_page_size) != 0 {
+								C.vgc_say(0x1349, u64(span.base)) // a settled page of a span that is not settled
+								C.abort()
+							}
+						}
+					}
+				}
 				mut dirty := C.vgc_atomic_load_u32(&span.dirty) != 0
 					|| C.vgc_atomic_load_u32(&span.born) != 0
 				if span.perm != 0 && span.perm_bits != unsafe { nil } && !span.noscan {
@@ -2241,7 +2254,26 @@ fn vgc_scan_perm_obj(lo usize, hi usize, w int) bool {
 		}
 	}
 	_ = sh
-	for addr + sizeof(usize) <= hi {
+	// https://github.com/cx-home/v/issues/134 (slice V1): the arena range and
+	// the trace level, read once (this scan runs under a stop: no arena is
+	// carved while it runs, and a range read short only sends a word down the
+	// full path below)
+	alo := vgc_arena_lo
+	alen := vgc_arena_hi - alo
+	tr3 := vgc_gctrace >= 3
+	mut np := u64(0) // words into settled pages (counted at VGC_GCTRACE=3)
+	for {
+		$if !vgc_cm_verify ? {
+			// the words that need nothing, in one tight loop (the verifier
+			// build takes every word below — each goes into the shadow — and
+			// so does VGC_GCTRACE=3, which counts the permanent targets)
+			if !tr3 {
+				addr = C.vgc_perm_words_skip(addr, hi, alo, alen, vgc_closure_lo, vgc_closure_len)
+			}
+		}
+		if addr + sizeof(usize) > hi {
+			break
+		}
 		mut val := C.vgc_load_word(addr)
 		$if vgc_cm_verify ? {
 			if sh != unsafe { nil } {
@@ -2251,6 +2283,20 @@ fn vgc_scan_perm_obj(lo usize, hi usize, w int) bool {
 			}
 		}
 		addr += sizeof(usize)
+		// https://github.com/cx-home/v/issues/134 (slice V1): a word into a page
+		// of a settled permanent span is dropped here. Every allocated object
+		// of such a span is permanent (alloc_bits == perm_bits == mark_bits
+		// when vgc_perm_settle set the page's byte, and every event that could
+		// put a young object in the span clears the byte first:
+		// vgc_perm_unsettle), so the full path below would find a permanent
+		// object or a free slot and drop the word too — after a span lookup, a
+		// division and two bitmap reads (94 + 19 + 11 of the 130 instructions
+		// a pointer word cost). A closure's address is in no settled page, so
+		// the test may come before the closure's.
+		if val - alo < alen && C.vgc_spage_in(val) != 0 {
+			np++
+			continue
+		}
 		if val - vgc_closure_lo < vgc_closure_len {
 			// cx-home/v#105: a permanent object holding a closure holds its context
 			val = vgc_closure_ctx_of(val)
@@ -2269,7 +2315,7 @@ fn vgc_scan_perm_obj(lo usize, hi usize, w int) bool {
 		}
 		if sp.perm != 0 && sp.perm_bits != unsafe { nil }
 			&& C.vgc_bitmap_get(sp.perm_bits, idx) != 0 {
-			if vgc_gctrace >= 3 {
+			if tr3 {
 				vgc_mtr_ptr[w * 8]++ // cx-core-code#392 M0: re-scan, a permanent target
 			}
 			continue // a permanent object: black already
@@ -2283,6 +2329,9 @@ fn vgc_scan_perm_obj(lo usize, hi usize, w int) bool {
 			}
 		}
 		vgc_shade(val, w)
+	}
+	if tr3 && np != 0 {
+		vgc_mtr_ptr[w * 8] += np // cx-core-code#392 M0: re-scan, a permanent target
 	}
 	return young
 }
@@ -8555,16 +8604,66 @@ fn vgc_quiet_cards_drop() {
 // takes perm_settled from 1 to 0 clears the bit and the bytes).
 @[inline]
 fn vgc_perm_unsettle(span &VGC_Span) {
-	if span.perm_settled == 0 {
+	if span.perm_settled != 0 {
+		mut exp := u32(1)
+		if C.vgc_atomic_cas_u32(unsafe { &(&VGC_Span(span)).perm_settled }, &exp, 0) {
+			vgc_perm_quiet_drop(span)
+			C.vgc_atomic_fetch_and_u8(unsafe { &vgc_settled_bits[span.slot >> 3] },
+				~u8(1 << (span.slot & 7)))
+			C.vgc_atomic_sub_u64(&vgc_settled_bytes, u64(span.settled_n) * u64(span.elem_size))
+		}
+	}
+	// https://github.com/cx-home/v/issues/134 (slice V1): the span's settled
+	// pages, by EVERY caller and after the flag — not by the thread that won
+	// the flag alone, and whatever the flag read. A thread that reads the flag
+	// 0 may run before the winner has cleared the bytes (an explicit free on
+	// one thread, an acquisition on another); it clears them itself here. So
+	// whoever returns from this call leaves no byte of the span set, and only
+	// then stamps the span or changes a bit of it; and a span handed out
+	// (every acquisition calls this with the span's final base and pages)
+	// starts with none, whatever its pages held before.
+	vgc_spages_clear(span)
+}
+
+// vgc_spages_clear zeroes the settled-page bytes of the span's pages that
+// are set (plain byte stores: a byte is one page's; outside a stop every
+// writer writes 0, and vgc_perm_settle writes 1 under a stop only).
+@[inline]
+fn vgc_spages_clear(span &VGC_Span) {
+	$if vgc_spage_teeth ? {
+		// TEETH KNOB (testing only): the bytes stay set. vgc_perm_word_test's
+		// free-slot arm must then abort in the verifier build (0x1349).
 		return
 	}
-	mut exp := u32(1)
-	if C.vgc_atomic_cas_u32(unsafe { &(&VGC_Span(span)).perm_settled }, &exp, 0) {
-		vgc_perm_quiet_drop(span)
-		C.vgc_atomic_fetch_and_u8(unsafe { &vgc_settled_bits[span.slot >> 3] },
-			~u8(1 << (span.slot & 7)))
-		C.vgc_atomic_sub_u64(&vgc_settled_bytes, u64(span.settled_n) * u64(span.elem_size))
+	p0 := C.vgc_spage_ptr(span.base)
+	if span.npages <= 1 {
+		if p0 != unsafe { nil } && unsafe { *p0 } != 0 {
+			unsafe {
+				*p0 = 0
+			}
+		}
+		return
 	}
+	vgc_spages_clear_many(span)
+}
+
+@[noinline]
+fn vgc_spages_clear_many(span &VGC_Span) {
+	for k in 0 .. usize(span.npages) {
+		p := C.vgc_spage_ptr(span.base + k * vgc_page_size)
+		if p != unsafe { nil } && unsafe { *p } != 0 {
+			unsafe {
+				*p = 0
+			}
+		}
+	}
+}
+
+// vgc_perm_settled_page reports whether the page p lies in carries the
+// settled-page byte (https://github.com/cx-home/v/issues/134 slice V1; tests).
+pub fn vgc_perm_settled_page(p voidptr) bool {
+	b := C.vgc_spage_ptr(usize(p))
+	return b != unsafe { nil } && unsafe { *b } != 0
 }
 
 // vgc_perm_settle (the sweep, a span with nothing to free): a permanent span
@@ -8589,6 +8688,14 @@ fn vgc_perm_settle(span &VGC_Span, nbytes u32) {
 			sp.settled_cycle = u32(vgc_heap.gc_cycle)
 			C.vgc_atomic_add_u64(&vgc_settled_bytes, u64(sp.settled_n) * u64(span.elem_size))
 			C.vgc_atomic_fetch_or_u8(&vgc_settled_bits[span.slot >> 3], u8(1 << (span.slot & 7)))
+			// https://github.com/cx-home/v/issues/134 (slice V1): the span's
+			// pages are settled pages from here (under the stop; the flag last)
+			for k in 0 .. usize(span.npages) {
+				p := C.vgc_spage_ptr(span.base + k * vgc_page_size)
+				if p != nil {
+					*p = 1
+				}
+			}
 			C.vgc_atomic_store_u32(&sp.perm_settled, 1)
 		}
 	}
