@@ -65,7 +65,10 @@ fn test_a_paced_collection_is_due_when_it_starts() {
 	mut total := 0
 	mut cycles := 0
 	for _ in 0 .. 5 {
-		n, pace := run_fixture(exe, 'X=1')
+		// https://github.com/cx-home/v/issues/136: acct=0 reads 'nothing allocated since the last stop'
+		// only on the count between two stops (VGC_ACCT_WINDOW_MS=0); a window's count stands or is
+		// taken by rate over several stops
+		n, pace := run_fixture(exe, 'VGC_ACCT_WINDOW_MS=0')
 		total += n
 		cycles += pace
 	}

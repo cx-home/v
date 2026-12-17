@@ -194,7 +194,9 @@ fn test_eight_equal_threads_still_read_as_several() {
 	if os.getenv('VGC_PSH_CHILD') != '' {
 		return
 	}
-	lines := pace_lines(run_child('eight', '').all_after('EIGHT-START'))
+	// https://github.com/cx-home/v/issues/136: the share rule is read on the count between two stops
+	// (VGC_ACCT_WINDOW_MS=0); the window's count stands a window behind at the workers' start
+	lines := pace_lines(run_child('eight', 'VGC_ACCT_WINDOW_MS=0').all_after('EIGHT-START'))
 	mut n := 0
 	mut ok := 0
 	mut seen := []string{}

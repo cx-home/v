@@ -612,7 +612,8 @@ fn vgc_gc_start() {
 			two := vgc_acct_two(stop_bytes, vgc_cache(ci).prev_bytes)
 			vgc_cache(ci).stop_bytes = two
 			vgc_cache(ci).prev_bytes = stop_bytes
-			vgc_cache(ci).win_bytes += stop_bytes // https://github.com/cx-home/v/issues/136
+			// https://github.com/cx-home/v/issues/136: the window adds the interval's bytes
+			vgc_cache(ci).win_bytes = vgc_acct_win_add(vgc_cache(ci).win_bytes, stop_bytes)
 			if stop_bytes >= vgc_acct_flush_min && vgc_acct_share(two, stop_top, vgc_acct_share_div) {
 				acct_threads++
 				fast_idx = ci
@@ -4409,7 +4410,8 @@ fn vgc_gc_start_concurrent() {
 			two := vgc_acct_two(stop_bytes, vgc_cache(ci).prev_bytes)
 			vgc_cache(ci).stop_bytes = two
 			vgc_cache(ci).prev_bytes = stop_bytes
-			vgc_cache(ci).win_bytes += stop_bytes // https://github.com/cx-home/v/issues/136
+			// https://github.com/cx-home/v/issues/136: the window adds the interval's bytes
+			vgc_cache(ci).win_bytes = vgc_acct_win_add(vgc_cache(ci).win_bytes, stop_bytes)
 			if stop_bytes >= vgc_acct_flush_min && vgc_acct_share(two, stop_top, vgc_acct_share_div) {
 				acct_threads++
 				fast_idx = ci
@@ -8988,6 +8990,14 @@ fn vgc_acct_window_fast(bytes u64, ns u64, window u64, floor u64) bool {
 	return (bytes / 1024) * (window / 1000) >= (vgc_acct_flush_min / 1024) * (ns / 1000)
 }
 
+// vgc_acct_win_add adds a stop's bytes to a thread's window (a u32: 4 GB saturates; the rule reads
+// 16 KB to a few MB).
+@[inline]
+fn vgc_acct_win_add(w u32, b u64) u32 {
+	t := u64(w) + b
+	return if t > u64(0xffffffff) { u32(0xffffffff) } else { u32(t) }
+}
+
 // vgc_acct_take sets the count of allocating threads at a stop (https://github.com/cx-home/v/issues/136;
 // vgc_acct_window_ns doc, vgc_d_vgc.c.v). `count` / `fast` are the interval's own count and its
 // one counted slot, as the fold read them; `interval` is the mutator time the stop ended.
@@ -9015,7 +9025,7 @@ fn vgc_acct_take(count int, fast int, interval u64) {
 	}
 	mut top := u64(0)
 	for ci in 0 .. vgc_heap.ncaches {
-		b := unsafe { vgc_cache(ci).win_bytes }
+		b := u64(unsafe { vgc_cache(ci).win_bytes })
 		if b > top {
 			top = b
 		}
@@ -9024,7 +9034,7 @@ fn vgc_acct_take(count int, fast int, interval u64) {
 	mut idx := -1
 	for ci in 0 .. vgc_heap.ncaches {
 		unsafe {
-			b := vgc_cache(ci).win_bytes
+			b := u64(vgc_cache(ci).win_bytes)
 			if vgc_acct_window_fast(b, vgc_acct_win_ns, vgc_acct_window_ns, vgc_acct_window_min)
 				&& vgc_acct_share(b, top, vgc_acct_share_div) {
 				n++

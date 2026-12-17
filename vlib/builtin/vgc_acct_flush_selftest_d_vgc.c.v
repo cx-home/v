@@ -104,6 +104,13 @@ pub fn vgc_acct_flush_selftest() u32 {
 	if C.vgc_get_cache_idx() < 0 {
 		return 1
 	}
+	// https://github.com/cx-home/v/issues/136: the scaled flush is read on the count between two
+	// stops; the forced stops below come under 8 ms apart, where the window's count stands
+	win := vgc_acct_window_ns
+	vgc_acct_window_ns = 0
+	defer {
+		vgc_acct_window_ns = win
+	}
 	// The flush is independent of one allocating thread's term, but the setup
 	// is not: the four workers' warm-up (1 MB each) runs on the budget the main
 	// thread's one-thread cycle set, and a collection of its own inside it

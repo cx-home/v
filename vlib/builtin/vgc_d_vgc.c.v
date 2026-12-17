@@ -504,6 +504,10 @@ mut:
 	// written by the owner at its flush and by the collector at a stop, as alloc_delta is
 	alloc_flushed u64
 	alloc_gen   u32 // the collection cycle this thread last allocated in (cx-home/v#16: the pacer counts allocating threads)
+	// https://github.com/cx-home/v/issues/136: this thread's bytes over the open window of short
+	// intervals (vgc_acct_take; the stop's fold adds, saturating, a take or a long interval zeroes).
+	// A u32 in alloc_gen's padding: the slot stays at nine lines (vgc_thread_slot_size_test)
+	win_bytes u32
 	gen_bytes   u64 // flushed bytes this thread allocated since the last stop (alloc_gen's ~1 MB)
 	// https://github.com/cx-home/cx-core-code/issues/414: gen_bytes + alloc_delta as the last stop
 	// read them (the interval it ended) plus prev_bytes (https://github.com/cx-home/v/issues/123:
@@ -512,9 +516,6 @@ mut:
 	// https://github.com/cx-home/v/issues/123: this thread's bytes in the interval before the last
 	// stop's (the fold shifts them), so a short interval reads beside the one before it
 	prev_bytes u64
-	// https://github.com/cx-home/v/issues/136: this thread's bytes over the open window of short
-	// intervals (vgc_acct_take; the stop's fold adds, a take or a long interval zeroes)
-	win_bytes u64
 	// cx-home/v#77: a thread registered after a stop that left the one-thread
 	// 1 MB flush in force flushes at the cycle's scaled flush instead
 	// (vgc_acct_flush_late) until the next stop.
@@ -9157,7 +9158,7 @@ fn vgc_cold_alloc(cache_idx int, span_class int) (voidptr, &VGC_Span) {
 	}
 	mut c := unsafe { vgc_cache(cache_idx) }
 	live := C.vgc_atomic_load_u32(&vgc_heap.live_threads)
-	if vgc_cold_shared(live, vgc_acct_threads, vgc_acct_threads_prev, c.win_bytes + c.gen_bytes + c.alloc_delta) {
+	if vgc_cold_shared(live, vgc_acct_threads, vgc_acct_threads_prev, u64(c.win_bytes) + c.gen_bytes + c.alloc_delta) {
 		// https://github.com/cx-home/cx-examples/issues/249: every class on its shared span. A
 		// slot span with room serves first (vgc_cache_span_ready); a full one is dropped
 		// as vgc_cache_get_span drops it (B18: the sweep puts it back in circulation) and
@@ -9604,9 +9605,9 @@ __global vgc_acct_flush_slow = u64(1)
 // are for slow threads (mandelbrot's workers: under 64 KB over ~32 ms); bytes between two stops
 // cannot tell a slow thread from a fast one once the stops are 1 ms apart.
 // VGC_ACCT_WINDOW_MS=0: the count between two stops, as before.
-__global vgc_acct_window_ns = u64(8) * 1000 * 1000
+__global vgc_acct_window_ns = u64(8000000) // 8 ms
 __global vgc_acct_window_stops = u64(8)
-__global vgc_acct_window_min = u64(16) * 1024
+__global vgc_acct_window_min = u64(16384) // 16 KB
 // the open window: its stops and the mutator time they ended
 __global vgc_acct_win_stops = u64(0)
 __global vgc_acct_win_ns = u64(0)
