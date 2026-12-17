@@ -2634,6 +2634,14 @@ fn vgc_perm_snapshot() bool {
 				|| span.nelems == 0 || span.nelems > 1088 || off + 136 > size {
 				continue
 			}
+			// https://github.com/cx-home/v/issues/134 V3: a born-permanent span
+			// takes no part in an epoch — its objects are permanent already, so
+			// the promotion would add nothing and only clear its young_bits and
+			// dirty it (the next stop would re-read every one of its objects).
+			// A young object in its freed slots stays young (always sound).
+			if span.pborn {
+				continue
+			}
 			dst := unsafe { &u8(voidptr(usize(p) + off)) }
 			// cx-core-code#392 K3: a row is the span's own bitmap length (8-byte
 			// aligned), not 136 B flat: a survivor epoch keeps the rows 16
