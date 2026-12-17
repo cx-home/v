@@ -9592,7 +9592,7 @@ __global vgc_acct_flush_late = u64(1048576)
 __global vgc_acct_flush_slow = u64(1)
 // https://github.com/cx-home/v/issues/136: the count of allocating threads (vgc_acct_threads) over short
 // intervals. A stop that ends a mutator interval under vgc_acct_window_ns (8 ms) adds each thread's
-// bytes to its window (win_bytes); after vgc_acct_window_stops such stops in a row the count is
+// bytes to its window (win_bytes); once such stops in a row cover 8 ms of mutator time the count is
 // taken on the windows by rate — a thread counts when its bytes over the window's mutator time
 // are 64 KB an 8 ms interval or more (and vgc_acct_window_min at least, and a tenth of the largest
 // thread's, as the interval's rule) — and between two takes the last count stands. An interval of
@@ -9606,10 +9606,8 @@ __global vgc_acct_flush_slow = u64(1)
 // cannot tell a slow thread from a fast one once the stops are 1 ms apart.
 // VGC_ACCT_WINDOW_MS=0: the count between two stops, as before.
 __global vgc_acct_window_ns = u64(8000000) // 8 ms
-__global vgc_acct_window_stops = u64(8)
 __global vgc_acct_window_min = u64(16384) // 16 KB
-// the open window: its stops and the mutator time they ended
-__global vgc_acct_win_stops = u64(0)
+// the open window: the mutator time its stops ended
 __global vgc_acct_win_ns = u64(0)
 // takes on a window since the start (vgc_acct_window_probe)
 __global vgc_acct_win_takes = u64(0)
