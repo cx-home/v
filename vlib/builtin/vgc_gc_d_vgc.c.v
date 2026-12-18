@@ -7619,7 +7619,7 @@ mut:
 
 // vgc_meter_drain_flush adds a drain loop's own counts to marker w's counters
 // (vgc_meter_drain's first two) and clears them.
-@[noinline]
+@[noinline; vgc_no_wb]
 fn vgc_meter_drain_flush(mut cur VGC_ScanCur, w int) {
 	if cur.objs != 0 {
 		vgc_mtr_w[w * 8] += cur.objs
@@ -7694,6 +7694,10 @@ fn vgc_mark_new(span &VGC_Span, obj_idx u32, w int) {
 // A -d vgc_cm_verify or -d vgc_rootdiag build and VGC_GCTRACE=3 (whose
 // pointer counts are vgc_shade's) read every object through
 // vgc_mark_scan_obj_full.
+// @[vgc_no_wb]: the only stores here are into cur, a local of the drain loop
+// (the stack of a marker, never a heap object) — the barrier's gate on each
+// was a card call an object.
+@[vgc_no_wb]
 fn vgc_mark_scan_obj(obj_addr usize, w int, mut cur VGC_ScanCur) {
 	$if vgc_cm_verify ? {
 		vgc_mark_scan_obj_full(obj_addr, w)
