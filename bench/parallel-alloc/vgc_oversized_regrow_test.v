@@ -22,6 +22,17 @@
 // beside it (608 MB here: 1.28x). cx's k-nucleotide at 25 M: live set 295 MB at the end, pool
 // 214 MB resident, peak 585-736 MB against Go's 537 (bar 563.7).
 //
+// The body runs in a frame of its own, below a stretch of stack the test has
+// zeroed first (https://github.com/cx-home/v/issues/137). Run straight in the
+// test function it failed about one run in five on every tree: a word left on
+// the stack before the test began, which the test function never overwrote,
+// named an address inside one of the nine buffers (1 GB of them; the values
+// read were 0x1_xxxx_00xx, and the arenas are mapped in that 4 GB), and the
+// conservative stack scan kept that dropped buffer marked to the end: peak
+// 1.13x to 1.26x. With the stack zeroed: 0 of 40 against 8 of 40. The bar
+// here is the pool's handling of dropped oversized spans, not what a stale
+// word can keep.
+//
 // Run: ./v -gc e -cc cc test bench/parallel-alloc/vgc_oversized_regrow_test.v
 module main
 
@@ -54,7 +65,39 @@ const bit = 64 * 1024
 // peak resident over the three newest buffers a regrow holds
 const peak_over_held_bound = 1.1
 
+// stack_words: the stretch of stack zeroed below the test function (64 KB;
+// regrow_body's frame is about 2 KB)
+const stack_words = 8192
+
+// sum_words reads the words back through a call the compiler cannot fold, so
+// an optimized build keeps zeroed_stack's array and its zeroing.
+@[noinline]
+fn sum_words(p &u64, n int) u64 {
+	mut s := u64(0)
+	for i in 0 .. n {
+		s += unsafe { p[i] }
+	}
+	return s
+}
+
+// zeroed_stack zeroes stack_words words below its caller's frame and answers
+// their sum (0): the next call from that caller builds its frames on them.
+@[noinline]
+fn zeroed_stack() u64 {
+	mut pad := [stack_words]u64{}
+	for i in 0 .. stack_words {
+		pad[i] = 0
+	}
+	return sum_words(&pad[0], stack_words)
+}
+
 fn test_an_oversized_buffer_regrowing_peaks_near_the_buffers_it_holds() {
+	assert zeroed_stack() == 0
+	regrow_body()
+}
+
+@[noinline]
+fn regrow_body() {
 	gc_collect()
 	rss0 := peak_rss()
 	mut buf := []u8{len: first, init: 1}
