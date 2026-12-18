@@ -1691,8 +1691,19 @@ fn vgc_rescan_walk(w int, n int) {
 					// is not settled has no settled page (the verifier's walk reads
 					// every span, the quiet ones too)
 					if span.perm_settled == 0 {
+						// slice V5 (b): a born span's pages carry the byte from its
+						// birth; what they promise is checked instead — every
+						// allocated object is permanent (not while a mutator is
+						// frozen inside the born allocator, between the two bits)
+						born_ok := span.pborn && span.perm != 0 && span.perm_bits != unsafe { nil }
+						if born_ok && span.alloc_bits != unsafe { nil }
+							&& C.vgc_atomic_load_u32(&vgc_pborn_lock) == 0
+							&& C.vgc_bits_andnot_any(span.alloc_bits, span.perm_bits, (span.nelems + 7) / 8) != 0 {
+							C.vgc_say(0x1349, u64(span.base) | 1) // a born span with an object that is not permanent
+							C.abort()
+						}
 						for k in 0 .. usize(span.npages) {
-							if C.vgc_spage_in(span.base + k * vgc_page_size) != 0 {
+							if !born_ok && C.vgc_spage_in(span.base + k * vgc_page_size) != 0 {
 								C.vgc_say(0x1349, u64(span.base)) // a settled page of a span that is not settled
 								C.abort()
 							}
@@ -2397,6 +2408,7 @@ fn vgc_rescan_perm_span_sel(span &VGC_Span, dsel &u8, w int) (u64, u64, u64) {
 	if span.alloc_bits == unsafe { nil } {
 		return 0, 0, 0
 	}
+	rnb := vgc_pborn_read_bits(span)
 	yb := vgc_young_bits(span)
 	nbytes := (span.nelems + 7) / 8
 	mut counted := false
@@ -2406,7 +2418,13 @@ fn vgc_rescan_perm_span_sel(span &VGC_Span, dsel &u8, w int) (u64, u64, u64) {
 	for b in 0 .. nbytes {
 		pbyte := unsafe { span.perm_bits[b] }
 		d := unsafe { dsel[b] }
-		sel := unsafe { span.alloc_bits[b] } & pbyte & (d | unsafe { yb[b] })
+		mut sel := unsafe { span.alloc_bits[b] } & pbyte & (d | unsafe { yb[b] })
+		if rnb != unsafe { nil } {
+			// https://github.com/cx-home/v/issues/134 slice V5: read in full at
+			// this stop already (vgc_pborn_read_bits); its young_bits bit stays
+			// as that read wrote it (the store below keeps every bit outside sel)
+			sel &= ~unsafe { rnb[b] }
+		}
 		if sel == 0 {
 			continue
 		}
@@ -2448,6 +2466,13 @@ fn vgc_rescan_perm_span_sel(span &VGC_Span, dsel &u8, w int) (u64, u64, u64) {
 	return spans, objs, young
 }
 
+// vgc_pborn_meter: VGC_GCTRACE=2 counts a born object read at its hold drop
+// (vgc_pborn_stop) with the young-bit holders' reads (rescan_yb_objs / _KB).
+fn vgc_pborn_meter(sz u64) {
+	vgc_mtr_rs[2]++
+	vgc_mtr_rs[3] += sz
+}
+
 // One permanent span's re-scan (see vgc_rescan_dirty_spans). young_bits is a
 // subset of perm_bits: only a permanent object is a root for what it points to.
 fn vgc_rescan_perm_span(span &VGC_Span, dirty bool, term bool, w int) (u64, u64, u64) {
@@ -2462,9 +2487,14 @@ fn vgc_rescan_perm_span(span &VGC_Span, dirty bool, term bool, w int) (u64, u64,
 	mut counted := false
 	mut p_objs := u64(0)
 	mut p_dead := u64(0)
+	rnb := vgc_pborn_read_bits(span)
 	for b in 0 .. nbytes {
 		pbyte := unsafe { span.perm_bits[b] }
-		sel := if !dirty {
+		// https://github.com/cx-home/v/issues/134 slice V5: the objects read in
+		// full at this stop already (vgc_pborn_read_bits) are not read again,
+		// and each keeps the young_bits bit that read wrote
+		rn := if rnb != unsafe { nil } { unsafe { rnb[b] } } else { u8(0) }
+		sel0 := if !dirty {
 			unsafe { yb[b] }
 		} else if term && vgc_perm_term_marked && !vgc_minor_this_cycle
 			&& span.mark_bits != unsafe { nil } {
@@ -2501,7 +2531,15 @@ fn vgc_rescan_perm_span(span &VGC_Span, dirty bool, term bool, w int) (u64, u64,
 		} else {
 			unsafe { span.alloc_bits[b] } & pbyte
 		}
+		sel := sel0 & ~rn
 		if sel == 0 {
+			if dirty && sel0 != 0 {
+				// every object of this byte was read at its hold drop: the
+				// dirty span's young_bits byte is those reads' bits
+				unsafe {
+					yb[b] = yb[b] & rn
+				}
+			}
 			continue
 		}
 		if vgc_gctrace >= 2 {
@@ -2545,7 +2583,7 @@ fn vgc_rescan_perm_span(span &VGC_Span, dirty bool, term bool, w int) (u64, u64,
 		}
 		if dirty {
 			unsafe {
-				yb[b] = nyb
+				yb[b] = nyb | (yb[b] & rn)
 			}
 		}
 	}
