@@ -164,6 +164,11 @@ fn C.vgc_chunk_cards_register(base usize, size usize) int
 fn C.vgc_os_alloc_at(size usize, at usize) voidptr
 fn C.strtoull(s &char, endp &&char, base int) u64
 fn C.vgc_chunk_cards_of(addr usize) &u8
+// https://github.com/cx-home/v/issues/134 (slice V1): the settled pages, a byte
+// a heap page after each chunk's cards (VGC_CHUNK_SPAGES in vgc_platform.h)
+fn C.vgc_spage_ptr(addr usize) &u8
+fn C.vgc_spage_in(addr usize) int
+fn C.vgc_perm_words_skip(a usize, hi usize, alo usize, alen usize, clo usize, clen usize) usize
 fn C.vgc_chunk_count() int
 fn C.vgc_chunk_base_at(n int) usize
 fn C.vgc_chunk_table_at(n int) &u8
