@@ -2339,8 +2339,23 @@ fn vgc_scan_perm_obj(lo usize, hi usize, w int) bool {
 					sh[(addr - sizeof(usize) - start) / sizeof(usize)] = 1
 				}
 			}
+			vgc_shade(val, w)
+		} $else {
+			$if vgc_rootdiag ? {
+				vgc_shade(val, w)
+			} $else {
+				if tr3 {
+					vgc_shade(val, w)
+				} else if sp.mark_bits != unsafe { nil } && C.vgc_bitmap_get(sp.mark_bits, idx) == 0 {
+					// https://github.com/cx-home/v/issues/134 (slice V4): every test
+					// vgc_shade makes before its mark held above for this word (the
+					// closure, the arenas' hull, the span in use, the slot inside it
+					// and allocated), so what is left of vgc_shade is the mark — and
+					// only for a slot whose mark bit reads clear (vgc_mark_new)
+					vgc_mark_new(sp, idx, w)
+				}
+			}
 		}
-		vgc_shade(val, w)
 	}
 	if tr3 && np != 0 {
 		vgc_mtr_ptr[w * 8] += np // cx-core-code#392 M0: re-scan, a permanent target
