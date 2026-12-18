@@ -99,6 +99,13 @@ fn test_a_word_into_a_settled_span_costs_a_byte_read() {
 		eprintln('the instruction counts are macOS only: counting arms skipped')
 		return
 	}
+	if os.getenv('VFLAGS').contains('vgc_cm_verify') {
+		// a -d vgc_cm_verify suite run: every build below is a verifier build,
+		// which takes each word down the full path (vgc_scan_perm_obj), so the
+		// cost of the settled-page test is not what it reads
+		eprintln('a -d vgc_cm_verify build: the instruction bounds are not read')
+		return
+	}
 	// the graded shape
 	big := build('-prod -d obj1k')
 	rb := run(big, 'VGC_CM=0')

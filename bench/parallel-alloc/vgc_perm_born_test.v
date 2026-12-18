@@ -118,7 +118,10 @@ fn test_d_teeth_a_born_object_not_scanned_at_its_first_stop_loses_its_leaf() {
 		os.rm(exe) or {}
 	}
 	r := run(exe, 'route', '')
-	assert r.bad > 0, r.out#[-2000..]
+	// in a -d vgc_cm_verify suite run (VFLAGS) the teeth build is a verifier
+	// build too: its re-mark from zero keeps the leaves alive and counts them
+	// as missed instead
+	assert r.bad > 0 || r.missed > 0, r.out#[-2000..]
 }
 
 fn test_c_no_verifier_miss() {
