@@ -9,7 +9,7 @@
 // (VGC_GCTRACE=2, the instr line's `pmark=`) over the words it read (the
 // drain line's `KB=` / 8), the median of the second half of the collections,
 // one marker, the stop-the-world collector: at most 40 instructions a pointer
-// word. Before the fast path this read 141.
+// word. Before this read 161.
 // The set hangs from one global through the objects' own words, and every
 // word is compared with the address it was given at the end (bad=0): a word
 // the drain did not follow is a freed object the churn overwrites. The
@@ -100,7 +100,7 @@ fn test_a_pointer_word_in_the_drain_costs_at_most_40_instructions() {
 	}
 	exe := build('-prod')
 	r := run(exe, 'VGC_CM=0 VGC_MARK_WORKERS=1')
-	eprintln('DW ROW 2 MB of 128 B objects, every word a pointer: ${r.per_word:.1f} instructions a pointer word in the drain, ${r.drain_kb} KB read a stop (bar 40; 141 before)')
+	eprintln('DW ROW 2 MB of 128 B objects, every word a pointer: ${r.per_word:.1f} instructions a pointer word in the drain, ${r.drain_kb} KB read a stop (bar 40; 161 before)')
 	assert r.drain_kb >= 1900, 'the drain did not read the whole set: ${r.drain_kb} KB: ${r.out#[-2000..]}'
 	assert r.per_word <= 40.0, 'the drain: ${r.per_word:.1f} instructions a pointer word (bar 40)'
 	os.rm(exe) or {}

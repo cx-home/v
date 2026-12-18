@@ -7603,7 +7603,191 @@ fn vgc_mark_worker_main() {
 // corrupted results under a deep alloc-heavy serial fold). Conservative
 // scanning finds every pointer (may over-retain, never under-retains).
 @[inline]
-fn vgc_mark_scan_obj(obj_addr usize, w int) {
+// VGC_ScanCur is what a drain loop carries from one grey object to the next
+// (https://github.com/cx-home/v/issues/134 slice V4; vgc_mark_scan_obj): the
+// arena the last pointer resolved in — its base, the bytes its page map
+// covers, the map — and the objects and bytes drained since the last
+// vgc_meter_drain_flush (VGC_GCTRACE=2's drain line).
+struct VGC_ScanCur {
+mut:
+	abase  usize
+	acover usize
+	amap   &&VGC_Span = unsafe { nil }
+	objs   u64
+	bytes  u64
+}
+
+// vgc_meter_drain_flush adds a drain loop's own counts to marker w's counters
+// (vgc_meter_drain's first two) and clears them.
+@[noinline]
+fn vgc_meter_drain_flush(mut cur VGC_ScanCur, w int) {
+	if cur.objs != 0 {
+		vgc_mtr_w[w * 8] += cur.objs
+		vgc_mtr_w[w * 8 + 1] += cur.bytes
+		cur.objs = 0
+		cur.bytes = 0
+	}
+}
+
+// vgc_meter_drain_rest: vgc_meter_drain's permanent and one-object-span counts
+// for an object whose first two counts are in a VGC_ScanCur.
+@[noinline]
+fn vgc_meter_drain_rest(span &VGC_Span, obj_addr usize, w int) {
+	o := w * 8
+	sz := u64(span.elem_size)
+	if span.perm != 0 && span.perm_bits != unsafe { nil } && span.elem_size != 0
+		&& C.vgc_bitmap_get(span.perm_bits, u32((obj_addr - span.base) / usize(span.elem_size))) != 0 {
+		vgc_mtr_w[o + 2]++
+		vgc_mtr_w[o + 3] += sz
+	}
+	if span.nelems == 1 {
+		vgc_mtr_w[o + 4]++
+		vgc_mtr_w[o + 5] += sz
+	}
+}
+
+// vgc_mark_new: vgc_shade from its allocation test on, for a slot whose mark
+// bit read clear (vgc_mark_scan_obj's word loop): an allocated slot is marked
+// (atomically when the cycle has more than one marker or a mutator may set
+// the same byte) and, when it may hold pointers, queued.
+@[noinline]
+fn vgc_mark_new(span &VGC_Span, obj_idx u32, w int) {
+	if span.alloc_bits == unsafe { nil } || C.vgc_bitmap_get(span.alloc_bits, obj_idx) == 0 {
+		return
+	}
+	mut was := 0
+	$if vgc_concurrent ? {
+		was = C.vgc_bitmap_test_and_set_atomic(span.mark_bits, obj_idx)
+	} $else {
+		was = if vgc_mark_nworkers_cur > 1 {
+			C.vgc_bitmap_test_and_set_atomic(span.mark_bits, obj_idx)
+		} else {
+			C.vgc_bitmap_test_and_set(span.mark_bits, obj_idx)
+		}
+	}
+	if was == 0 && !span.noscan {
+		vgc_work_put(span.base + usize(obj_idx) * usize(span.elem_size), w)
+	}
+}
+
+// vgc_mark_scan_obj scans one grey object for a drain loop: every word is
+// answered as vgc_shade answers it (vgc_mark_scan_obj_full reads each word
+// through vgc_shade itself), at a fifth of the instructions a pointer word
+// (https://github.com/cx-home/v/issues/134 slice V4: 161 before in
+// bench/parallel-alloc/vgc_drain_word_test.v). What it does not repeat a word:
+//  - the arena of the last pointer is held in cur (and in three locals while
+//    an object is read): a word into the same arena finds its span by a
+//    subtraction, a compare and one load of the arena's page map. An arena's
+//    base, size and map never change once the arena is published and no
+//    arena is ever released, so they stay true from object to object; the
+//    slot itself is ACQUIRE-loaded as vgc_find_span loads it. Any other word
+//    takes vgc_shade's own tests — the closure range, the arenas' hull — and
+//    vgc_find_arena, the full search, whose arena is held from then on. A
+//    closure's address lies in no arena, so the arena test may come first;
+//  - the mark bit is read before the allocation bit: a word naming a marked
+//    slot is done whatever the allocation bit says (vgc_shade would test the
+//    allocation bit, then find the mark set and do nothing, or find the slot
+//    free and do nothing). A slot not marked yet goes to vgc_mark_new: the
+//    allocation test, the set and vgc_work_put, as in vgc_shade;
+//  - VGC_GCTRACE=2's count of the drained objects is kept in cur and added
+//    to the marker's counters when the drain loop ends (vgc_meter_drain_flush).
+// A -d vgc_cm_verify or -d vgc_rootdiag build and VGC_GCTRACE=3 (whose
+// pointer counts are vgc_shade's) read every object through
+// vgc_mark_scan_obj_full.
+fn vgc_mark_scan_obj(obj_addr usize, w int, mut cur VGC_ScanCur) {
+	$if vgc_cm_verify ? {
+		vgc_mark_scan_obj_full(obj_addr, w)
+		return
+	}
+	$if vgc_rootdiag ? {
+		vgc_mark_scan_obj_full(obj_addr, w)
+		return
+	}
+	tr := vgc_gctrace
+	if tr >= 3 {
+		vgc_mark_scan_obj_full(obj_addr, w)
+		return
+	}
+	mut abase := cur.abase
+	mut acover := cur.acover
+	mut amap := cur.amap
+	ooff := obj_addr - abase
+	span := if ooff < acover {
+		unsafe { &VGC_Span(voidptr(C.vgc_atomic_load_u64(&u64(voidptr(&amap[ooff / vgc_page_size]))))) }
+	} else {
+		vgc_find_span(voidptr(obj_addr))
+	}
+	if span == unsafe { nil } || span.noscan {
+		return
+	}
+	obj_size := usize(span.elem_size)
+	if tr >= 2 {
+		cur.objs++
+		cur.bytes += u64(obj_size)
+		if span.perm != 0 || span.nelems == 1 {
+			vgc_meter_drain_rest(span, obj_addr, w)
+		}
+	}
+	hi := obj_addr + obj_size
+	if obj_size < sizeof(usize) {
+		return
+	}
+	last := hi - sizeof(usize) // a word at addr <= last ends by hi
+	alo := vgc_arena_lo
+	alen := vgc_arena_hi - alo
+	mut addr := (obj_addr + sizeof(usize) - 1) & ~(usize(sizeof(usize)) - 1)
+	for addr <= last {
+		mut val := C.vgc_load_word(addr)
+		addr += sizeof(usize)
+		mut off := val - abase
+		if off >= acover {
+			// not in the arena of the last pointer (or no pointer yet)
+			if val - vgc_closure_lo < vgc_closure_len {
+				// cx-home/v#105: a closure slot keeps its context
+				val = vgc_closure_ctx_of(val)
+			}
+			if val - alo >= alen {
+				continue
+			}
+			ai := vgc_find_arena(val)
+			if ai < 0 {
+				continue
+			}
+			a := vgc_arena_at(ai)
+			abase = a.base
+			acover = (a.size / vgc_page_size) * vgc_page_size
+			amap = a.page_span
+			off = val - abase
+			if off >= acover {
+				continue
+			}
+		}
+		wspan := unsafe { &VGC_Span(voidptr(C.vgc_atomic_load_u64(&u64(voidptr(&amap[off / vgc_page_size]))))) }
+		if wspan == unsafe { nil } || !wspan.in_use {
+			continue
+		}
+		es := usize(wspan.elem_size)
+		if es == 0 {
+			continue
+		}
+		obj_idx := u32((val - wspan.base) / es)
+		if obj_idx >= wspan.nelems {
+			continue
+		}
+		mbits := wspan.mark_bits
+		if mbits == unsafe { nil } || C.vgc_bitmap_get(mbits, obj_idx) != 0 {
+			continue
+		}
+		vgc_mark_new(wspan, obj_idx, w)
+	}
+	cur.abase = abase
+	cur.acover = acover
+	cur.amap = amap
+}
+
+// vgc_mark_scan_obj_full: one grey object, every word through vgc_shade (the
+// verifier's, the root diagnostic's and VGC_GCTRACE=3's path).
+fn vgc_mark_scan_obj_full(obj_addr usize, w int) {
 	span := vgc_find_span(voidptr(obj_addr))
 	if span == unsafe { nil } || span.noscan {
 		return
@@ -7672,122 +7856,20 @@ fn vgc_mark_scan_obj(obj_addr usize, w int) {
 			}
 		}
 	}
-	$if vgc_cm_verify ? {
-		vgc_scan_range(obj_addr, obj_addr + obj_size, w)
-	} $else {
-		$if vgc_rootdiag ? {
-			vgc_scan_range(obj_addr, obj_addr + obj_size, w)
-		} $else {
-			if vgc_gctrace >= 3 {
-				// the pointer counts of VGC_GCTRACE=3 are vgc_shade's
-				vgc_scan_range(obj_addr, obj_addr + obj_size, w)
-			} else {
-				vgc_mark_scan_words(obj_addr, obj_addr + obj_size, w)
-			}
-		}
-	}
-}
-
-// vgc_mark_scan_words is the drain's word loop (https://github.com/cx-home/v/issues/134
-// slice V4): vgc_scan_range's answer for a grey object — every word goes
-// through vgc_shade's tests in vgc_shade's order but one — at a third of the
-// instructions a pointer word. What it does not repeat a word:
-//  - the arena of the last pointer is held in three locals (its base, the
-//    bytes its page map covers, the map): a word into the same arena finds
-//    its span by a subtraction, a compare and one load of the map. An arena's
-//    base, size and map never change once the arena is published and no arena
-//    is ever released, so the locals stay true for the whole object; the
-//    slot itself is ACQUIRE-loaded as vgc_find_span loads it. Any other word
-//    takes vgc_shade's own tests — the closure range, the arenas' hull — and
-//    vgc_find_arena, the full search, whose arena the locals then hold;
-//  - the mark bit is read before the allocation bit: a word naming a marked
-//    slot is done, whatever the allocation bit says (vgc_shade would test
-//    the allocation bit, find the mark set and do nothing, or find the slot
-//    free and do nothing). Only a slot not marked yet takes the allocation
-//    test, the atomic set and vgc_work_put, as in vgc_shade.
-// Not the path of a -d vgc_cm_verify or -d vgc_rootdiag build, nor of
-// VGC_GCTRACE=3: those read every word through vgc_shade (vgc_mark_scan_obj).
-fn vgc_mark_scan_words(lo usize, hi usize, w int) {
-	alo := vgc_arena_lo
-	alen := vgc_arena_hi - alo
-	clo := vgc_closure_lo
-	clen := vgc_closure_len
-	multi := vgc_mark_nworkers_cur > 1
-	mut abase := usize(0)
-	mut alen_pages := usize(0) // the bytes the arena's page map covers
-	mut amap := &&VGC_Span(unsafe { nil })
-	mut addr := (lo + sizeof(usize) - 1) & ~(usize(sizeof(usize)) - 1)
-	for addr + sizeof(usize) <= hi {
-		mut val := C.vgc_load_word(addr)
-		addr += sizeof(usize)
-		mut off := val - abase
-		if off >= alen_pages {
-			// not in the arena of the last pointer (or no pointer yet)
-			if val - clo < clen {
-				// cx-home/v#105: a closure slot keeps its context
-				val = vgc_closure_ctx_of(val)
-			}
-			if val - alo >= alen {
-				continue
-			}
-			ai := vgc_find_arena(val)
-			if ai < 0 {
-				continue
-			}
-			a := vgc_arena_at(ai)
-			abase = a.base
-			alen_pages = (a.size / vgc_page_size) * vgc_page_size
-			amap = a.page_span
-			off = val - abase
-			if off >= alen_pages {
-				continue
-			}
-		}
-		span := unsafe { &VGC_Span(voidptr(C.vgc_atomic_load_u64(&u64(voidptr(&amap[off / vgc_page_size]))))) }
-		if span == unsafe { nil } || !span.in_use {
-			continue
-		}
-		es := usize(span.elem_size)
-		if es == 0 {
-			continue
-		}
-		obj_idx := u32((val - span.base) / es)
-		if obj_idx >= span.nelems {
-			continue
-		}
-		mbits := span.mark_bits
-		if mbits == unsafe { nil } || C.vgc_bitmap_get(mbits, obj_idx) != 0 {
-			continue
-		}
-		// not marked yet: vgc_shade from its allocation test on
-		if span.alloc_bits == unsafe { nil } || C.vgc_bitmap_get(span.alloc_bits, obj_idx) == 0 {
-			continue
-		}
-		mut was := 0
-		$if vgc_concurrent ? {
-			was = C.vgc_bitmap_test_and_set_atomic(mbits, obj_idx)
-		} $else {
-			was = if multi {
-				C.vgc_bitmap_test_and_set_atomic(mbits, obj_idx)
-			} else {
-				C.vgc_bitmap_test_and_set(mbits, obj_idx)
-			}
-		}
-		if was == 0 && !span.noscan {
-			vgc_work_put(span.base + usize(obj_idx) * es, w)
-		}
-	}
+	vgc_scan_range(obj_addr, obj_addr + obj_size, w)
 }
 
 // Drain the mark work queue on one marker (translated from Go's gcDrain()).
 fn vgc_drain_mark_work(w int) {
+	mut cur := VGC_ScanCur{}
 	for {
 		obj_addr := vgc_work_get(w)
 		if obj_addr == 0 {
 			break
 		}
-		vgc_mark_scan_obj(obj_addr, w)
+		vgc_mark_scan_obj(obj_addr, w, mut cur)
 	}
+	vgc_meter_drain_flush(mut cur, w)
 }
 
 // Drain as one of n markers. A marker whose local buffer and the shared list
@@ -7799,10 +7881,11 @@ fn vgc_drain_mark_work(w int) {
 // publishes the older half (Go's gcWork.balance; cx-home/v#56 lever 13), so
 // neither a tree's short grey stack nor the tail of a cycle is one marker's walk.
 fn vgc_drain_mark_parallel(w int, n int) {
+	mut cur := VGC_ScanCur{}
 	for {
 		obj_addr := vgc_work_get(w)
 		if obj_addr != 0 {
-			vgc_mark_scan_obj(obj_addr, w)
+			vgc_mark_scan_obj(obj_addr, w, mut cur)
 			vgc_mark_objs[w * 16]++
 			if C.vgc_atomic_load_u32(&vgc_mark_idle) > 0
 				&& unsafe { voidptr(vgc_heap.work_full) } == unsafe { nil } {
@@ -7818,6 +7901,7 @@ fn vgc_drain_mark_parallel(w int, n int) {
 		for {
 			if C.vgc_atomic_load_u32(&vgc_mark_idle) >= u32(n) {
 				vgc_wait_cpu_end(wcpu)
+				vgc_meter_drain_flush(mut cur, w)
 				return
 			}
 			if unsafe { voidptr(vgc_heap.work_full) } != unsafe { nil } {
