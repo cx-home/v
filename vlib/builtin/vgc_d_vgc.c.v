@@ -11506,6 +11506,14 @@ fn vgc_find_arena(addr usize) int {
 	return arena_idx
 }
 
+// vgc_arena_at: arena idx's record, by address — an indexed read of the fixed
+// table is bounds checked even inside unsafe; the caller holds idx inside
+// [0, narenas).
+@[inline]
+fn vgc_arena_at(idx int) &VGC_Arena {
+	return unsafe { &VGC_Arena(voidptr(usize(voidptr(&vgc_heap.arenas[0])) + usize(idx) * sizeof(VGC_Arena))) }
+}
+
 // vgc_find_span: the span that owns ptr's page, or nil. The common case is
 // answered in line (https://github.com/cx-home/v/issues/134 slice V4): the
 // address map's first entry for the chunk names an arena (one load), the
@@ -11528,9 +11536,7 @@ fn vgc_find_span(ptr voidptr) &VGC_Span {
 	// an index under the count is an arena whose record and page map are
 	// initialised (the address map is registered before the count is stored)
 	if idx >= 0 && idx < int(C.vgc_atomic_load_u32(&u32(voidptr(&vgc_heap.narenas)))) {
-		// the record by address: an indexed read of the fixed table is bounds
-		// checked even here, and idx is inside [0, narenas)
-		a := unsafe { &VGC_Arena(voidptr(usize(voidptr(&vgc_heap.arenas[0])) + usize(idx) * sizeof(VGC_Arena))) }
+		a := vgc_arena_at(idx)
 		// addr below a.base wraps to a page index past the map
 		page_idx := (addr - a.base) / vgc_page_size
 		if page_idx < a.size / vgc_page_size {

@@ -7672,7 +7672,111 @@ fn vgc_mark_scan_obj(obj_addr usize, w int) {
 			}
 		}
 	}
-	vgc_scan_range(obj_addr, obj_addr + obj_size, w)
+	$if vgc_cm_verify ? {
+		vgc_scan_range(obj_addr, obj_addr + obj_size, w)
+	} $else {
+		$if vgc_rootdiag ? {
+			vgc_scan_range(obj_addr, obj_addr + obj_size, w)
+		} $else {
+			if vgc_gctrace >= 3 {
+				// the pointer counts of VGC_GCTRACE=3 are vgc_shade's
+				vgc_scan_range(obj_addr, obj_addr + obj_size, w)
+			} else {
+				vgc_mark_scan_words(obj_addr, obj_addr + obj_size, w)
+			}
+		}
+	}
+}
+
+// vgc_mark_scan_words is the drain's word loop (https://github.com/cx-home/v/issues/134
+// slice V4): vgc_scan_range's answer for a grey object — every word goes
+// through vgc_shade's tests in vgc_shade's order but one — at a third of the
+// instructions a pointer word. What it does not repeat a word:
+//  - the arena of the last pointer is held in three locals (its base, the
+//    bytes its page map covers, the map): a word into the same arena finds
+//    its span by a subtraction, a compare and one load of the map. An arena's
+//    base, size and map never change once the arena is published and no arena
+//    is ever released, so the locals stay true for the whole object; the
+//    slot itself is ACQUIRE-loaded as vgc_find_span loads it. Any other word
+//    takes vgc_shade's own tests — the closure range, the arenas' hull — and
+//    vgc_find_arena, the full search, whose arena the locals then hold;
+//  - the mark bit is read before the allocation bit: a word naming a marked
+//    slot is done, whatever the allocation bit says (vgc_shade would test
+//    the allocation bit, find the mark set and do nothing, or find the slot
+//    free and do nothing). Only a slot not marked yet takes the allocation
+//    test, the atomic set and vgc_work_put, as in vgc_shade.
+// Not the path of a -d vgc_cm_verify or -d vgc_rootdiag build, nor of
+// VGC_GCTRACE=3: those read every word through vgc_shade (vgc_mark_scan_obj).
+fn vgc_mark_scan_words(lo usize, hi usize, w int) {
+	alo := vgc_arena_lo
+	alen := vgc_arena_hi - alo
+	clo := vgc_closure_lo
+	clen := vgc_closure_len
+	multi := vgc_mark_nworkers_cur > 1
+	mut abase := usize(0)
+	mut alen_pages := usize(0) // the bytes the arena's page map covers
+	mut amap := &&VGC_Span(unsafe { nil })
+	mut addr := (lo + sizeof(usize) - 1) & ~(usize(sizeof(usize)) - 1)
+	for addr + sizeof(usize) <= hi {
+		mut val := C.vgc_load_word(addr)
+		addr += sizeof(usize)
+		mut off := val - abase
+		if off >= alen_pages {
+			// not in the arena of the last pointer (or no pointer yet)
+			if val - clo < clen {
+				// cx-home/v#105: a closure slot keeps its context
+				val = vgc_closure_ctx_of(val)
+			}
+			if val - alo >= alen {
+				continue
+			}
+			ai := vgc_find_arena(val)
+			if ai < 0 {
+				continue
+			}
+			a := vgc_arena_at(ai)
+			abase = a.base
+			alen_pages = (a.size / vgc_page_size) * vgc_page_size
+			amap = a.page_span
+			off = val - abase
+			if off >= alen_pages {
+				continue
+			}
+		}
+		span := unsafe { &VGC_Span(voidptr(C.vgc_atomic_load_u64(&u64(voidptr(&amap[off / vgc_page_size]))))) }
+		if span == unsafe { nil } || !span.in_use {
+			continue
+		}
+		es := usize(span.elem_size)
+		if es == 0 {
+			continue
+		}
+		obj_idx := u32((val - span.base) / es)
+		if obj_idx >= span.nelems {
+			continue
+		}
+		mbits := span.mark_bits
+		if mbits == unsafe { nil } || C.vgc_bitmap_get(mbits, obj_idx) != 0 {
+			continue
+		}
+		// not marked yet: vgc_shade from its allocation test on
+		if span.alloc_bits == unsafe { nil } || C.vgc_bitmap_get(span.alloc_bits, obj_idx) == 0 {
+			continue
+		}
+		mut was := 0
+		$if vgc_concurrent ? {
+			was = C.vgc_bitmap_test_and_set_atomic(mbits, obj_idx)
+		} $else {
+			was = if multi {
+				C.vgc_bitmap_test_and_set_atomic(mbits, obj_idx)
+			} else {
+				C.vgc_bitmap_test_and_set(mbits, obj_idx)
+			}
+		}
+		if was == 0 && !span.noscan {
+			vgc_work_put(span.base + usize(obj_idx) * es, w)
+		}
+	}
 }
 
 // Drain the mark work queue on one marker (translated from Go's gcDrain()).
