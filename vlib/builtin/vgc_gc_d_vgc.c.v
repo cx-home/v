@@ -2619,19 +2619,36 @@ fn vgc_perm_promote() {
 			if span == unsafe { nil } || !span.in_use || span.mark_bits == unsafe { nil } {
 				continue
 			}
-			if epoch && span.perm_cand == unsafe { nil } {
-				continue
-			}
 			nb := (span.nelems + 7) / 8
 			mut any := u8(0)
-			for b in 0 .. nb {
-				any |= unsafe { span.mark_bits[b] } & (if epoch {
-					unsafe { span.perm_cand[b] }
-				} else {
-					u8(0xff)
-				})
+			if !epoch || span.perm_cand != unsafe { nil } {
+				for b in 0 .. nb {
+					any |= unsafe { span.mark_bits[b] } & (if epoch {
+						unsafe { span.perm_cand[b] }
+					} else {
+						u8(0xff)
+					})
+				}
 			}
 			if any == 0 {
+				// https://github.com/cx-home/v/issues/138: nothing of this span
+				// is promoted now — under an epoch it has no candidate row (a
+				// born-permanent span never has one) or no marked candidate —
+				// but what it already holds stays permanent and stays counted:
+				// vgc_perm_bytes below is the sum over every permanent span
+				if span.perm != 0 && span.perm_bits != unsafe { nil } {
+					mut c0 := u32(0)
+					for b in 0 .. nb {
+						c0 += u32(C.vgc_popcount8(unsafe { span.perm_bits[b] }))
+					}
+					if c0 > span.nelems {
+						c0 = span.nelems
+					}
+					if c0 != 0 {
+						nsp++
+						nbytes_total += u64(c0) * u64(span.elem_size)
+					}
+				}
 				continue
 			}
 			if span.perm_bits == unsafe { nil } {
