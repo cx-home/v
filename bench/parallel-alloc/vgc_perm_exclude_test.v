@@ -28,9 +28,20 @@ fn field(out string, name string) u64 {
 }
 
 fn runs(exe string) {
+	// https://github.com/cx-home/v/issues/134 V2: by default a later promotion
+	// no longer takes back an earlier one's object; X stays permanent, X and Y
+	// read back intact, and nothing is missed
+	for cm in ['VGC_CM=0', 'VGC_CM=1'] {
+		r := os.execute('${cm} ${os.quoted_path(exe)}')
+		assert r.exit_code == 0, '${cm} default: ${r.output}'
+		println('${cm} default: ${r.output.trim_space()}')
+		assert r.output.contains(' bad=0 '), '${cm} default: ${r.output}'
+		assert r.output.contains(' missed=0'), '${cm} default: ${r.output}'
+	}
+	// the taking back itself, as before the slice: VGC_PERM_EXCL_OLD=1
 	for k in 0 .. 3 {
 		for cm in ['VGC_CM=0', 'VGC_CM=1'] {
-			r := os.execute('${cm} ${os.quoted_path(exe)}')
+			r := os.execute('VGC_PERM_EXCL_OLD=1 ${cm} ${os.quoted_path(exe)}')
 			assert r.exit_code == 0, '${cm} run ${k}: ${r.output}'
 			println('${cm} run ${k}: ${r.output.trim_space()}')
 			// the premise: spans settled before the second epoch, and its

@@ -125,6 +125,16 @@ __global vgc_mtr_w = [256]u64{}
 __global vgc_mtr_rs = [256]u64{}
 // the deferred candidates (cx-home/v#115) still named at the last pass: count, bytes
 __global vgc_mtr_defer = [2]u64{}
+// the objects the promotion's own scan read (vgc_perm_promote_scan, cx-home/v#134 V2): count,
+// bytes; 2 the objects of earlier promotions an exclusion took back (each such
+// promotion dirties every permanent span)
+__global vgc_mtr_promo = [3]u64{}
+// the objects of earlier promotions the current promotion's exclusion took back
+__global vgc_perm_excluded_old = u64(0)
+// https://github.com/cx-home/v/issues/134 V2: VGC_PERM_EXCL_OLD=1 — the
+// exclusion takes back an earlier promotion's object too (vgc_perm_exclude_one),
+// read before the first stop (vgc_perm_obj_dirty_init); default 0
+__global vgc_perm_excl_old_on = 0
 // the heap pointers resolved (vgc_meter_ptr), by marker at stride 8, and the
 // phase the collector is in for them: 0 none, 1 the permanent re-scan, 2 the drain
 __global vgc_mtr_ptr = [256]u64{}
@@ -1573,6 +1583,7 @@ fn vgc_rescan_dirty_spans(term bool) {
 		vgc_rescan_sum[w * 16 + 6] = 0
 	}
 	vgc_rescan_term = term
+	vgc_pborn_stop() // https://github.com/cx-home/v/issues/134 V3: before the walk
 	// https://github.com/cx-home/v/issues/124: the quiet spans stay out of the walk
 	// (vgc_quiet_bits doc); the verifier build reads them instead
 	vgc_rescan_quiet = vgc_quiet_ok && !term && vgc_quiet_bits != unsafe { nil }
@@ -1618,6 +1629,7 @@ fn vgc_rescan_dirty_spans(term bool) {
 	vgc_cm_rescan_spans = spans
 	vgc_cm_rescan_objs = objs
 	vgc_perm_young_objs = young
+	vgc_pborn_stop_end() // https://github.com/cx-home/v/issues/134 V3
 	if vgc_perm_named_n != 0 {
 		// cx-core-code#392 K2: every named permanent whole, dirty or not, before
 		// the drain (on the stop's own thread, slot 0's work buffer, as the
@@ -1673,6 +1685,19 @@ fn vgc_rescan_walk(w int, n int) {
 				span := unsafe { vgc_heap.allspans[int(wi) * 8 + bi] }
 				if span == unsafe { nil } || !span.in_use {
 					continue
+				}
+				$if vgc_cm_verify ? {
+					// https://github.com/cx-home/v/issues/134 (slice V1): a span that
+					// is not settled has no settled page (the verifier's walk reads
+					// every span, the quiet ones too)
+					if span.perm_settled == 0 {
+						for k in 0 .. usize(span.npages) {
+							if C.vgc_spage_in(span.base + k * vgc_page_size) != 0 {
+								C.vgc_say(0x1349, u64(span.base)) // a settled page of a span that is not settled
+								C.abort()
+							}
+						}
+					}
 				}
 				mut dirty := C.vgc_atomic_load_u32(&span.dirty) != 0
 					|| C.vgc_atomic_load_u32(&span.born) != 0
@@ -2241,7 +2266,26 @@ fn vgc_scan_perm_obj(lo usize, hi usize, w int) bool {
 		}
 	}
 	_ = sh
-	for addr + sizeof(usize) <= hi {
+	// https://github.com/cx-home/v/issues/134 (slice V1): the arena range and
+	// the trace level, read once (this scan runs under a stop: no arena is
+	// carved while it runs, and a range read short only sends a word down the
+	// full path below)
+	alo := vgc_arena_lo
+	alen := vgc_arena_hi - alo
+	tr3 := vgc_gctrace >= 3
+	mut np := u64(0) // words into settled pages (counted at VGC_GCTRACE=3)
+	for {
+		$if !vgc_cm_verify ? {
+			// the words that need nothing, in one tight loop (the verifier
+			// build takes every word below — each goes into the shadow — and
+			// so does VGC_GCTRACE=3, which counts the permanent targets)
+			if !tr3 {
+				addr = C.vgc_perm_words_skip(addr, hi, alo, alen, vgc_closure_lo, vgc_closure_len)
+			}
+		}
+		if addr + sizeof(usize) > hi {
+			break
+		}
 		mut val := C.vgc_load_word(addr)
 		$if vgc_cm_verify ? {
 			if sh != unsafe { nil } {
@@ -2251,6 +2295,20 @@ fn vgc_scan_perm_obj(lo usize, hi usize, w int) bool {
 			}
 		}
 		addr += sizeof(usize)
+		// https://github.com/cx-home/v/issues/134 (slice V1): a word into a page
+		// of a settled permanent span is dropped here. Every allocated object
+		// of such a span is permanent (alloc_bits == perm_bits == mark_bits
+		// when vgc_perm_settle set the page's byte, and every event that could
+		// put a young object in the span clears the byte first:
+		// vgc_perm_unsettle), so the full path below would find a permanent
+		// object or a free slot and drop the word too — after a span lookup, a
+		// division and two bitmap reads (94 + 19 + 11 of the 130 instructions
+		// a pointer word cost). A closure's address is in no settled page, so
+		// the test may come before the closure's.
+		if val - alo < alen && C.vgc_spage_in(val) != 0 {
+			np++
+			continue
+		}
 		if val - vgc_closure_lo < vgc_closure_len {
 			// cx-home/v#105: a permanent object holding a closure holds its context
 			val = vgc_closure_ctx_of(val)
@@ -2269,7 +2327,7 @@ fn vgc_scan_perm_obj(lo usize, hi usize, w int) bool {
 		}
 		if sp.perm != 0 && sp.perm_bits != unsafe { nil }
 			&& C.vgc_bitmap_get(sp.perm_bits, idx) != 0 {
-			if vgc_gctrace >= 3 {
+			if tr3 {
 				vgc_mtr_ptr[w * 8]++ // cx-core-code#392 M0: re-scan, a permanent target
 			}
 			continue // a permanent object: black already
@@ -2283,6 +2341,9 @@ fn vgc_scan_perm_obj(lo usize, hi usize, w int) bool {
 			}
 		}
 		vgc_shade(val, w)
+	}
+	if tr3 && np != 0 {
+		vgc_mtr_ptr[w * 8] += np // cx-core-code#392 M0: re-scan, a permanent target
 	}
 	return young
 }
@@ -2302,6 +2363,8 @@ fn vgc_perm_obj_dirty_init() {
 	vgc_perm_obj_dirty = if e != unsafe { nil } && unsafe { e[0] } == `0` { 0 } else { 1 }
 	en := C.getenv(c'VGC_PERM_NAMED')
 	vgc_perm_named_on = if en != unsafe { nil } && unsafe { en[0] } == `0` { 0 } else { 1 }
+	eo := C.getenv(c'VGC_PERM_EXCL_OLD')
+	vgc_perm_excl_old_on = if eo != unsafe { nil } && unsafe { eo[0] } == `1` { 1 } else { 0 }
 }
 
 // vgc_rescan_perm_span_sel (cx-core-code#392 K1): a permanent span at a plain
@@ -2566,25 +2629,44 @@ fn vgc_perm_promote() {
 				}
 			}
 			was := span.perm != 0
+			mut nnew := u8(0)
 			unsafe {
 				if epoch {
 					for b in 0 .. nb {
 						v := span.mark_bits[b] & span.perm_cand[b]
 						pp := &u8(voidptr(usize(span.perm_bits) + usize(b)))
+						// https://github.com/cx-home/v/issues/134 V2: the
+						// candidate row keeps, for this stop, the bits THIS
+						// promotion sets (an old permanent object is marked and
+						// a candidate too): the exclusion clears only those, and
+						// vgc_perm_promote_scan reads only those
+						nw := if was { v & ~(*pp) } else { v }
 						*pp = if was { *pp | v } else { v }
+						*(&u8(voidptr(usize(span.perm_cand) + usize(b)))) = nw
+						nnew |= nw
 					}
 				} else {
 					C.memcpy(span.perm_bits, span.mark_bits, nb)
+					nnew = 1
 				}
-				C.memset(vgc_young_bits(span), 0, 136)
+				if !was {
+					// a span already permanent keeps its old holders' young bits:
+					// they are not read again (vgc_perm_promote_scan's doc)
+					C.memset(vgc_young_bits(span), 0, 136)
+				}
 				(&VGC_Span(span)).perm = 1
-				vgc_perm_unsettle(span) // https://github.com/cx-home/v/issues/124
+				if nnew != 0 {
+					vgc_perm_unsettle(span) // https://github.com/cx-home/v/issues/124
+				}
 				if epoch {
 					// a marked object born after the epoch stays young, and a
-					// promoted one may point at it: the next stop re-scans the
-					// span's permanent objects and takes young_bits from them
-					vgc_perm_quiet_drop(span)
-					C.vgc_atomic_store_u32(&(&VGC_Span(span)).dirty, 1)
+					// promoted one may point at it: vgc_perm_promote_scan reads
+					// the promoted objects below and sets their young bits; the
+					// span leaves the quiet set so the next walk visits it
+					// (https://github.com/cx-home/v/issues/134 V2: no dirty flag)
+					if nnew != 0 {
+						vgc_perm_quiet_drop(span)
+					}
 				} else {
 					// every pointer the span holds was traced by this cycle and
 					// every marked object is promoted: nothing young is
@@ -2618,12 +2700,13 @@ fn vgc_perm_promote() {
 		// remaining initialising stores carry no barrier (rule (3) above). It is
 		// not promoted by this promotion: it stays young and is traced as any
 		// young object, until a later promotion or for good.
+		vgc_perm_excluded_old = 0
 		vgc_perm_excluded = vgc_perm_exclude_stack_refs()
-		if vgc_perm_excluded != 0 {
-			// rule (1) no longer holds for the excluded objects: a promoted
-			// object may point at one. Every promoted span is re-scanned at the
-			// next stop, which takes young_bits from its permanent objects (the
-			// epoch's way, above), so such a pointer is traced every cycle.
+		if vgc_perm_excluded_old != 0 {
+			// an object an earlier promotion made permanent lost its bit: the
+			// permanent objects pointing at it carry no young bit for it, so every
+			// permanent span is re-scanned at the next stop, which takes young_bits
+			// from its permanent objects
 			for i in 0 .. vgc_heap.nspans {
 				span := unsafe { vgc_heap.allspans[i] }
 				if span != unsafe { nil } && span.in_use && span.perm != 0 {
@@ -2631,6 +2714,16 @@ fn vgc_perm_promote() {
 					unsafe { C.vgc_atomic_store_u32(&(&VGC_Span(span)).dirty, 1) }
 				}
 			}
+			vgc_mtr_promo[2] += vgc_perm_excluded_old
+		}
+		if epoch || vgc_perm_excluded != 0 {
+			// rule (1) no longer holds for an excluded object or one born after
+			// the epoch: a promoted object may point at one. The promoted objects
+			// are read now and their young bits set, so such a pointer is traced
+			// every cycle (https://github.com/cx-home/v/issues/134 V2; before it,
+			// the next stop re-read every permanent object of the spans promoted
+			// into, and after an exclusion of every permanent span)
+			vgc_perm_promote_scan(epoch)
 		}
 		vgc_perm_range_set(lo, hi)
 		vgc_perm_spans = nsp
@@ -2640,6 +2733,74 @@ fn vgc_perm_promote() {
 		vgc_perm_on = 1
 		vgc_perm_cand_drop()
 	}
+}
+
+// vgc_perm_promote_scan (https://github.com/cx-home/v/issues/134 V2; STW, the
+// promotion's stop, after the exclusion): every object THIS promotion made
+// permanent is scanned (vgc_scan_perm_obj) and its young bit set from that
+// scan. With an epoch those are the bits the candidate row keeps for the stop
+// (vgc_perm_promote) still set in perm_bits; without one (the first promotion,
+// VGC_PERM_CYCLE) every permanent object. Sound with no span dirtied:
+// - a promoted object is read against the final permanent set (after the
+//   exclusion), so its young bit is exact at the stop; it is named by no stack,
+//   register or spill word (else excluded), so it is past its initialising
+//   stores and every later store into it takes the barrier;
+// - an OLD permanent object's referents that were permanent stay permanent
+//   (the exclusion takes back only this promotion's objects, unless
+//   VGC_PERM_EXCL_OLD=1, which dirties every permanent span), so its words name no non-permanent object they did
+//   not name before, and those are covered by its kept young bit (this stop's
+//   re-scan re-took it) or a record still pending — it is not read again;
+// - a referent found young was marked by this cycle's closed mark; the shading
+//   vgc_scan_perm_obj does is drained here in case one was not.
+// Issue comment: https://github.com/cx-home/v/issues/134#issuecomment-7804502172
+fn vgc_perm_promote_scan(epoch bool) {
+	mut objs := u64(0)
+	mut bytes := u64(0)
+	for i in 0 .. vgc_heap.nspans {
+		span := unsafe { vgc_heap.allspans[i] }
+		if span == unsafe { nil } || !span.in_use || span.perm == 0 || span.noscan
+			|| span.perm_bits == unsafe { nil } || span.alloc_bits == unsafe { nil }
+			|| span.elem_size == 0 {
+			continue
+		}
+		if epoch && span.perm_cand == unsafe { nil } {
+			continue
+		}
+		yb := vgc_young_bits(span)
+		nb := (span.nelems + 7) / 8
+		for b in 0 .. nb {
+			mut sel := unsafe { span.perm_bits[b] & span.alloc_bits[b] }
+			if epoch {
+				sel &= unsafe { span.perm_cand[b] }
+			}
+			if sel == 0 {
+				continue
+			}
+			mut nyb := u8(0)
+			for bit in 0 .. 8 {
+				m := u8(1) << u32(bit)
+				if (sel & m) == 0 {
+					continue
+				}
+				idx := u32(b) * 8 + u32(bit)
+				if idx >= span.nelems {
+					break
+				}
+				obj := span.base + usize(idx) * usize(span.elem_size)
+				if vgc_scan_perm_obj(obj, obj + usize(span.elem_size), 0) {
+					nyb |= m
+				}
+				objs++
+				bytes += u64(span.elem_size)
+			}
+			unsafe {
+				yb[b] = (yb[b] & ~sel) | nyb
+			}
+		}
+	}
+	vgc_drain_mark_work(0)
+	vgc_mtr_promo[0] += objs
+	vgc_mtr_promo[1] += bytes
 }
 
 // vgc_perm_range_set (STW): the permanent range [lo, hi) — the barrier gate's
@@ -2719,6 +2880,9 @@ __global vgc_perm_stack_mode = 0
 fn vgc_perm_stack_word(a usize) u64 {
 	if vgc_perm_stack_mode == 0 {
 		return vgc_perm_exclude_one(a)
+	}
+	if vgc_perm_stack_mode == 2 {
+		return vgc_pborn_named_word(a) // https://github.com/cx-home/v/issues/134 V3
 	}
 	return vgc_perm_defer_flag(a)
 }
@@ -3193,6 +3357,25 @@ fn vgc_perm_exclude_one(a usize) u64 {
 	pp := unsafe { &u8(voidptr(usize(span.perm_bits) + usize(idx >> 3))) }
 	if (unsafe { *pp } & m) == 0 {
 		return 0
+	}
+	// https://github.com/cx-home/v/issues/134 V2: a bit an EARLIER promotion set
+	// (with an epoch, the candidate row keeps for the stop the bits THIS one set,
+	// vgc_perm_promote) stays. The object is past its initialising stores: by
+	// v#113's premise an object being initialised is named by its builder's frame
+	// at every stop, and it was named by no word at the promotion that made it
+	// permanent (or at the deferred pass that did), or it is a named permanent,
+	// scanned whole at every stop while named. Taking it back would leave its
+	// holders without a young bit for it, so every permanent span would have to
+	// be read again (the graded program of v#134: 24 to 105 such objects at each
+	// of its promotions, 1.3 to 5.2 MB re-read at the next stop).
+	// VGC_PERM_EXCL_OLD=1: taken back as before the slice, and that promotion
+	// dirties every permanent span (vgc_perm_excluded_old).
+	if vgc_perm_epoch && (span.perm_cand == unsafe { nil }
+		|| (unsafe { span.perm_cand[idx >> 3] } & m) == 0) {
+		if vgc_perm_excl_old_on == 0 {
+			return 0
+		}
+		vgc_perm_excluded_old++
 	}
 	// https://github.com/cx-home/v/issues/124: the bit may be an earlier
 	// promotion's, in a span settled since — the span leaves the settled set
@@ -4627,9 +4810,18 @@ fn vgc_gctrace_emit() {
 		C.vgc__wdec(u64(vgc_perm_named_n))
 		C.vgc__ws(c' named_perm_KB=')
 		C.vgc__wdec(u64(vgc_perm_named_bytes / 1024))
+		C.vgc__ws(c' promo_scan_objs=')
+		C.vgc__wdec(u64(vgc_mtr_promo[0]))
+		C.vgc__ws(c' promo_scan_KB=')
+		C.vgc__wdec(u64(vgc_mtr_promo[1] / 1024))
+		C.vgc__ws(c' promo_excl_old=')
+		C.vgc__wdec(u64(vgc_mtr_promo[2]))
 		C.vgc__ws(c'\n')
 		vgc_mtr_defer[0] = 0
 		vgc_mtr_defer[1] = 0
+		vgc_mtr_promo[0] = 0
+		vgc_mtr_promo[1] = 0
+		vgc_mtr_promo[2] = 0
 		mut pt := [6]u64{}
 		for w in 0 .. vgc_max_markers {
 			for k in 0 .. 6 {
@@ -5470,7 +5662,8 @@ fn vgc_scan_data_range(lo usize, hi usize, worker int) {
 		usize(voidptr(&vgc_mtr_w[0])), usize(voidptr(&vgc_mtr_rs[0])),
 		usize(voidptr(&vgc_mtr_ptr[0])), usize(voidptr(&vgc_mtr_defer[0])),
 		usize(voidptr(&vgc_cmv_watch_lo)), usize(voidptr(&vgc_cmv_watch_hi)),
-		usize(voidptr(&vgc_perm_len)), usize(voidptr(&vgc_wb_len))]!
+		usize(voidptr(&vgc_perm_len)), usize(voidptr(&vgc_wb_len)),
+		usize(voidptr(&vgc_mtr_promo[0]))]!
 	// cx-home/cx-core-code#278: the perm-bits slab's cursor and end (vgc_perm_bits_alloc)
 	// are addresses of the collector's own vgc_os_alloc'd chunk, never references
 	// into the heap — and the end is also the address of whatever the arena
@@ -5492,6 +5685,9 @@ fn vgc_scan_data_range(lo usize, hi usize, worker int) {
 	// verifier's watch, hold a missed span's bounds — the base is its first
 	// object's address, which they rooted in every later cycle
 	// (vgc_meter_word_selftest).
+	// https://github.com/cx-home/v/issues/134 V2: vgc_mtr_promo, the promotion
+	// scan's count and byte tally, is vgc_mtr_defer's kind (zeroed only by the
+	// VGC_GCTRACE=2 line, added to between a cycle's root scan and the verifier's).
 	// https://github.com/cx-home/v/issues/132 (the third cause): vgc_perm_len,
 	// the permanent range's length hi - lo, and vgc_wb_len, the gate's copy of
 	// it. With permanent spans in a low arena and in the high ones the length
@@ -5509,7 +5705,7 @@ fn vgc_scan_data_range(lo usize, hi usize, worker int) {
 		usize(sizeof(vgc_large_seen_bits)), usize(vgc_own_cap) * w, usize(vgc_own_slots) * 8,
 		usize(sizeof(vgc_rescan_sum)), usize(sizeof(vgc_mark_objs)), usize(sizeof(vgc_mtr_w)),
 		usize(sizeof(vgc_mtr_rs)), usize(sizeof(vgc_mtr_ptr)), usize(sizeof(vgc_mtr_defer)), w,
-		w, w, w]!
+		w, w, w, usize(sizeof(vgc_mtr_promo))]!
 	mut cur := lo
 	for cur < hi {
 		// the excluded range that starts first among those ending past cur
@@ -8555,16 +8751,66 @@ fn vgc_quiet_cards_drop() {
 // takes perm_settled from 1 to 0 clears the bit and the bytes).
 @[inline]
 fn vgc_perm_unsettle(span &VGC_Span) {
-	if span.perm_settled == 0 {
+	if span.perm_settled != 0 {
+		mut exp := u32(1)
+		if C.vgc_atomic_cas_u32(unsafe { &(&VGC_Span(span)).perm_settled }, &exp, 0) {
+			vgc_perm_quiet_drop(span)
+			C.vgc_atomic_fetch_and_u8(unsafe { &vgc_settled_bits[span.slot >> 3] },
+				~u8(1 << (span.slot & 7)))
+			C.vgc_atomic_sub_u64(&vgc_settled_bytes, u64(span.settled_n) * u64(span.elem_size))
+		}
+	}
+	// https://github.com/cx-home/v/issues/134 (slice V1): the span's settled
+	// pages, by EVERY caller and after the flag — not by the thread that won
+	// the flag alone, and whatever the flag read. A thread that reads the flag
+	// 0 may run before the winner has cleared the bytes (an explicit free on
+	// one thread, an acquisition on another); it clears them itself here. So
+	// whoever returns from this call leaves no byte of the span set, and only
+	// then stamps the span or changes a bit of it; and a span handed out
+	// (every acquisition calls this with the span's final base and pages)
+	// starts with none, whatever its pages held before.
+	vgc_spages_clear(span)
+}
+
+// vgc_spages_clear zeroes the settled-page bytes of the span's pages that
+// are set (plain byte stores: a byte is one page's; outside a stop every
+// writer writes 0, and vgc_perm_settle writes 1 under a stop only).
+@[inline]
+fn vgc_spages_clear(span &VGC_Span) {
+	$if vgc_spage_teeth ? {
+		// TEETH KNOB (testing only): the bytes stay set. vgc_perm_word_test's
+		// free-slot arm must then abort in the verifier build (0x1349).
 		return
 	}
-	mut exp := u32(1)
-	if C.vgc_atomic_cas_u32(unsafe { &(&VGC_Span(span)).perm_settled }, &exp, 0) {
-		vgc_perm_quiet_drop(span)
-		C.vgc_atomic_fetch_and_u8(unsafe { &vgc_settled_bits[span.slot >> 3] },
-			~u8(1 << (span.slot & 7)))
-		C.vgc_atomic_sub_u64(&vgc_settled_bytes, u64(span.settled_n) * u64(span.elem_size))
+	p0 := C.vgc_spage_ptr(span.base)
+	if span.npages <= 1 {
+		if p0 != unsafe { nil } && unsafe { *p0 } != 0 {
+			unsafe {
+				*p0 = 0
+			}
+		}
+		return
 	}
+	vgc_spages_clear_many(span)
+}
+
+@[noinline]
+fn vgc_spages_clear_many(span &VGC_Span) {
+	for k in 0 .. usize(span.npages) {
+		p := C.vgc_spage_ptr(span.base + k * vgc_page_size)
+		if p != unsafe { nil } && unsafe { *p } != 0 {
+			unsafe {
+				*p = 0
+			}
+		}
+	}
+}
+
+// vgc_perm_settled_page reports whether the page p lies in carries the
+// settled-page byte (https://github.com/cx-home/v/issues/134 slice V1; tests).
+pub fn vgc_perm_settled_page(p voidptr) bool {
+	b := C.vgc_spage_ptr(usize(p))
+	return b != unsafe { nil } && unsafe { *b } != 0
 }
 
 // vgc_perm_settle (the sweep, a span with nothing to free): a permanent span
@@ -8589,6 +8835,14 @@ fn vgc_perm_settle(span &VGC_Span, nbytes u32) {
 			sp.settled_cycle = u32(vgc_heap.gc_cycle)
 			C.vgc_atomic_add_u64(&vgc_settled_bytes, u64(sp.settled_n) * u64(span.elem_size))
 			C.vgc_atomic_fetch_or_u8(&vgc_settled_bits[span.slot >> 3], u8(1 << (span.slot & 7)))
+			// https://github.com/cx-home/v/issues/134 (slice V1): the span's
+			// pages are settled pages from here (under the stop; the flag last)
+			for k in 0 .. usize(span.npages) {
+				p := C.vgc_spage_ptr(span.base + k * vgc_page_size)
+				if p != nil {
+					*p = 1
+				}
+			}
 			C.vgc_atomic_store_u32(&sp.perm_settled, 1)
 		}
 	}

@@ -1598,6 +1598,15 @@ static inline int vgc_addr_to_arena2(uintptr_t addr) {
 // arenas' carved extent, never a whole table (vgc_cards_piece).
 #define VGC_CHUNK_CARD_SHIFT 9
 #define VGC_CHUNK_CARDS (1u << (VGC_ADDR_SHIFT - VGC_CHUNK_CARD_SHIFT))
+// https://github.com/cx-home/v/issues/134 (slice V1): the settled pages. One
+// byte for each 8 KB heap page of the chunk, after the chunk's cards in the
+// same table: non-zero while the page belongs to a settled permanent span
+// (vgc_perm_settle sets it under a stop, vgc_perm_unsettle clears it). The
+// permanent re-scan drops a word that points into such a page without
+// resolving its span (vgc_scan_perm_obj). 8,192 bytes a chunk, resident only
+// where a settled span lies.
+#define VGC_CHUNK_SPAGE_SHIFT 13
+#define VGC_CHUNK_SPAGES (1u << (VGC_ADDR_SHIFT - VGC_CHUNK_SPAGE_SHIFT))
 // the registered chunks, in order (65536 chunks = 4 TB of arenas, past any
 // heap the arena ceiling allows)
 #define VGC_CHUNK_LIST_MAX 65536
@@ -1614,7 +1623,7 @@ static inline int vgc_chunk_cards_register(uintptr_t base, size_t size) {
     for (uintptr_t i = lo; i <= hi; i++) {
         if (vgc_atomic_load_u64(&vgc_chunk_cards[i]) != 0) continue;
         if (vgc_chunk_n >= VGC_CHUNK_LIST_MAX) return 0;
-        unsigned char* t = (unsigned char*)vgc_os_alloc(VGC_CHUNK_CARDS);
+        unsigned char* t = (unsigned char*)vgc_os_alloc(VGC_CHUNK_CARDS + VGC_CHUNK_SPAGES);
         if (t == 0) return 0;
         vgc_chunk_list[vgc_chunk_n++] = (uint32_t)i;
         vgc_atomic_store_u64(&vgc_chunk_cards[i], (uint64_t)(uintptr_t)t); // RELEASE: the table before the arena
@@ -1627,6 +1636,48 @@ static inline unsigned char* vgc_chunk_cards_of(uintptr_t addr) {
     uintptr_t i = addr >> VGC_ADDR_SHIFT;
     if (i >= VGC_ADDR_MAP_SIZE || vgc_chunk_cards == 0) return 0;
     return (unsigned char*)(uintptr_t)vgc_atomic_load_u64(&vgc_chunk_cards[i]);
+}
+// The settled-page byte of addr's page, or 0 (no arena touches that chunk).
+static inline unsigned char* vgc_spage_ptr(uintptr_t addr) {
+    unsigned char* t = vgc_chunk_cards_of(addr);
+    if (t == 0) return 0;
+    return t + VGC_CHUNK_CARDS + ((addr >> VGC_CHUNK_SPAGE_SHIFT) & (VGC_CHUNK_SPAGES - 1));
+}
+// The same byte's value for an address inside [vgc_arena_lo, vgc_arena_hi):
+// every chunk an arena touches is below VGC_ADDR_MAP_SIZE and the table of
+// tables exists (vgc_chunk_cards_register ran before the arena was carved),
+// so the two bounds vgc_chunk_cards_of tests hold; a chunk between two arenas
+// may have no table.
+static inline int vgc_spage_in(uintptr_t addr) {
+    const unsigned char* t = (const unsigned char*)(uintptr_t)vgc_atomic_load_u64(&vgc_chunk_cards[addr >> VGC_ADDR_SHIFT]);
+    if (t == 0) return 0;
+    return t[VGC_CHUNK_CARDS + ((addr >> VGC_CHUNK_SPAGE_SHIFT) & (VGC_CHUNK_SPAGES - 1))];
+}
+// vgc_perm_words_skip (the permanent re-scan's word loop, under a stop): from
+// a, passes every word that needs nothing — a word outside the arena range
+// [alo, alo + alen) that is no closure address ([clo, clo + clen)), and a word
+// into a settled page — and returns the address of the first word that needs
+// the full path (or the first address whose word would end past hi). The
+// table of tables is read plainly: a chunk's table is published before its
+// arena is carved and never freed, and no arena is carved under the stop.
+// Seven instructions a word outside the arenas, fourteen a word into a
+// settled page (arm64, -O2).
+VGC_NO_ASAN static inline uintptr_t vgc_perm_words_skip(uintptr_t a, uintptr_t hi, uintptr_t alo, uintptr_t alen,
+                                                        uintptr_t clo, uintptr_t clen) {
+    unsigned char** const tabs = vgc_chunk_cards;
+    if (hi < sizeof(uintptr_t) || a > hi - sizeof(uintptr_t)) return a;
+    const uintptr_t* p = (const uintptr_t*)a;
+    const uintptr_t* const last = (const uintptr_t*)(hi - sizeof(uintptr_t)); // a word at p <= last ends by hi
+    for (; p <= last; p++) {
+        const uintptr_t v = *p;
+        if (v - alo >= alen) {
+            if (v - clo < clen) break; // a closure address: the full path
+            continue;
+        }
+        const unsigned char* t = tabs[v >> VGC_ADDR_SHIFT];
+        if (t == 0 || t[VGC_CHUNK_CARDS + ((v >> VGC_CHUNK_SPAGE_SHIFT) & (VGC_CHUNK_SPAGES - 1))] == 0) break;
+    }
+    return (uintptr_t)p;
 }
 static inline int vgc_chunk_count(void) { return vgc_chunk_n; }
 static inline uintptr_t vgc_chunk_base_at(int n) { return (uintptr_t)vgc_chunk_list[n] << VGC_ADDR_SHIFT; }

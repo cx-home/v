@@ -164,6 +164,11 @@ fn C.vgc_chunk_cards_register(base usize, size usize) int
 fn C.vgc_os_alloc_at(size usize, at usize) voidptr
 fn C.strtoull(s &char, endp &&char, base int) u64
 fn C.vgc_chunk_cards_of(addr usize) &u8
+// https://github.com/cx-home/v/issues/134 (slice V1): the settled pages, a byte
+// a heap page after each chunk's cards (VGC_CHUNK_SPAGES in vgc_platform.h)
+fn C.vgc_spage_ptr(addr usize) &u8
+fn C.vgc_spage_in(addr usize) int
+fn C.vgc_perm_words_skip(a usize, hi usize, alo usize, alen usize, clo usize, clen usize) usize
 fn C.vgc_chunk_count() int
 fn C.vgc_chunk_base_at(n int) usize
 fn C.vgc_chunk_table_at(n int) &u8
@@ -296,6 +301,9 @@ mut:
 	// it only once no arena tail serves the request — see vgc_pool_split_cap.
 	// A pooled run of cache spans, or a once-asked size's span, is split freely.
 	large_born bool
+	// https://github.com/cx-home/v/issues/134 V3: a born-permanent span
+	// (vgc_pborn_span); cleared by vgc_span_init
+	pborn bool
 	// (multiple independently-allocated sub-objects share one slot; an individual
 	// free must NOT reclaim such a slot — see vgc_free / the tiny allocator).
 	// Pointer bitmap: bit N = word offset N contains a pointer.
@@ -548,6 +556,9 @@ mut:
 	// unwritten words kept what the work dropped (a merge worker's 360 k-node
 	// graph, ~60 MB) for the first collection after it. Cleared at registration.
 	finished bool
+	// https://github.com/cx-home/v/issues/134 V3: this thread's allocations are
+	// born permanent (vgc_perm_route)
+	pborn_route bool
 	// cx-home/v#36: gc_cycle + 1 at this thread's last safe-region cache flush
 	// (vgc_safe_cache_flush): a thread that parks often flushes once per cycle.
 	flush_gen u32
@@ -2669,6 +2680,14 @@ fn vgc_perm_snapshot() bool {
 				|| span.nelems == 0 || span.nelems > 1088 || off + 136 > size {
 				continue
 			}
+			// https://github.com/cx-home/v/issues/134 V3: a born-permanent span
+			// takes no part in an epoch — its objects are permanent already, so
+			// the promotion would add nothing and only clear its young_bits and
+			// dirty it (the next stop would re-read every one of its objects).
+			// A young object in its freed slots stays young (always sound).
+			if span.pborn {
+				continue
+			}
 			dst := unsafe { &u8(voidptr(usize(p) + off)) }
 			// cx-core-code#392 K3: a row is the span's own bitmap length (8-byte
 			// aligned), not 136 B flat: a survivor epoch keeps the rows 16
@@ -2715,6 +2734,485 @@ fn vgc_perm_cand_drop() {
 		vgc_perm_cand_slab = 0
 		vgc_perm_cand_slab_len = 0
 		vgc_perm_epoch = false
+	}
+}
+
+// https://github.com/cx-home/v/issues/134 V3 (done-when 5), BORN PERMANENT: an
+// object the embedder knows is permanent — cx's module def bodies — is born
+// that way, instead of being traced by every collection until a promotion
+// carries it. vgc_malloc_permanent(n), or every allocation of a thread between
+// vgc_perm_route(true) and vgc_perm_route(false), takes a slot of a span of
+// its own class set (vgc_pborn_cur: a fresh span per size class, never in a
+// cache slot or on a central list, held in flight (inflight = 1) while it has
+// free slots so no sweep relinks it for young objects) and sets the slot's
+// permanent bit with its allocation bit: the clear walk pre-marks it from
+// then on, the drain never traces it, the sweep never frees it, and no
+// promotion carries it or dirties a span for it. Nothing else is promoted.
+//
+// What it points to. A born object's young_bits bit is set at birth, so every
+// stop scans it (vgc_rescan_walk selects young_bits on a clean span) until
+// its words are final; its pointer stores from then on take the barrier: the
+// span is a permanent span, inside [vgc_perm_lo, vgc_perm_hi) from the first
+// stop after its birth (vgc_pborn_stop widens the range there, before the
+// stop's end sets the gate), and vgc_perm_on is set at the first birth.
+// The one store no barrier covers is the initialisation of a fresh object
+// (the struct literal's memdup, the realloc copy, a field store before the
+// gate's range covers the span — rule (3) at vgc_perm_promote). An object
+// still being initialised is named by its builder's stack or registers at
+// every stop until it is finished (https://github.com/cx-home/v/issues/113's
+// premise), or its builder is inside this allocator. So a born object is HELD
+// (vgc_pborn_hold bit) from birth: at each stop, before the re-scan walk, the
+// held objects no stack, register or spill word names — while no thread is
+// inside the allocator (vgc_pborn_lock) — are finished: their hold drops and
+// this stop scans each once and writes its young_bits bit from that scan
+// (exact: no store since its birth went unseen, and every later one takes the
+// barrier). A named one stays held, and after the walk its young_bits bit is
+// set again (the walk may have re-taken it from words not yet written), so
+// the next stop scans it again.
+// VGC_PERM_BORN=0, VGC_PERM=0, the young regime's nursery, a large object or
+// a build without the concurrent collector: an ordinary young allocation.
+__global vgc_pborn_on = -1
+__global vgc_pborn_lock = u32(0)
+// the current span of each span class (scan and noscan), nil until the first birth
+__global vgc_pborn_cur = [136]&VGC_Span{}
+// every span ever given a born-permanent bits buffer, with that buffer (an
+// entry whose span no longer holds it was recycled: dropped at a stop)
+__global vgc_pborn_spans = &&VGC_Span(unsafe { nil })
+__global vgc_pborn_bufs = &&u8(unsafe { nil })
+__global vgc_pborn_n = u64(0)
+__global vgc_pborn_cap = u64(0)
+// the extent of every born span (only widened: a stop that read it while a
+// mutator was frozen half-way through a widening reads the rest at the next
+// one, and the frozen mutator holds vgc_pborn_lock, so no hold drops at that
+// stop)
+__global vgc_pborn_lo = usize(0)
+__global vgc_pborn_hi = usize(0)
+__global vgc_pborn_bytes = u64(0)
+__global vgc_pborn_objs = u64(0)
+// held objects left at the last stop, and the holds that stop dropped
+__global vgc_pborn_held = u64(0)
+__global vgc_pborn_dropped = u64(0)
+__global vgc_pborn_routes = u32(0)
+// a born span was made since the last stop (its pages join the range's bitmap)
+__global vgc_pborn_spans_new = false
+// the buffers: perm_bits (136) + young_bits (136) + the verifier's shadow
+// word (8, vgc_cmv_shadow_of) + hold bits (136) + named bits (136), bump-
+// carved from the mutators' own slab (vgc_perm_bits_alloc's is the collector's)
+const vgc_pborn_buf_bytes = usize(552)
+const vgc_pborn_hold_off = usize(280)
+const vgc_pborn_named_off = usize(416)
+__global vgc_pborn_slab_cur = usize(0)
+__global vgc_pborn_slab_end = usize(0)
+
+fn vgc_pborn_init() {
+	e := C.getenv(c'VGC_PERM_BORN')
+	vgc_pborn_on = if e != unsafe { nil } && unsafe { e[0] } == `0` { 0 } else { 1 }
+}
+
+// vgc_malloc_permanent answers n bytes, zeroed, of an object born permanent
+// (the doc above); where the generation does not apply, an ordinary object.
+@[markused]
+pub fn vgc_malloc_permanent(n usize) voidptr {
+	p := vgc_pborn_alloc(n, false, true)
+	if p != unsafe { nil } {
+		return p
+	}
+	return vgc_malloc(n)
+}
+
+// vgc_perm_route(true) sends every later allocation of this thread to
+// vgc_malloc_permanent's spans (scan and noscan) until vgc_perm_route(false):
+// an embedder's build of code it keeps for the process's life (cx's def
+// bodies). What the build allocates and drops in between is kept too.
+@[markused]
+pub fn vgc_perm_route(on bool) {
+	$if vgc_concurrent ? {
+		vgc_ensure_registered()
+		ci := C.vgc_get_cache_idx()
+		if ci < 0 {
+			return
+		}
+		mut c := unsafe { vgc_cache(ci) }
+		if c.pborn_route == on {
+			return
+		}
+		c.pborn_route = on
+		if on {
+			C.vgc_atomic_add_u32(&vgc_pborn_routes, 1)
+		} else {
+			C.vgc_atomic_sub_u32(&vgc_pborn_routes, 1)
+		}
+	}
+}
+
+// vgc_perm_born_bytes reports the bytes born permanent so far (slot bytes).
+pub fn vgc_perm_born_bytes() u64 {
+	return C.vgc_atomic_load_u64(&vgc_pborn_bytes)
+}
+
+// vgc_perm_rescan_dirt_last reports the permanent objects the last stop's
+// re-scan read because their span was dirty (vgc_perm_born_test e).
+pub fn vgc_perm_rescan_dirt_last() u64 {
+	return vgc_cm_rescan_objs
+}
+
+// vgc_perm_born_last reports the held objects the last stop left and the
+// holds it dropped.
+pub fn vgc_perm_born_last() (u64, u64) {
+	return vgc_pborn_held, vgc_pborn_dropped
+}
+
+// the allocation paths' test: this thread routes to the born spans
+@[inline]
+fn vgc_pborn_routed(cache_idx int) bool {
+	return cache_idx >= 0 && unsafe { vgc_cache(cache_idx).pborn_route }
+}
+
+fn vgc_pborn_buf() &u8 {
+	if vgc_pborn_slab_cur + vgc_pborn_buf_bytes > vgc_pborn_slab_end {
+		chunk := usize(64) * 1024
+		p := C.vgc_os_alloc(chunk)
+		if p == unsafe { nil } {
+			return unsafe { nil }
+		}
+		vgc_pborn_slab_cur = usize(p)
+		vgc_pborn_slab_end = usize(p) + chunk
+	}
+	r := vgc_pborn_slab_cur
+	vgc_pborn_slab_cur += vgc_pborn_buf_bytes
+	return unsafe { &u8(voidptr(r)) }
+}
+
+// vgc_pborn_note (under vgc_pborn_lock) adds a span to the list; the entry is
+// written before the count, so a stop reads only written entries
+fn vgc_pborn_note(span &VGC_Span, buf &u8) bool {
+	if vgc_pborn_n == vgc_pborn_cap {
+		ncap := if vgc_pborn_cap == 0 { u64(256) } else { vgc_pborn_cap * 2 }
+		ns := C.vgc_os_alloc(usize(ncap) * sizeof(voidptr))
+		nb := C.vgc_os_alloc(usize(ncap) * sizeof(voidptr))
+		if ns == unsafe { nil } || nb == unsafe { nil } {
+			return false
+		}
+		if vgc_pborn_spans != unsafe { nil } {
+			unsafe {
+				C.memcpy(ns, vgc_pborn_spans, usize(vgc_pborn_n) * sizeof(voidptr))
+				C.memcpy(nb, vgc_pborn_bufs, usize(vgc_pborn_n) * sizeof(voidptr))
+			}
+			// the old lists stay mapped: a stop that read the old pointer may
+			// still walk them (a few KB, at most log2 of the spans times)
+		}
+		vgc_pborn_spans = unsafe { &&VGC_Span(ns) }
+		vgc_pborn_bufs = unsafe { &&u8(nb) }
+		vgc_pborn_cap = ncap
+	}
+	unsafe {
+		vgc_pborn_spans[vgc_pborn_n] = span
+		vgc_pborn_bufs[vgc_pborn_n] = buf
+	}
+	C.vgc_atomic_store_u64(&vgc_pborn_n, vgc_pborn_n + 1)
+	return true
+}
+
+// vgc_pborn_span (under vgc_pborn_lock): the class's current span with a free
+// slot, or a fresh one made permanent
+fn vgc_pborn_span(span_class int) &VGC_Span {
+	cur := vgc_pborn_cur[span_class]
+	if cur != unsafe { nil } && cur.alloc_count < cur.nelems {
+		return cur
+	}
+	if cur != unsafe { nil } {
+		// full: it leaves our hold, swept (and settled) as any permanent span
+		vgc_span_release_acquisition(cur)
+		vgc_pborn_cur[span_class] = unsafe { nil }
+	}
+	mut span := vgc_central_get_fresh(span_class)
+	if span == unsafe { nil } {
+		return unsafe { nil }
+	}
+	C.vgc_atomic_store_u32(&span.inflight, 1)
+	buf := vgc_pborn_buf()
+	if buf == unsafe { nil } || !vgc_pborn_note(span, buf) {
+		// not permanent: an ordinary span, swept as one
+		vgc_span_release_acquisition(span)
+		return unsafe { nil }
+	}
+	unsafe {
+		// the span's own buffer (a recycled span's earlier one is a
+		// collector's, 272 bytes: it stays in that slab)
+		span.perm_bits = buf
+		span.pborn = true
+		C.vgc_atomic_store_u32(&span.perm, 1)
+	}
+	lo := span.base
+	hi := span.base + usize(span.npages) * vgc_page_size
+	if vgc_pborn_lo == 0 || lo < vgc_pborn_lo {
+		vgc_pborn_lo = lo
+	}
+	if hi > vgc_pborn_hi {
+		vgc_pborn_hi = hi
+	}
+	vgc_pborn_spans_new = true
+	if vgc_perm_on == 0 {
+		vgc_perm_on = 1
+	}
+	vgc_pborn_cur[span_class] = span
+	return span
+}
+
+// vgc_pborn_alloc: n bytes born permanent, nil where the generation does not
+// apply (the caller allocates as before)
+fn vgc_pborn_alloc(n usize, noscan bool, zero_fill bool) voidptr {
+	$if vgc_concurrent ? {
+		if vgc_pborn_on < 0 {
+			vgc_pborn_init()
+		}
+		if vgc_pborn_on == 0 || vgc_perm_mode == 0 || vgc_nursery_base != 0
+			|| vgc_young_mode != 0 || n == 0 || n > usize(vgc_max_small_size) {
+			return unsafe { nil }
+		}
+		class_idx := C.vgc_size_class(u32(n))
+		if class_idx == 0 {
+			return unsafe { nil }
+		}
+		vgc_ensure_registered()
+		cache_idx := C.vgc_get_cache_idx()
+		span_class := int(class_idx) * 2 + if noscan { 1 } else { 0 }
+		// the pacer's check where the ordinary path makes it: at a span's refill
+		cur := vgc_pborn_cur[span_class]
+		if cur == unsafe { nil } || cur.alloc_count >= cur.nelems {
+			vgc_maybe_gc()
+		}
+		C.vgc_mutex_lock(&vgc_pborn_lock)
+		mut span := vgc_pborn_span(span_class)
+		if span == unsafe { nil } {
+			C.vgc_mutex_unlock(&vgc_pborn_lock)
+			return unsafe { nil }
+		}
+		ptr := unsafe { vgc_span_alloc_obj(mut span) }
+		if ptr == unsafe { nil } {
+			C.vgc_mutex_unlock(&vgc_pborn_lock)
+			return unsafe { nil }
+		}
+		idx := u32((usize(ptr) - span.base) / usize(span.elem_size))
+		m := u8(1) << (idx & 7)
+		b := usize(idx >> 3)
+		unsafe {
+			pb := span.perm_bits
+			mut scan_held := !noscan
+			$if vgc_pborn_teeth ? {
+				scan_held = false // TEETH KNOB (testing only): vgc_perm_born_test d
+			}
+			if scan_held {
+				// held and scanned at every stop until its words are final
+				_ = C.vgc_atomic_fetch_or_u8(&u8(voidptr(usize(pb) + vgc_pborn_hold_off + b)), m)
+				_ = C.vgc_atomic_fetch_or_u8(&u8(voidptr(usize(pb) + 136 + b)), m)
+			}
+			_ = C.vgc_atomic_fetch_or_u8(&u8(voidptr(usize(pb) + b)), m)
+		}
+		slot := usize(span.elem_size)
+		if zero_fill {
+			unsafe { C.memset(ptr, 0, slot) }
+		} else if slot > n {
+			unsafe { C.memset(voidptr(usize(ptr) + n), 0, slot - n) }
+		}
+		C.vgc_atomic_add_u64(&vgc_perm_bytes, u64(slot))
+		C.vgc_atomic_add_u64(&vgc_pborn_bytes, u64(slot))
+		C.vgc_atomic_add_u64(&vgc_pborn_objs, 1)
+		vgc_acct_alloc(cache_idx, u64(slot), u64(n))
+		C.vgc_mutex_unlock(&vgc_pborn_lock)
+		return ptr
+	} $else {
+		return unsafe { nil }
+	}
+}
+
+// vgc_pborn_named_word (a stop's stack walk, vgc_perm_stack_mode 2): a word
+// that names a held object marks it named. Answers 0 (nothing the verifier's
+// re-walk counts).
+fn vgc_pborn_named_word(a usize) u64 {
+	if a < vgc_arena_lo || a >= vgc_arena_hi {
+		return 0
+	}
+	span := vgc_find_span(voidptr(a))
+	if span == unsafe { nil } || !span.in_use || span.perm == 0 || span.perm_bits == unsafe { nil }
+		|| span.elem_size == 0 || a < span.base || span.noscan {
+		return 0
+	}
+	idx := u32((a - span.base) / usize(span.elem_size))
+	if idx >= span.nelems {
+		return 0
+	}
+	// only a born span's buffer has the hold bits: it is on the list
+	if !vgc_pborn_is_born(span) {
+		return 0
+	}
+	m := u8(1) << (idx & 7)
+	b := usize(idx >> 3)
+	pb := usize(span.perm_bits)
+	unsafe {
+		h := &u8(voidptr(pb + vgc_pborn_hold_off + b))
+		if (*h & m) != 0 {
+			nm := &u8(voidptr(pb + vgc_pborn_named_off + b))
+			*nm = *nm | m
+		}
+	}
+	return 0
+}
+
+@[inline]
+fn vgc_pborn_is_born(span &VGC_Span) bool {
+	return span.pborn
+}
+
+// vgc_pborn_stop (STW, at the head of every re-scan, after the roots): the
+// range takes the new born spans; the held objects no word names, while no
+// thread is inside the allocator, drop their hold and are scanned once here,
+// their young_bits bit written from the scan.
+fn vgc_pborn_stop() {
+	$if vgc_concurrent ? {
+		n := C.vgc_atomic_load_u64(&vgc_pborn_n)
+		if n == 0 {
+			return
+		}
+		if vgc_pborn_hi > vgc_pborn_lo {
+			mut lo := vgc_perm_lo
+			mut hi := vgc_perm_hi
+			if hi <= lo || vgc_pborn_lo < lo {
+				lo = vgc_pborn_lo
+			}
+			if vgc_pborn_hi > hi {
+				hi = vgc_pborn_hi
+			}
+			// the page bitmap takes the new spans as well (a new span in the
+			// range: vgc_pborn_spans_new)
+			if lo != vgc_perm_lo || hi != vgc_perm_hi || vgc_pborn_spans_new {
+				vgc_pborn_spans_new = false
+				vgc_perm_range_set(lo, hi)
+			}
+		}
+		mut any_held := false
+		for i in 0 .. n {
+			span := unsafe { vgc_pborn_spans[i] }
+			buf := unsafe { vgc_pborn_bufs[i] }
+			if span == unsafe { nil } || span.perm_bits != buf || span.perm == 0 || span.noscan {
+				continue
+			}
+			nb := (span.nelems + 7) / 8
+			if C.vgc_bits_any(unsafe { &u8(voidptr(usize(buf) + vgc_pborn_hold_off)) }, nb) != 0 {
+				any_held = true
+				break
+			}
+		}
+		vgc_pborn_dropped = 0
+		vgc_pborn_held = 0
+		if !any_held {
+			return
+		}
+		locked := C.vgc_atomic_load_u32(&vgc_pborn_lock) != 0
+		if !locked {
+			mode0 := vgc_perm_stack_mode
+			vgc_perm_stack_mode = 2
+			vgc_stack_refs_walk(false)
+			vgc_perm_stack_mode = mode0
+		}
+		for i in 0 .. n {
+			span := unsafe { vgc_pborn_spans[i] }
+			buf := unsafe { vgc_pborn_bufs[i] }
+			if span == unsafe { nil } {
+				continue
+			}
+			hp := unsafe { &u8(voidptr(usize(buf) + vgc_pborn_hold_off)) }
+			np := unsafe { &u8(voidptr(usize(buf) + vgc_pborn_named_off)) }
+			if !span.pborn || span.perm_bits != buf || span.perm == 0 || !span.in_use {
+				// recycled: its holds went with its objects
+				unsafe {
+					C.memset(hp, 0, 272)
+					vgc_pborn_spans[i] = nil
+				}
+				continue
+			}
+			if span.noscan {
+				continue
+			}
+			nb := (span.nelems + 7) / 8
+			yb := vgc_young_bits(span)
+			for b in 0 .. nb {
+				h := unsafe { hp[b] }
+				if h == 0 {
+					continue
+				}
+				keep := if locked { h } else { h & unsafe { np[b] } }
+				drop := h & ~keep
+				unsafe {
+					hp[b] = keep
+					np[b] = 0
+				}
+				vgc_pborn_held += u64(C.vgc_popcount8(keep))
+				if drop == 0 {
+					continue
+				}
+				mut ny := unsafe { yb[b] } & ~drop
+				for bit in 0 .. 8 {
+					m := u8(1) << u32(bit)
+					if (drop & m) == 0 {
+						continue
+					}
+					idx := u32(b) * 8 + u32(bit)
+					if idx >= span.nelems {
+						break
+					}
+					vgc_pborn_dropped++
+					if unsafe { span.alloc_bits[b] & span.perm_bits[b] & m } == 0 {
+						continue
+					}
+					o := span.base + usize(idx) * usize(span.elem_size)
+					if vgc_scan_perm_obj(o, o + usize(span.elem_size), 0) {
+						ny |= m
+					}
+				}
+				unsafe {
+					yb[b] = ny
+				}
+			}
+			if !locked {
+				unsafe { C.memset(np, 0, usize(nb)) }
+			}
+		}
+	}
+}
+
+// vgc_pborn_stop_end (STW, at the end of every re-scan): a held object's
+// young_bits bit is set again — the walk may have re-taken it from words its
+// builder has not written yet — so the next stop scans it again.
+fn vgc_pborn_stop_end() {
+	$if vgc_concurrent ? {
+		if vgc_pborn_held == 0 {
+			return
+		}
+		n := C.vgc_atomic_load_u64(&vgc_pborn_n)
+		for i in 0 .. n {
+			span := unsafe { vgc_pborn_spans[i] }
+			if span == unsafe { nil } || span.noscan || span.perm == 0
+				|| span.perm_bits != unsafe { vgc_pborn_bufs[i] } {
+				continue
+			}
+			hp := unsafe { &u8(voidptr(usize(span.perm_bits) + vgc_pborn_hold_off)) }
+			nb := (span.nelems + 7) / 8
+			yb := vgc_young_bits(span)
+			mut any := u8(0)
+			for b in 0 .. nb {
+				h := unsafe { hp[b] }
+				if h != 0 {
+					unsafe {
+						yb[b] = yb[b] | h
+					}
+					any |= h
+				}
+			}
+			if any != 0 {
+				vgc_perm_quiet_drop(span)
+			}
+		}
 	}
 }
 
@@ -8618,6 +9116,7 @@ fn vgc_nursery_alloc(npages u32) &VGC_Span {
 
 // Initialize a span for a specific size class
 fn vgc_span_init(mut span VGC_Span, class_idx u8, noscan bool) {
+	span.pborn = false
 	size := C.vgc_get_class_size(int(class_idx))
 	npages := C.vgc_get_class_npages(int(class_idx))
 	nobjs := C.vgc_get_class_nobjs(int(class_idx))
@@ -9389,6 +9888,14 @@ fn vgc_malloc_typed_opts(n usize, ptrmap u64, ptr_words u8, zero_fill bool) void
 
 	vgc_ensure_registered()
 	cache_idx := C.vgc_get_cache_idx()
+	// https://github.com/cx-home/v/issues/134 V3: a thread routed to the
+	// born-permanent spans (vgc_perm_route); one load while none is
+	if vgc_pborn_routes != 0 && vgc_pborn_routed(cache_idx) {
+		bp := vgc_pborn_alloc(n, false, zero_fill)
+		if bp != unsafe { nil } {
+			return bp
+		}
+	}
 
 	// Large allocation (> 32KB) - get dedicated span
 	if n > usize(vgc_max_small_size) {
@@ -9971,6 +10478,13 @@ fn vgc_malloc_noscan_opts(n usize, zero_fill bool) voidptr {
 
 	vgc_ensure_registered()
 	cache_idx := C.vgc_get_cache_idx()
+	// https://github.com/cx-home/v/issues/134 V3 (vgc_perm_route)
+	if vgc_pborn_routes != 0 && vgc_pborn_routed(cache_idx) {
+		bp := vgc_pborn_alloc(n, true, zero_fill)
+		if bp != unsafe { nil } {
+			return bp
+		}
+	}
 
 	if n > usize(vgc_max_small_size) {
 		vgc_acct_large(cache_idx)
