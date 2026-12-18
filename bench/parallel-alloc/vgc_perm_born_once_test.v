@@ -87,10 +87,11 @@ fn test_d_a_born_spans_pages_are_settled_pages_from_its_birth() {
 	defer {
 		os.rm(exe) or {}
 	}
-	r := run(exe, '')
+	// the switch is off by default (one window is open: vgc_pborn_pages' doc)
+	r := run(exe, 'VGC_PBORN_PAGES=1')
 	assert r.out.contains('pages born_settled=1 '), r.out#[-2000..]
-	// the control: the switch off leaves the byte to the first sweep
-	c := run(exe, 'VGC_PBORN_PAGES=0')
+	// off: the byte is left to the first sweep
+	c := run(exe, '')
 	assert c.out.contains('pages born_settled=0 '), c.out#[-2000..]
 	assert r.bad == 0 && c.bad == 0, r.out#[-2000..]
 }
@@ -101,7 +102,7 @@ fn test_c_no_verifier_miss() {
 		os.rm(exe) or {}
 	}
 	for cm in ['VGC_CM=0', 'VGC_CM=1'] {
-		for once in ['VGC_PBORN_ONCE=1', 'VGC_PBORN_ONCE=0', 'VGC_PBORN_PAGES=0'] {
+		for once in ['VGC_PBORN_ONCE=1', 'VGC_PBORN_ONCE=0', 'VGC_PBORN_PAGES=1'] {
 			r := run(exe, '${cm} ${once}')
 			assert r.bad == 0 && r.missed == 0, '${cm} ${once}: ${r.out#[-2000..]}'
 		}

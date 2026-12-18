@@ -2810,8 +2810,18 @@ __global vgc_pborn_once = 1
 // cleared them: vgc_perm_unsettle) and cleared by every event that could put
 // another object in the span, as a settled span's are (vgc_perm_unsettle:
 // an acquisition, an explicit free, a promotion into it).
-// VGC_PBORN_PAGES=0: no byte is set at birth, as before the slice.
-__global vgc_pborn_pages = 1
+// OFF by default (VGC_PBORN_PAGES=1 turns it on): the skip also needs every
+// allocated object of the span MARKED in the cycle, and one window leaves a
+// born object unmarked — a concurrent cycle's first stop that freezes its
+// builder inside the allocator after vgc_alloc_black_hook (phase off: no
+// mark) and before the permanent bit (the clear walk copies a perm_bits
+// without it). Its born parent's scan marked it before; with the byte set
+// that word is dropped, and the sweep frees the object once its span has
+// filled (the keeper's read,
+// https://github.com/cx-home/v/issues/134#issuecomment-7855779994). The
+// switch goes on by default with the mark set in vgc_pborn_alloc after the
+// permanent bit and a test that parks a builder in that window.
+__global vgc_pborn_pages = 0
 __global vgc_pborn_read_now = false
 // a born span was made since the last stop (its pages join the range's bitmap)
 __global vgc_pborn_spans_new = false
@@ -2830,7 +2840,7 @@ fn vgc_pborn_init() {
 	e1 := C.getenv(c'VGC_PBORN_ONCE')
 	vgc_pborn_once = if e1 != unsafe { nil } && unsafe { e1[0] } == `0` { 0 } else { 1 }
 	e2 := C.getenv(c'VGC_PBORN_PAGES')
-	vgc_pborn_pages = if e2 != unsafe { nil } && unsafe { e2[0] } == `0` { 0 } else { 1 }
+	vgc_pborn_pages = if e2 != unsafe { nil } && unsafe { e2[0] } == `1` { 1 } else { 0 }
 }
 
 // vgc_malloc_permanent answers n bytes, zeroed, of an object born permanent
