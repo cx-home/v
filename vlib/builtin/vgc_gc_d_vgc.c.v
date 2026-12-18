@@ -374,6 +374,7 @@ fn vgc_gc_start() {
 	// them — every marked object is old (cx-home/v#56 step 2)
 	vgc_ph[0] = C.vgc_now_ns()
 	vgc_phi[0] = vgc_instr_now()
+	vgc_p4a_at[0] = vgc_p4a_n
 	if vgc_minor_this_cycle {
 		vgc_span_meta_promote_pending()
 	} else {
@@ -381,6 +382,7 @@ fn vgc_gc_start() {
 	}
 	vgc_ph[1] = C.vgc_now_ns()
 	vgc_phi[1] = vgc_instr_now()
+	vgc_p4a_at[1] = vgc_p4a_n
 	vgc_watch_snapshot(0) // STAGE 0: post-clear (expect found+in_use+alloc, mark=0)
 
 	// Scan each suspended thread's roots: refresh its stack range from the
@@ -389,6 +391,7 @@ fn vgc_gc_start() {
 	vgc_scan_suspended_roots(self_idx)
 	vgc_ph[2] = C.vgc_now_ns()
 	vgc_phi[2] = vgc_instr_now()
+	vgc_p4a_at[2] = vgc_p4a_n
 	vgc_watch_snapshot(1) // STAGE 1: post suspended-thread reg/stack roots (main's reg holds c)
 	$if vgc_rangedump ? {
 		// #58 diagnostic: dump EVERY registered thread's post-refresh scan range so a
@@ -476,6 +479,7 @@ fn vgc_gc_start() {
 		if vgc_perm_on != 0 {
 			t_rescan := C.vgc_now_ns()
 			vgc_phi[8] = vgc_instr_now()
+			vgc_p4a_at[8] = vgc_p4a_n
 			// cx-home/v#56: on the markers when the roots were (vgc_roots_plan)
 			vgc_rescan_nworkers_cur = vgc_roots_par_n
 			vgc_mtr_ph = 1
@@ -484,6 +488,7 @@ fn vgc_gc_start() {
 			vgc_rescan_nworkers_cur = 1
 			vgc_perm_rescan_ns = C.vgc_now_ns() - t_rescan
 			vgc_phi[9] = vgc_instr_now()
+			vgc_p4a_at[9] = vgc_p4a_n
 		}
 		if vgc_minor_this_cycle {
 			vgc_minor_cards()
@@ -506,10 +511,12 @@ fn vgc_gc_start() {
 	// Parallel mark: drain the work queue (workers only; mutators are stopped)
 	mcpu0, mwait0 := vgc_mark_cpu_begin()
 	vgc_phi[10] = vgc_instr_now()
+	vgc_p4a_at[10] = vgc_p4a_n
 	vgc_mtr_ph = 2
 	vgc_parallel_mark()
 	vgc_mtr_ph = 0
 	vgc_phi[11] = vgc_instr_now()
+	vgc_p4a_at[11] = vgc_p4a_n
 	vgc_watch_snapshot(4) // STAGE 4: post parallel-mark drain
 
 	// === Phase 3: Mark Termination (brief STW) ===
@@ -522,6 +529,7 @@ fn vgc_gc_start() {
 	}
 	vgc_ph[5] = C.vgc_now_ns()
 	vgc_phi[5] = vgc_instr_now()
+	vgc_p4a_at[5] = vgc_p4a_n
 	// the next cycle's parallel-mark decision (cx-home/v#16). The
 	// single-marker-equivalent work of that mark: n markers took last_ns,
 	// so one would have taken about n x last_ns. The next cycle plans its
@@ -598,6 +606,7 @@ fn vgc_gc_start() {
 	vgc_wb_set(vgc_wb_regime())
 	vgc_ph[6] = C.vgc_now_ns()
 	vgc_phi[6] = vgc_instr_now()
+	vgc_p4a_at[6] = vgc_p4a_n
 	vgc_mark_adapt(marked) // cx-home/v#16: the next cycle's marker count
 	vgc_grow_gate_prev_marked = C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
 	C.vgc_atomic_store_u64(&vgc_heap.heap_marked, marked)
@@ -692,6 +701,7 @@ fn vgc_gc_start() {
 	vgc_do_sweep()
 	vgc_ph[7] = C.vgc_now_ns()
 	vgc_phi[7] = vgc_instr_now()
+	vgc_p4a_at[7] = vgc_p4a_n
 	// cx-home/v#16: the three walks' time, for the next cycle's walker count
 	vgc_walk_adapt((vgc_ph[1] - vgc_ph[0]) + (vgc_ph[6] - vgc_ph[5]) + vgc_ph_swalk_ns)
 	C.vgc_trace(10, self_idx, u64(vgc_heap.gc_cycle), 0) // SWEEP1
@@ -2363,6 +2373,10 @@ fn vgc_perm_obj_dirty_init() {
 	vgc_perm_obj_dirty = if e != unsafe { nil } && unsafe { e[0] } == `0` { 0 } else { 1 }
 	en := C.getenv(c'VGC_PERM_NAMED')
 	vgc_perm_named_on = if en != unsafe { nil } && unsafe { en[0] } == `0` { 0 } else { 1 }
+	ev := C.getenv(c'VGC_V134_SPLIT')
+	if ev != unsafe { nil } && unsafe { ev[0] } >= `1` && unsafe { ev[0] } <= `5` {
+		vgc_p4a_mode = int(unsafe { ev[0] } - `0`)
+	}
 	eo := C.getenv(c'VGC_PERM_EXCL_OLD')
 	vgc_perm_excl_old_on = if eo != unsafe { nil } && unsafe { eo[0] } == `1` { 1 } else { 0 }
 }
@@ -4408,6 +4422,7 @@ fn vgc_gc_start_concurrent() {
 	vgc_stw_stop(self_idx)
 	vgc_ph[0] = C.vgc_now_ns()
 	vgc_phi[0] = vgc_instr_now()
+	vgc_p4a_at[0] = vgc_p4a_n
 	// cut 1: this cycle's births start at zero (every thread is stopped: its
 	// born_delta is reset here, not by it), and the middle's bound is a share
 	// of the last live set
@@ -4436,6 +4451,7 @@ fn vgc_gc_start_concurrent() {
 	vgc_clear_np_flags = false
 	vgc_ph[1] = C.vgc_now_ns()
 	vgc_phi[1] = vgc_instr_now()
+	vgc_p4a_at[1] = vgc_p4a_n
 	// The barrier and alloc-gray are live BEFORE the roots are taken and
 	// before any mutator runs again: gc_phase is already vgc_phase_mark (the
 	// CAS above), which vgc_alloc_black_hook tests; wb_enabled gates the barrier.
@@ -4443,6 +4459,7 @@ fn vgc_gc_start_concurrent() {
 	vgc_scan_suspended_roots(self_idx)
 	vgc_ph[2] = C.vgc_now_ns()
 	vgc_phi[2] = vgc_instr_now()
+	vgc_p4a_at[2] = vgc_p4a_n
 	vgc_mark_roots() // sets vgc_ph[3], vgc_ph[4]
 	vgc_srl_ready = false // cx-home/v#130: the mutators run before the next reader
 	vgc_root_last_ns = vgc_ph[4] - vgc_ph[1]
@@ -4525,6 +4542,7 @@ fn vgc_gc_start_concurrent() {
 	vgc_cm_verify(self_idx)
 	vgc_ph[5] = C.vgc_now_ns()
 	vgc_phi[5] = vgc_instr_now()
+	vgc_p4a_at[5] = vgc_p4a_n
 	// the next cycle's marker plan sees the middle's wall as the mark (the
 	// pool's share of it as work), as the STW collector does for its mark
 	vgc_mark_last_ns = vgc_cm_middle_ns
@@ -4562,6 +4580,7 @@ fn vgc_gc_start_concurrent() {
 	vgc_full_marked = marked
 	vgc_ph[6] = C.vgc_now_ns()
 	vgc_phi[6] = vgc_instr_now()
+	vgc_p4a_at[6] = vgc_p4a_n
 	vgc_mark_adapt(marked)
 	vgc_grow_gate_prev_marked = C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
 	// cut 1: the count read every bit the alloc-black hook set — the middle's
@@ -4631,6 +4650,7 @@ fn vgc_gc_start_concurrent() {
 	vgc_do_sweep()
 	vgc_ph[7] = C.vgc_now_ns()
 	vgc_phi[7] = vgc_instr_now()
+	vgc_p4a_at[7] = vgc_p4a_n
 	vgc_walk_adapt((vgc_ph[1] - vgc_ph[0]) + (vgc_ph[6] - vgc_ph[5]) + vgc_ph_swalk_ns)
 	C.vgc_trace(10, self_idx, u64(vgc_heap.gc_cycle), 0) // SWEEP1
 	vgc_fixup_caches()
@@ -4704,6 +4724,7 @@ fn vgc_gctrace_emit() {
 	// https://github.com/cx-home/v/issues/124: the cycle end (end=) stops here — what
 	// follows is the trace writing its own lines (trace=), not the collector's work
 	vgc_phi[12] = vgc_instr_now()
+	vgc_p4a_at[12] = vgc_p4a_n
 	mut pause_us := u64(0)
 	if vgc_gc_last_end > vgc_gc_t0 {
 		pause_us = (vgc_gc_last_end - vgc_gc_t0) / 1000
@@ -4873,6 +4894,25 @@ fn vgc_gctrace_emit() {
 		C.vgc__ws(c' trace=')
 		C.vgc__wdec(u64(vgc_instr_now() - vgc_phi[12]))
 		C.vgc__ws(c'\n')
+		if vgc_p4a_mode != 0 {
+			C.vgc__ws(c'[gc ')
+			C.vgc__wdec(u64(vgc_heap.gc_cycle))
+			C.vgc__ws(c'] v134p4 mode=')
+			C.vgc__wdec(u64(vgc_p4a_mode))
+			C.vgc__ws(c' lk_rescan=')
+			C.vgc__wdec(vgc_p4a_at[9] - vgc_p4a_at[8])
+			C.vgc__ws(c' lk_pmark=')
+			C.vgc__wdec(vgc_p4a_at[11] - vgc_p4a_at[10])
+			C.vgc__ws(c' lk_count=')
+			C.vgc__wdec(vgc_p4a_at[6] - vgc_p4a_at[5])
+			C.vgc__ws(c' lk_sweep=')
+			C.vgc__wdec(vgc_p4a_at[7] - vgc_p4a_at[6])
+			C.vgc__ws(c' lk_stop=')
+			C.vgc__wdec(vgc_p4a_at[7] - vgc_p4a_at[0])
+			C.vgc__ws(c' lk_all=')
+			C.vgc__wdec(vgc_p4a_n)
+			C.vgc__ws(c'\n')
+		}
 		C.vgc_gctrace_phases(u64(vgc_heap.gc_cycle), vgc_ph_us(vgc_gc_t0, vgc_ph[0]), vgc_ph_us(vgc_ph[0],
 			vgc_ph[1]), vgc_ph_us(vgc_ph[1], vgc_ph[2]), vgc_ph_us(vgc_ph[2], vgc_ph[3]), vgc_ph_us(vgc_ph[3],
 			vgc_ph[4]), vgc_ph_us(vgc_ph[4], vgc_ph[5]), vgc_ph_us(vgc_ph[5], vgc_ph[6]), vgc_ph_us(vgc_ph[6],
@@ -5509,6 +5549,7 @@ fn vgc_mark_roots() {
 	// vgc_exited_thread_regs_test.v.
 	vgc_ph[3] = C.vgc_now_ns()
 	vgc_phi[3] = vgc_instr_now()
+	vgc_p4a_at[3] = vgc_p4a_n
 
 	// Scan each registered thread's stack (cx-home/v#56: every n-th one per
 	// marker, vgc_roots_plan)
@@ -5563,6 +5604,7 @@ fn vgc_mark_roots() {
 
 	vgc_ph[4] = C.vgc_now_ns()
 	vgc_phi[4] = vgc_instr_now()
+	vgc_p4a_at[4] = vgc_p4a_n
 
 	// Shade pinned objects — cgo-safe explicit roots (see vgc_pin). A live object
 	// reachable only from non-GC (FFI/C) memory is invisible to the precise scan

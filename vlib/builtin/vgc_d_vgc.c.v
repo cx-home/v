@@ -11506,7 +11506,27 @@ fn vgc_find_arena(addr usize) int {
 	return arena_idx
 }
 
+// PROBE (https://github.com/cx-home/v/issues/134 slice V4 first step, never landed):
+// VGC_V134_SPLIT=1 counts the lookups (snapshots beside the trace's phase
+// stamps); =2 also runs each lookup twice, so a phase's extra instructions
+// over mode 1 are the lookup's cost in that phase.
+__global vgc_p4a_mode = 0
+__global vgc_p4a_n = u64(0)
+__global vgc_p4a_sink = usize(0)
+__global vgc_p4a_at = [16]u64{}
+
 fn vgc_find_span(ptr voidptr) &VGC_Span {
+	if vgc_p4a_mode != 0 {
+		vgc_p4a_n++
+		if vgc_p4a_mode == 2 {
+			vgc_p4a_sink ^= usize(voidptr(vgc_find_span_real(ptr)))
+		}
+	}
+	return vgc_find_span_real(ptr)
+}
+
+@[noinline]
+fn vgc_find_span_real(ptr voidptr) &VGC_Span {
 	addr := usize(ptr)
 	arena_idx := vgc_find_arena(addr)
 	if arena_idx < 0 {
