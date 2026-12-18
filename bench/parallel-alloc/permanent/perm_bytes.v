@@ -122,5 +122,6 @@ fn main() {
 			p2 = perm_kb()
 		}
 	}
+
 	println('row arm=${arm} born_kb=${vgc_perm_born_bytes() / 1024} perm_kb=${p0}->${p1}->${p2} marked_kb=${marked_kb()} ')
 }
