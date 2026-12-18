@@ -1747,6 +1747,82 @@ pub fn vgc_find_arena_selftest() (u32, int, u64) {
 	return 0, probes, C.vgc_atomic_load_u64(&vgc_find_arena_scans) - before
 }
 
+// vgc_find_span_plain: the span of addr by a plain search of the arena table (no address map, no hint) — what
+// vgc_find_span must answer, for vgc_find_span_selftest.
+fn vgc_find_span_plain(addr usize) &VGC_Span {
+	nar := int(C.vgc_atomic_load_u32(&u32(voidptr(&vgc_heap.narenas))))
+	for i in 0 .. nar {
+		a := unsafe { &vgc_heap.arenas[i] }
+		if addr >= a.base && addr < a.base + a.size {
+			pg := (addr - a.base) / vgc_page_size
+			return unsafe { &VGC_Span(voidptr(C.vgc_atomic_load_u64(&u64(voidptr(&a.page_span[pg]))))) }
+		}
+	}
+	return unsafe { nil }
+}
+
+// vgc_find_span_selftest (https://github.com/cx-home/v/issues/134 slice V4): vgc_find_span answers what a plain
+// search of the arena table answers — at the first word, the second word and the last byte of every page of every
+// arena (an arena larger than 64 MB included: its map is longer), at the byte below and the byte past each arena,
+// and in the chunks below the lowest and above the highest arena. Answers (0 = pass else the failed check, the
+// addresses probed, the probes that named a span). Driven by bench/parallel-alloc/vgc_drain_word_test.v.
+pub fn vgc_find_span_selftest() (u32, int, int) {
+	nar := int(C.vgc_atomic_load_u32(&u32(voidptr(&vgc_heap.narenas))))
+	if nar < 1 {
+		return 1, 0, 0
+	}
+	chunk := usize(1) << 26
+	mut probes := 0
+	mut named := 0
+	mut lo := vgc_heap.arenas[0].base
+	mut hi := vgc_heap.arenas[0].base + vgc_heap.arenas[0].size
+	for i in 0 .. nar {
+		a := unsafe { &vgc_heap.arenas[i] }
+		if a.base < lo {
+			lo = a.base
+		}
+		if a.base + a.size > hi {
+			hi = a.base + a.size
+		}
+		npages := a.size / vgc_page_size
+		for pg in 0 .. npages {
+			p0 := a.base + pg * vgc_page_size
+			for k in 0 .. 3 {
+				addr := if k == 0 {
+					p0
+				} else if k == 1 {
+					p0 + 8
+				} else {
+					p0 + vgc_page_size - 1
+				}
+				got := vgc_find_span(voidptr(addr))
+				if voidptr(got) != voidptr(vgc_find_span_plain(addr)) {
+					return 2, probes, named
+				}
+				probes++
+				if got != unsafe { nil } {
+					named++
+				}
+			}
+		}
+		for k in 0 .. 2 {
+			addr := if k == 0 { a.base - 1 } else { a.base + a.size }
+			if voidptr(vgc_find_span(voidptr(addr))) != voidptr(vgc_find_span_plain(addr)) {
+				return 3, probes, named
+			}
+			probes++
+		}
+	}
+	for k in 0 .. 2 {
+		addr := if k == 0 { (lo / chunk - 1) * chunk + 4096 } else { (hi / chunk + 2) * chunk + 4096 }
+		if vgc_find_span(voidptr(addr)) != unsafe { nil } || vgc_find_span_plain(addr) != unsafe { nil } {
+			return 4, probes, named
+		}
+		probes++
+	}
+	return 0, probes, named
+}
+
 // vgc_mutex_selftest_lock / _unlock / vgc_selftest_thread_cpu_ns (cx-private#1923 §1): the collector's lock and the
 // calling thread's CPU clock for bench/parallel-alloc/vgc_mutex_wait_test.v, which asks that a thread waiting on a
 // held lock spends almost none of the wait on the CPU. At many allocating threads (json-codec 1 MB at k = 24 on 28

@@ -11563,7 +11563,49 @@ fn vgc_find_arena(addr usize) int {
 	return arena_idx
 }
 
+// vgc_arena_at: arena idx's record, by address — an indexed read of the fixed
+// table is bounds checked even inside unsafe; the caller holds idx inside
+// [0, narenas).
+@[inline]
+fn vgc_arena_at(idx int) &VGC_Arena {
+	return unsafe { &VGC_Arena(voidptr(usize(voidptr(&vgc_heap.arenas[0])) + usize(idx) * sizeof(VGC_Arena))) }
+}
+
+// vgc_find_span: the span that owns ptr's page, or nil. The common case is
+// answered in line (https://github.com/cx-home/v/issues/134 slice V4): the
+// address map's first entry for the chunk names an arena (one load), the
+// arena's record holds the address (base and size read without a bounds
+// check: the index was tested against the published arena count), and the
+// span is one load from the arena's page map. Every other case — the chunk's
+// second arena, a chunk with a third, an address in no arena, a page past the
+// map — takes vgc_find_span_far, the full search (vgc_find_arena), which
+// answers the same for an address the fast path answers: the first entry is
+// the arena vgc_find_arena tries first, under the same two tests.
+// The drain's vgc_shade, the promotion scan and the re-scan's full path call
+// this for every heap pointer they read; as an out-of-line vgc_find_arena
+// with bounds-checked reads of the arena record it was 119 instructions a
+// call in the release cx (the issue's split).
+@[inline]
 fn vgc_find_span(ptr voidptr) &VGC_Span {
+	addr := usize(ptr)
+	idx := C.vgc_addr_to_arena(addr)
+	// ACQUIRE-load narenas (paired with the RELEASE store in vgc_span_alloc):
+	// an index under the count is an arena whose record and page map are
+	// initialised (the address map is registered before the count is stored)
+	if idx >= 0 && idx < int(C.vgc_atomic_load_u32(&u32(voidptr(&vgc_heap.narenas)))) {
+		a := vgc_arena_at(idx)
+		// addr below a.base wraps to a page index past the map
+		page_idx := (addr - a.base) / vgc_page_size
+		if page_idx < a.size / vgc_page_size {
+			// ACQUIRE-load the slot (see vgc_find_span_far)
+			return unsafe { &VGC_Span(voidptr(C.vgc_atomic_load_u64(&u64(voidptr(&a.page_span[page_idx]))))) }
+		}
+	}
+	return vgc_find_span_far(ptr)
+}
+
+@[noinline]
+fn vgc_find_span_far(ptr voidptr) &VGC_Span {
 	addr := usize(ptr)
 	arena_idx := vgc_find_arena(addr)
 	if arena_idx < 0 {
