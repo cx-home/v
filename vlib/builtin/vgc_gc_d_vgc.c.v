@@ -4469,6 +4469,9 @@ fn vgc_gc_start_concurrent() {
 	vgc_mark_nworkers_cur = vgc_mark_plan()
 	vgc_walk_nworkers_cur = vgc_walk_plan()
 	vgc_rescan_nworkers_cur = vgc_rescan_plan() // cx-home/v#52
+	// https://github.com/cx-home/v/issues/141 S2: the driver thread exists before the world
+	// stops (pthread_create under a stop can wait on a lock a stopped mutator holds)
+	bg := vgc_cm_bg_ensure()
 	vgc_cm_stop1_spans = 0 // cx-home/v#107 S1t: no first-stop re-scan unless one runs
 	vgc_cm_stop1_objs = 0
 	self_idx := C.vgc_get_cache_idx()
@@ -4542,7 +4545,31 @@ fn vgc_gc_start_concurrent() {
 	}
 	t_resume1 := C.vgc_now_ns()
 	vgc_cm_stop1_ns = t_resume1 - vgc_gc_t0
+	vgc_cm_t_resume1 = t_resume1
+	if bg {
+		// https://github.com/cx-home/v/issues/141 S2: the rest of the cycle is the driver's.
+		// This thread is a mutator again from the resume: no owner (its carves and its
+		// births wait as any other's: vgc_carve_waits, vgc_cm_throttle), and its CPU in the
+		// plan and stop 1 is carried into the cycle's cost.
+		cpu_now := C.vgc_thread_cpu_ns()
+		vgc_cm_bg_cpu_carry = if cpu_now > vgc_gc_cpu_t0 { cpu_now - vgc_gc_cpu_t0 } else { u64(0) }
+		vgc_gc_owner = -1
+		C.vgc_atomic_store_u32(&vgc_cm_bg_busy, 1)
+		vgc_stw_resume(self_idx)
+		_ = C.vgc_atomic_add_u32(&vgc_cm_bg_go, 1)
+		C.vgc_mark_wake(&vgc_cm_bg_go)
+		return
+	}
 	vgc_stw_resume(self_idx)
+	vgc_cm_finish(self_idx)
+}
+
+// vgc_cm_finish runs a concurrent cycle from stop 1's resume to its end: the middle, stop 2
+// (the re-scan, the count, the sweep) and the resume. self_idx is the thread that ran stop 1,
+// or -1 on the driver thread (https://github.com/cx-home/v/issues/141 S2: no thread is skipped
+// by the stop, the root scan or the drains — the triggering thread parks at stop 2 as any).
+fn vgc_cm_finish(self_idx int) {
+	t_resume1 := vgc_cm_t_resume1
 
 	// ===== MIDDLE: the world runs, the markers trace =====
 	mcpu0, mwait0 := vgc_mark_cpu_begin()
@@ -4759,7 +4786,60 @@ fn vgc_gc_start_concurrent() {
 	C.vgc_trace(12, self_idx, u64(vgc_heap.gc_cycle), 0) // GC_END
 	vgc_gc_owner = -1
 	vgc_rescan_nworkers_cur = 1 // the stop-the-world collector's re-scan is serial
+	if self_idx < 0 {
+		// https://github.com/cx-home/v/issues/141 S2: before the phase opens the next cycle
+		_ = C.vgc_atomic_add_u64(&vgc_cm_bg_cycles, 1)
+		C.vgc_atomic_store_u32(&vgc_cm_bg_busy, 0)
+	}
 	C.vgc_atomic_store_u32(&vgc_heap.gc_phase, vgc_phase_off)
+}
+
+// vgc_cm_bg_ensure answers whether this concurrent cycle hands its middle to the driver
+// thread (https://github.com/cx-home/v/issues/141 S2), starting the driver at the first one.
+// Called by the cycle's owner before stop 1, with the mutators running: the start waits for
+// the driver to arrive (as vgc_pool_ensure does for the pool, cx-home/v#68). A fork child
+// (one marker until exec, no pthread_create) and VGC_CM_BG=0 run the cycle inline; a start
+// that fails runs every later cycle inline. A forced cycle (gc_collect, the reclaim-and-retry
+// loop: vgc_force_collect_body) runs inline too — its caller reads the sweep when it returns.
+fn vgc_cm_bg_ensure() bool {
+	if vgc_cm_bg_on == 0 || vgc_mark_forked || C.vgc_atomic_load_u32(&vgc_force_full) != 0 {
+		return false
+	}
+	st := C.vgc_atomic_load_u32(&vgc_cm_bg_state)
+	if st == 1 {
+		return true
+	}
+	if st != 0 {
+		return false
+	}
+	if C.vgc_start_thread_rc(vgc_cm_bg_main) != 0 {
+		C.vgc_atomic_store_u32(&vgc_cm_bg_state, 2)
+		return false
+	}
+	for C.vgc_atomic_load_u32(&vgc_cm_bg_state) == 0 {
+		C.vgc_yield()
+	}
+	return true
+}
+
+// vgc_cm_bg_main is the driver thread (https://github.com/cx-home/v/issues/141 S2): never
+// registered, holds no mutator roots, allocates nothing from the heap (as a pool thread,
+// vgc_mark_worker_main). It waits on vgc_cm_bg_go and runs each handed cycle's tail from
+// stop 1's resume (vgc_cm_finish(-1)); the cycle's CPU cost reads this thread's clock plus
+// the triggering thread's carried share (u64 arithmetic wraps: now - t0 is the sum).
+fn vgc_cm_bg_main() {
+	mut seen := C.vgc_atomic_load_u32(&vgc_cm_bg_go)
+	C.vgc_atomic_store_u32(&vgc_cm_bg_state, 1)
+	for {
+		C.vgc_mark_wait(&vgc_cm_bg_go, seen)
+		g := C.vgc_atomic_load_u32(&vgc_cm_bg_go)
+		if g == seen {
+			continue
+		}
+		seen = g
+		vgc_gc_cpu_t0 = C.vgc_thread_cpu_ns() - vgc_cm_bg_cpu_carry
+		vgc_cm_finish(-1)
+	}
 }
 
 // vgc_gctrace_emit writes the VGC_GCTRACE=1 per-cycle pacing line (GODEBUG=gctrace

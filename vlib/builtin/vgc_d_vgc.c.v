@@ -1945,8 +1945,22 @@ __global vgc_stw_last_pause_ns = u64(0)
 __global vgc_stw_last_marked = u64(0)
 __global vgc_cm_backoff = int(0)
 __global vgc_cm_backoff_len = int(8)
-// https://github.com/cx-home/v/issues/141 S2: concurrent cycles a driver thread ran (vgc_cm_bg_probe)
-__global vgc_cm_bg_cycles = u64(0)
+// https://github.com/cx-home/v/issues/141 S2: the concurrent cycle's middle, stop 2 and sweep
+// run on the collector's driver thread (vgc_cm_bg_main), not on the allocating thread that
+// won the phase CAS. That thread ran the whole middle (vgc_cm_drain joins the marker pool and
+// waits) — 6-15 ms at 80-120 MB marked on pbm1 for a thread whose own work is ~2 ms
+// (cx-platform-store#222: 17 of the 21 commits over 8.6 ms in its r3 read). The driver is no
+// mutator (never registered, holds no roots, allocates nothing from the heap, as a pool
+// thread): its stop 2 parks the thread that triggered the cycle like any other.
+// VGC_CM_BG=0: the triggering thread runs the whole cycle, as before.
+__global vgc_cm_bg_on = int(1)
+// 0 not started, 1 the driver runs (waits on vgc_cm_bg_go), 2 could not start (inline from then on)
+__global vgc_cm_bg_state = u32(0)
+__global vgc_cm_bg_go = u32(0) // the generation the driver waits on, one a handed cycle
+__global vgc_cm_bg_busy = u32(0) // 1 from the hand-off until the driver's cycle ends
+__global vgc_cm_bg_cpu_carry = u64(0) // the triggering thread's CPU in the plan and stop 1
+__global vgc_cm_bg_cycles = u64(0) // cycles the driver ran (vgc_cm_bg_probe)
+__global vgc_cm_t_resume1 = u64(0) // stop 1's resume (the middle's start)
 // cx-private#1910 cut 1: the concurrent middle's births. Every object the
 // alloc-black hook marks during the middle is counted (vgc_cm_born_add: a
 // thread-private born_delta, flushed into vgc_cm_born every 256 KB); at
@@ -5063,6 +5077,10 @@ pub fn vgc_init() {
 		$if vgc_unaligned_audit ? {
 			// cx-home/v#74 (c): every full cycle stop-the-world, so each is audited
 			vgc_cm_mode = 0
+		}
+		cmbg_env := C.getenv(c'VGC_CM_BG')
+		if cmbg_env != unsafe { nil } && unsafe { cmbg_env[0] } == `0` {
+			vgc_cm_bg_on = 0 // https://github.com/cx-home/v/issues/141 S2
 		}
 		cmm_env := C.getenv(c'VGC_CM_MIN_US')
 		if cmm_env != unsafe { nil } {
@@ -10776,7 +10794,9 @@ fn vgc_maybe_gc() {
 		// the adaptation, not by re-deriving the goal on the trigger path.
 		next_gc := C.vgc_atomic_load_u64(&vgc_heap.next_gc)
 		C.vgc_trace(20, C.vgc_get_cache_idx(), heap_live, next_gc) // PACE (diagnostic)
-		if heap_live >= next_gc {
+		// https://github.com/cx-home/v/issues/141 S2: while the driver runs a cycle the phase
+		// CAS can only fail; the trampoline and its two stack clears are skipped
+		if heap_live >= next_gc && C.vgc_atomic_load_u32(&vgc_cm_bg_busy) == 0 {
 			// Run the collection through a trampoline that spills THIS
 			// (collector) thread's callee-saved registers into the scanned
 			// range, so a mutator root held only in a register (e.g. `last`
