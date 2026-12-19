@@ -110,6 +110,11 @@ fn test_b_teeth_without_the_mark_the_object_is_freed() {
 		os.rm(exe) or {}
 	}
 	r := run(exe, 'VGC_CM=1 VGC_PBORN_PAGES=0')
+	if r.rc != 0 && r.out.contains('1349') {
+		// the whole test under VFLAGS='-d vgc_cm_verify': the verifier
+		// aborts before the sweep (test c's teeth)
+		return
+	}
 	assert r.rc == 0, r.out#[-2000..]
 	assert r.formed, 'the case did not form: ${r.out#[-2000..]}'
 	assert r.alloc == 0, 'teeth: the case no longer frees the object without the mark (the test reads nothing): ${r.out#[-2000..]}'
