@@ -1945,6 +1945,8 @@ __global vgc_stw_last_pause_ns = u64(0)
 __global vgc_stw_last_marked = u64(0)
 __global vgc_cm_backoff = int(0)
 __global vgc_cm_backoff_len = int(8)
+// https://github.com/cx-home/v/issues/141 S2: concurrent cycles a driver thread ran (vgc_cm_bg_probe)
+__global vgc_cm_bg_cycles = u64(0)
 // cx-private#1910 cut 1: the concurrent middle's births. Every object the
 // alloc-black hook marks during the middle is counted (vgc_cm_born_add: a
 // thread-private born_delta, flushed into vgc_cm_born every 256 KB); at
@@ -2360,6 +2362,12 @@ pub fn vgc_full_goal_probe() u64 {
 // next concurrent cycle's stops are judged by (cx-private#1910's back-off,
 // vgc_stw_last_pause_ns): the last stop-the-world FULL cycle's — a minor
 // cycle's stop is not written there (cx-home/v#56 lever 11).
+// vgc_cm_bg_probe reports the concurrent cycles the driver thread ran
+// (https://github.com/cx-home/v/issues/141 S2; 0 under VGC_CM_BG=0)
+pub fn vgc_cm_bg_probe() u64 {
+	return C.vgc_atomic_load_u64(&vgc_cm_bg_cycles)
+}
+
 pub fn vgc_stw_last_pause_probe() u64 {
 	return vgc_stw_last_pause_ns
 }
