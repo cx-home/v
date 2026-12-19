@@ -1393,7 +1393,22 @@ static inline uint64_t vgc_now_ns(void) {
 #endif
 // https://github.com/cx-home/v/issues/125 V1 (VGC_GCTRACE=2): a cycle's data-scan bytes, the pages
 // asked of mincore, its calls and the time in vgc_touched_ranges; reset by the trace each cycle
-static uint64_t vgc_dsc[24]; // 0 data bytes scanned, 1 pages asked, 2 mincore calls, 8-11 the stop: wait / sweep_finish / locks / suspends (ns), 12 want, 13 suspends, 14 gated entries, 15 region queries, 16-17 settle polls / ns
+// https://github.com/cx-home/v/issues/142: the collector's counters lie in the vnoscan section
+// (the scalars' section the root scan leaves out, vgc_noscan_ranges). They are sums that grow
+// through the arenas' address range — 4.5e9 is 4.5 s of stops or 4.5 GB of scanned data — and a
+// root scan moves the words it reads (bytes scanned, pages asked): as plain statics in the
+// scanned data, two root scans under one stop read two values, named two different objects, and
+// -d vgc_cm_verify (whose re-mark is the second scan) reported the second object and what it
+// reaches as 1 to 6 objects the cycle's mark missed, with no edge left for the blame pass, in
+// cx's fused tests from e82e79ca36 on. The same word rooted a dead object for a cycle or more.
+#if defined(__APPLE__)
+#define VGC_COUNTER __attribute__((section("__DATA,__vnoscan")))
+#elif defined(__linux__) || defined(__FreeBSD__)
+#define VGC_COUNTER __attribute__((section("vnoscan")))
+#else
+#define VGC_COUNTER
+#endif
+VGC_COUNTER static uint64_t vgc_dsc[24]; // 0 data bytes scanned, 1 pages asked, 2 mincore calls, 8-11 the stop: wait / sweep_finish / locks / suspends (ns), 12 want, 13 suspends, 14 gated entries, 15 region queries, 16-17 settle polls / ns
 static inline void vgc_dsc_add(uint64_t b) { __atomic_fetch_add(&vgc_dsc[0], b, __ATOMIC_RELAXED); }
 static inline void vgc_dsc_addk(int k, uint64_t b) { __atomic_fetch_add(&vgc_dsc[k < 24 ? k : 0], b, __ATOMIC_RELAXED); }
 static inline uint64_t vgc_dsc_get(int k) { return __atomic_load_n(&vgc_dsc[k < 24 ? k : 0], __ATOMIC_RELAXED); }
@@ -4330,8 +4345,8 @@ static inline vgc_tc_window* vgc_tc_window_take(uintptr_t wbase) {
 typedef struct { uintptr_t lo; uintptr_t hi; uint64_t stamp; uint64_t epoch; int armed; int skip; } vgc_tc_entry;
 static vgc_tc_entry vgc_tc_entries[8];
 static int vgc_tc_nentries;
-static uint64_t vgc_tc_epoch = 1; // a root scan's number (vgc_tc_cycle)
-static uint64_t vgc_tc_asked_total; // the pages asked about since exec (vgc_data_touched_test)
+VGC_COUNTER static uint64_t vgc_tc_epoch = 1; // a root scan's number (vgc_tc_cycle)
+VGC_COUNTER static uint64_t vgc_tc_asked_total; // the pages asked about since exec (vgc_data_touched_test)
 static inline uint64_t vgc_tc_asked_pages(void) { return vgc_tc_asked_total; }
 static inline void vgc_tc_cycle(void) { vgc_tc_epoch++; }
 static int vgc_tc_gate_on = 1; // VGC_TC_GATE=0: every unseen page is asked about on every scan, as before
