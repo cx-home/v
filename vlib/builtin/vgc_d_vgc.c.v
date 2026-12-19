@@ -10450,8 +10450,18 @@ fn vgc_force_collect_body() {
 		// (vgc_collect_and_retry_span) would otherwise spend its eight tries
 		// inside one long middle and report an OOM that is not one.
 		if C.vgc_atomic_load_u32(&vgc_heap.gc_phase) != vgc_phase_off {
+			// https://github.com/cx-home/v/issues/141 S2e: a cycle the driver runs was handed
+			// over by an allocation, maybe before what this caller dropped was dropped (its
+			// stop 1 snapshot); after it, this call runs a forced cycle of its own (the
+			// handed cycle took the flag at its stop 2). Before S2 the thread that allocated
+			// ran its cycle to the end before it could get here; pbm1 ds222d/s3:
+			// vgc_finished_thread_roots kept the dropped 76 MB graph.
+			was_bg := C.vgc_atomic_load_u32(&vgc_cm_bg_busy) != 0
 			vgc_wait_gc_done()
-			return
+			if !was_bg {
+				return
+			}
+			C.vgc_atomic_store_u32(&vgc_force_full, 1)
 		}
 	}
 	ci := C.vgc_get_cache_idx()
