@@ -1960,6 +1960,11 @@ __global vgc_cm_bg_go = u32(0) // the generation the driver waits on, one a hand
 __global vgc_cm_bg_busy = u32(0) // 1 from the hand-off until the driver's cycle ends
 __global vgc_cm_bg_cpu_carry = u64(0) // the triggering thread's CPU in the plan and stop 1
 __global vgc_cm_bg_cycles = u64(0) // cycles the driver ran (vgc_cm_bg_probe)
+// https://github.com/cx-home/v/issues/141 S2b: a grow gate whose last full mark took
+// vgc_cm_bg_gate_ns or more (VGC_CM_BG_GATE_US, default 2000) pulls the trigger instead of
+// forcing an inline collection; vgc_cm_gate_bg_n counts them
+__global vgc_cm_bg_gate_ns = u64(2000) * 1000
+__global vgc_cm_gate_bg_n = u64(0)
 __global vgc_cm_t_resume1 = u64(0) // stop 1's resume (the middle's start)
 // cx-private#1910 cut 1: the concurrent middle's births. Every object the
 // alloc-black hook marks during the middle is counted (vgc_cm_born_add: a
@@ -5081,6 +5086,13 @@ pub fn vgc_init() {
 		cmbg_env := C.getenv(c'VGC_CM_BG')
 		if cmbg_env != unsafe { nil } && unsafe { cmbg_env[0] } == `0` {
 			vgc_cm_bg_on = 0 // https://github.com/cx-home/v/issues/141 S2
+		}
+		cmbgg_env := C.getenv(c'VGC_CM_BG_GATE_US')
+		if cmbgg_env != unsafe { nil } {
+			cmbgg := C.atoll(cmbgg_env)
+			if cmbgg >= 0 {
+				vgc_cm_bg_gate_ns = u64(cmbgg) * 1000
+			}
 		}
 		cmm_env := C.getenv(c'VGC_CM_MIN_US')
 		if cmm_env != unsafe { nil } {
@@ -8389,6 +8401,17 @@ fn vgc_grow_gate_defers(nbytes usize) bool {
 	vgc_grow_gate_probe_marked = marked
 	vgc_grow_gate_probe_live = live
 	vgc_grow_gate_probe_goal = goal
+	if vgc_cm_gate_bg() {
+		// https://github.com/cx-home/v/issues/141 S2b: a long mark goes to the driver. The
+		// gate's forced collection ran inline (a forced cycle's caller reads its sweep), so
+		// the carving thread held the whole middle — 10-15 ms at 60-120 MB marked on pbm1
+		// (cx-platform-store#222 r3 on20: gc 61, middle 14.8 ms, after its [gate 61] line).
+		// Instead the trigger is pulled to now and this carve goes ahead: the thread's next
+		// poll starts an ordinary cycle, which runs concurrent on the driver thread.
+		C.vgc_atomic_store_u64(&vgc_heap.next_gc, live)
+		_ = C.vgc_atomic_add_u64(&vgc_cm_gate_bg_n, 1)
+		return false
+	}
 	return true
 }
 

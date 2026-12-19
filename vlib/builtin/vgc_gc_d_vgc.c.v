@@ -4822,6 +4822,18 @@ fn vgc_cm_bg_ensure() bool {
 	return true
 }
 
+// vgc_cm_gate_bg answers whether a grow gate that fires now hands its collection to the driver
+// (https://github.com/cx-home/v/issues/141 S2b): the driver can run (or start) and the last full
+// mark took vgc_cm_bg_gate_ns or more. A shorter mark keeps the gate's inline collection, which
+// reclaims before this carve (small heaps' peak RSS stays as it was).
+fn vgc_cm_gate_bg() bool {
+	$if vgc_concurrent ? {
+		return vgc_cm_bg_on != 0 && vgc_cm_mode != 0 && !vgc_mark_forked
+			&& C.vgc_atomic_load_u32(&vgc_cm_bg_state) != 2 && vgc_mark_last_ns >= vgc_cm_bg_gate_ns
+	}
+	return false
+}
+
 // vgc_cm_bg_main is the driver thread (https://github.com/cx-home/v/issues/141 S2): never
 // registered, holds no mutator roots, allocates nothing from the heap (as a pool thread,
 // vgc_mark_worker_main). It waits on vgc_cm_bg_go and runs each handed cycle's tail from
