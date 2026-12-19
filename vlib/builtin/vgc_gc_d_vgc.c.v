@@ -11129,6 +11129,17 @@ __global vgc_tm_ppb = u64(0)
 __global vgc_tm_pf = u64(0)
 __global vgc_tm_pfb = u64(0)
 __global vgc_tm_cls = [136]u64{}
+// https://github.com/cx-home/v/issues/140 S0 (VGC_GCTRACE=3, a read only): the same
+// counts by span class and scan kind (sc = class * 2 + noscan). The step's spans
+// from central.partial (cpp / cppb: their free slots' bytes) and fresh (cpf /
+// cpfb), and after the mark the free slots of partly-live spans (cfi / cnf), of
+// which those on no central list (cof / cno) and those in settled spans (cst).
+// (cpp / cppb / cpf / cpfb are declared beside vgc_central_get_span, which counts them)
+__global vgc_tm_cfi = [136]u64{}
+__global vgc_tm_cnf = [136]u64{}
+__global vgc_tm_cof = [136]u64{}
+__global vgc_tm_cno = [136]u64{}
+__global vgc_tm_cst = [136]u64{}
 
 fn vgc_tm_span_marked(span &VGC_Span) u64 {
 	if span.mark_bits == unsafe { nil } {
@@ -11201,6 +11212,20 @@ fn vgc_tm_split_emit() {
 		nfi++
 		if span.class_idx < 136 {
 			vgc_tm_cls[span.class_idx] += unmarked
+		}
+		if vgc_gctrace >= 3 {
+			sc := int(span.class_idx) * 2 + if span.noscan { 1 } else { 0 }
+			if sc < 136 {
+				vgc_tm_cfi[sc] += unmarked
+				vgc_tm_cnf[sc]++
+				if span.on_central == 0 {
+					vgc_tm_cof[sc] += unmarked
+					vgc_tm_cno[sc]++
+				}
+				if vgc_perm_settled(span) {
+					vgc_tm_cst[sc] += unmarked
+				}
+			}
 		}
 	}
 	// (iv): the cache slots' spans (and each class's shared span), stamped by
@@ -11302,10 +11327,64 @@ fn vgc_tm_split_emit() {
 		vgc_tm_cls[best] = 0
 	}
 	C.vgc__ws(c'\n')
+	if vgc_gctrace >= 3 {
+		vgc_tm_cls_emit()
+	}
 	C.vgc_atomic_store_u64(&vgc_tm_pp, 0)
 	C.vgc_atomic_store_u64(&vgc_tm_ppb, 0)
 	C.vgc_atomic_store_u64(&vgc_tm_pf, 0)
 	C.vgc_atomic_store_u64(&vgc_tm_pfb, 0)
+}
+
+// One line a span class and scan kind that the step or the mark touched
+// (https://github.com/cx-home/v/issues/140 S0): `cls sz=<slot bytes> ns=<noscan>
+// fi=<free bytes in partly-live spans> nf=<those spans> off=<of fi, on no central
+// list> noff=<those spans> st=<of fi, in settled spans> pp=<spans the step took
+// from central.partial> ppb=<their free bytes> pf=<fresh spans> pfb=<their bytes>`.
+// Bytes, not KB: a 16 B class's step is under 1 KB a span.
+fn vgc_tm_cls_emit() {
+	for sc in 0 .. 136 {
+		pp := C.vgc_atomic_load_u64(&vgc_tm_cpp[sc])
+		ppb := C.vgc_atomic_load_u64(&vgc_tm_cppb[sc])
+		pf := C.vgc_atomic_load_u64(&vgc_tm_cpf[sc])
+		pfb := C.vgc_atomic_load_u64(&vgc_tm_cpfb[sc])
+		if vgc_tm_cnf[sc] != 0 || pp != 0 || pf != 0 {
+			C.vgc__ws(c'[gc ')
+			C.vgc__wdec(u64(vgc_heap.gc_cycle))
+			C.vgc__ws(c'] cls sz=')
+			C.vgc__wdec(u64(C.vgc_get_class_size(sc / 2)))
+			C.vgc__ws(c' ns=')
+			C.vgc__wdec(u64(sc % 2))
+			C.vgc__ws(c' fi=')
+			C.vgc__wdec(vgc_tm_cfi[sc])
+			C.vgc__ws(c' nf=')
+			C.vgc__wdec(vgc_tm_cnf[sc])
+			C.vgc__ws(c' off=')
+			C.vgc__wdec(vgc_tm_cof[sc])
+			C.vgc__ws(c' noff=')
+			C.vgc__wdec(vgc_tm_cno[sc])
+			C.vgc__ws(c' st=')
+			C.vgc__wdec(vgc_tm_cst[sc])
+			C.vgc__ws(c' pp=')
+			C.vgc__wdec(pp)
+			C.vgc__ws(c' ppb=')
+			C.vgc__wdec(ppb)
+			C.vgc__ws(c' pf=')
+			C.vgc__wdec(pf)
+			C.vgc__ws(c' pfb=')
+			C.vgc__wdec(pfb)
+			C.vgc__ws(c'\n')
+		}
+		vgc_tm_cfi[sc] = 0
+		vgc_tm_cnf[sc] = 0
+		vgc_tm_cof[sc] = 0
+		vgc_tm_cno[sc] = 0
+		vgc_tm_cst[sc] = 0
+		C.vgc_atomic_store_u64(&vgc_tm_cpp[sc], 0)
+		C.vgc_atomic_store_u64(&vgc_tm_cppb[sc], 0)
+		C.vgc_atomic_store_u64(&vgc_tm_cpf[sc], 0)
+		C.vgc_atomic_store_u64(&vgc_tm_cpfb[sc], 0)
+	}
 }
 
 fn vgc_tm_note_start() {

@@ -9809,6 +9809,13 @@ fn vgc_span_alloc_obj(mut span VGC_Span) voidptr {
 // Central free list operations (translated from Go's mcentral)
 // ============================================================
 
+// https://github.com/cx-home/v/issues/140 S0 (VGC_GCTRACE=3): the step's spans by
+// span class and scan kind, from central.partial and fresh (vgc_tm_cls_emit)
+__global vgc_tm_cpp = [136]u64{}
+__global vgc_tm_cppb = [136]u64{}
+__global vgc_tm_cpf = [136]u64{}
+__global vgc_tm_cpfb = [136]u64{}
+
 // Get a span with free objects for the given span class
 fn vgc_central_get_span(span_class int) &VGC_Span {
 	central := unsafe { &vgc_heap.central[span_class] }
@@ -9852,6 +9859,14 @@ fn vgc_central_get_span(span_class int) &VGC_Span {
 			C.vgc_atomic_add_u64(&vgc_tm_pp, 1)
 			if span.nelems > span.alloc_count {
 				C.vgc_atomic_add_u64(&vgc_tm_ppb, u64(span.nelems - span.alloc_count) * u64(span.elem_size))
+			}
+			if vgc_gctrace >= 3 && span_class < 136 {
+				// https://github.com/cx-home/v/issues/140 S0: the same by class
+				C.vgc_atomic_add_u64(&vgc_tm_cpp[span_class], 1)
+				if span.nelems > span.alloc_count {
+					fb := u64(span.nelems - span.alloc_count) * u64(span.elem_size)
+					C.vgc_atomic_add_u64(&vgc_tm_cppb[span_class], fb)
+				}
 			}
 		}
 		return span
@@ -9901,6 +9916,12 @@ fn vgc_central_get_fresh(span_class int) &VGC_Span {
 		// https://github.com/cx-home/v/issues/125 V5a: a fresh span's slots
 		C.vgc_atomic_add_u64(&vgc_tm_pf, 1)
 		C.vgc_atomic_add_u64(&vgc_tm_pfb, u64(new_span.nelems) * u64(new_span.elem_size))
+		if vgc_gctrace >= 3 && span_class < 136 {
+			// https://github.com/cx-home/v/issues/140 S0: the same by class
+			C.vgc_atomic_add_u64(&vgc_tm_cpf[span_class], 1)
+			nb := u64(new_span.nelems) * u64(new_span.elem_size)
+			C.vgc_atomic_add_u64(&vgc_tm_cpfb[span_class], nb)
+		}
 	}
 	if C.vgc_start_ladder_on() != 0 {
 		vgc_start_ladder_check()
