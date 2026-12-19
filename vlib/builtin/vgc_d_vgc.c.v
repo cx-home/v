@@ -7415,13 +7415,17 @@ const vgc_pool_trim_max_examined = 2048
 // its tail (its oldest end) until the hot pool is at most vgc_pool_floor():
 // vgc_pool_floor_min, or 1/vgc_pool_floor_marked_div of the marked set when
 // that is more, so a large live set keeps a proportional pool and does not
-// recommit its whole working pool every cycle. The same decommit and examine
-// budgets bound it (shared with the aged pass), so its STW cost stays flat.
+// recommit its whole working pool every cycle. Every span it examines it
+// decommits, so it has its own decommit budget, vgc_pool_floor_max_decommits
+// a cycle: the aged pass's 128 (shared) stopped the row's ~200 pooled 22 KB
+// spans at 1.45 MB (vgc_pool_paced_floor_test, pbm1 cell a1), and a decommit
+// is one mmap(MAP_FIXED) while the recommit is only the next touch's fault.
 // Oversized spans are left to the aged pass and the over-goal rule.
 // VGC_POOL_FLOOR_KB sets the minimum (decimal KB); 0 switches the pass off.
 __global vgc_pool_floor_min = u64(256 * 1024)
 
 const vgc_pool_floor_marked_div = u64(64)
+const vgc_pool_floor_max_decommits = 512
 
 fn vgc_pool_floor() u64 {
 	share := C.vgc_atomic_load_u64(&vgc_heap.heap_marked) / vgc_pool_floor_marked_div
@@ -7489,17 +7493,14 @@ fn vgc_pool_trim() {
 		return
 	}
 	floor := vgc_pool_floor()
-	for idx := vgc_max_pooled_pages; idx >= 1 && vgc_heap.pool_bytes > floor; idx-- {
-		if decommits >= vgc_pool_trim_max_decommits || examined >= vgc_pool_trim_max_examined {
-			break
-		}
+	mut fd := 0
+	for idx := vgc_max_pooled_pages; idx >= 1 && vgc_heap.pool_bytes > floor
+		&& fd < vgc_pool_floor_max_decommits; idx-- {
 		mut s := vgc_heap.free_spans_tail[idx]
-		for s != unsafe { nil } && vgc_heap.pool_bytes > floor
-			&& decommits < vgc_pool_trim_max_decommits && examined < vgc_pool_trim_max_examined {
-			examined++
+		for s != unsafe { nil } && vgc_heap.pool_bytes > floor && fd < vgc_pool_floor_max_decommits {
 			prv := s.prev
 			vgc_pool_trim_decommit(mut s)
-			decommits++
+			fd++
 			s = unsafe { prv }
 		}
 	}
