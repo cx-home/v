@@ -8513,6 +8513,16 @@ fn vgc_frag_gate_defers(nbytes usize) bool {
 		C.vgc_gctrace_gate(u64(cycle), 9, marked, live, goal)
 	}
 	C.vgc_atomic_store_u32(&vgc_defrag_pending, 1)
+	if vgc_cm_gate_bg() {
+		// https://github.com/cx-home/v/issues/141 S2c: as the grow gate's (S2b) — the defrag
+		// runs in the next cycle's sweep (vgc_do_sweep, under its stop 2 on the driver) and
+		// this carve goes ahead. Inline, the frag gate's forced collection held the carving
+		// thread for its whole middle: pbm1 ds222d/re1 on22 (8.67 ms, the read's only commit
+		// over 8.6 ms) ran [gate 57] probe=9 right after S2b's pulled goal (goal = live).
+		C.vgc_atomic_store_u64(&vgc_heap.next_gc, live)
+		_ = C.vgc_atomic_add_u64(&vgc_cm_gate_bg_n, 1)
+		return false
+	}
 	return true
 }
 
