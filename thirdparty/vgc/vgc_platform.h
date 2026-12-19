@@ -1400,6 +1400,8 @@ static inline uint64_t vgc_dsc_get(int k) { return __atomic_load_n(&vgc_dsc[k < 
 static inline void vgc_dsc_reset(void) { for (int k = 0; k < 24; k++) __atomic_store_n(&vgc_dsc[k], 0, __ATOMIC_RELAXED); }
 static inline void vgc_dsc_spin_note(void) { __atomic_fetch_add(&vgc_dsc[16], 1, __ATOMIC_RELAXED); }
 static inline void vgc_dsc_time_note(int k, uint64_t ns) { __atomic_fetch_add(&vgc_dsc[k < 24 ? k : 0], ns, __ATOMIC_RELAXED); }
+// https://github.com/cx-home/v/issues/142: where counter k lies (vgc_counter_word_selftest)
+static inline uint64_t* vgc_dsc_word(int k) { return &vgc_dsc[k < 24 ? k : 0]; }
 
 // cx-home/v#42: the calling thread's CPU time, the pacer's measure of what a
 // collection cost. Wall time counts the cycles a busy box keeps the collector
