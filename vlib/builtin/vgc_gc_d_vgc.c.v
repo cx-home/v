@@ -565,6 +565,7 @@ fn vgc_gc_start() {
 			// https://github.com/cx-home/v/issues/124: the settled set after the
 			// promotion, deferred and named passes, before the re-mark's union
 			vgc_settled_verify(C.vgc_atomic_load_u64(&vgc_settled_bytes))
+			vgc_pborn_verify_marked() // https://github.com/cx-home/v/issues/134 slice V5b
 		}
 		if vgc_perm_on != 0 || vgc_minor_this_cycle {
 			vgc_cm_verify(self_idx)
@@ -4591,6 +4592,7 @@ fn vgc_gc_start_concurrent() {
 		// https://github.com/cx-home/v/issues/124: after the deferred and named
 		// passes, before the re-mark's union
 		vgc_settled_verify(C.vgc_atomic_load_u64(&vgc_settled_bytes))
+		vgc_pborn_verify_marked() // https://github.com/cx-home/v/issues/134 slice V5b
 	}
 	vgc_cm_verify(self_idx)
 	vgc_ph[5] = C.vgc_now_ns()

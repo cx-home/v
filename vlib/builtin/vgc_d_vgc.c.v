@@ -2810,18 +2810,16 @@ __global vgc_pborn_once = 1
 // cleared them: vgc_perm_unsettle) and cleared by every event that could put
 // another object in the span, as a settled span's are (vgc_perm_unsettle:
 // an acquisition, an explicit free, a promotion into it).
-// OFF by default (VGC_PBORN_PAGES=1 turns it on): the skip also needs every
-// allocated object of the span MARKED in the cycle, and one window leaves a
-// born object unmarked — a concurrent cycle's first stop that freezes its
-// builder inside the allocator after vgc_alloc_black_hook (phase off: no
-// mark) and before the permanent bit (the clear walk copies a perm_bits
-// without it). Its born parent's scan marked it before; with the byte set
-// that word is dropped, and the sweep frees the object once its span has
-// filled (the keeper's read,
-// https://github.com/cx-home/v/issues/134#issuecomment-7855779994). The
-// switch goes on by default with the mark set in vgc_pborn_alloc after the
-// permanent bit and a test that parks a builder in that window.
-__global vgc_pborn_pages = 0
+// The skip also needs every allocated object of the span MARKED in the
+// cycle (the sweep frees allocated and unmarked, permanent or not): slice V5b
+// — the mark vgc_pborn_alloc sets after the permanent bit, which closes the
+// one window that left a born object unmarked (the keeper's read,
+// https://github.com/cx-home/v/issues/134#issuecomment-7855779994; the window
+// was open with this switch off as well, since the full path drops the same
+// word after its lookup). The verifier build checks it before every sweep
+// (vgc_pborn_verify_marked). VGC_PBORN_PAGES=0 leaves the byte to the first
+// sweep.
+__global vgc_pborn_pages = 1
 __global vgc_pborn_read_now = false
 // a born span was made since the last stop (its pages join the range's bitmap)
 __global vgc_pborn_spans_new = false
@@ -2840,7 +2838,7 @@ fn vgc_pborn_init() {
 	e1 := C.getenv(c'VGC_PBORN_ONCE')
 	vgc_pborn_once = if e1 != unsafe { nil } && unsafe { e1[0] } == `0` { 0 } else { 1 }
 	e2 := C.getenv(c'VGC_PBORN_PAGES')
-	vgc_pborn_pages = if e2 != unsafe { nil } && unsafe { e2[0] } == `1` { 1 } else { 0 }
+	vgc_pborn_pages = if e2 != unsafe { nil } && unsafe { e2[0] } == `0` { 0 } else { 1 }
 }
 
 // vgc_malloc_permanent answers n bytes, zeroed, of an object born permanent
@@ -3051,6 +3049,35 @@ fn vgc_pborn_alloc(n usize, noscan bool, zero_fill bool) voidptr {
 				_ = C.vgc_atomic_fetch_or_u8(&u8(voidptr(usize(pb) + 136 + b)), m)
 			}
 			_ = C.vgc_atomic_fetch_or_u8(&u8(voidptr(usize(pb) + b)), m)
+			// https://github.com/cx-home/v/issues/134 slice V5b: a permanent
+			// object is never marked by a scan — a word that names one is
+			// dropped (vgc_scan_perm_obj) — so it must hold its mark bit at
+			// every sweep, and two things give it: a cycle's clear walk, which
+			// starts a permanent span's mark bits from perm_bits under the
+			// first stop, and this store. The clear walk misses the object of
+			// a builder that the first stop froze before the store above
+			// (allocation bit set; vgc_alloc_black_hook read the phase off,
+			// or set a mark the clear walk then wrote over): it was freed at
+			// that cycle's sweep once its span had filled, while its born
+			// parent named it (vgc_perm_born_park_test). A cycle's start
+			// stores its phase before its first stop, so after the permanent
+			// bit: the phase off — the next clear walk copies the bit; the
+			// phase on — the clear walk has run without the bit, or will run
+			// with it, and the mark set here stands or is written again.
+			// A mutator the collector's stop holds does not run, so this
+			// never meets the clear walk's plain store. Not counted as a
+			// birth inside the mark (vgc_cm_born_add): the hook counted it
+			// when it set the bit, and a permanent object's bytes are
+			// vgc_perm_bytes' below.
+			$if !vgc_pborn_mark_off ? { // TEETH KNOB (testing only): vgc_perm_born_park_test b, c
+				if C.vgc_atomic_load_u32(&vgc_heap.gc_phase) != vgc_phase_off
+					&& span.mark_bits != nil {
+					mb := &u8(voidptr(usize(span.mark_bits) + b))
+					if (*mb & m) == 0 {
+						_ = C.vgc_atomic_fetch_or_u8(mb, m)
+					}
+				}
+			}
 		}
 		slot := usize(span.elem_size)
 		if zero_fill {
@@ -3066,6 +3093,37 @@ fn vgc_pborn_alloc(n usize, noscan bool, zero_fill bool) voidptr {
 		return ptr
 	} $else {
 		return unsafe { nil }
+	}
+}
+
+// vgc_pborn_verify_marked (-d vgc_cm_verify; under the stop, the cycle's mark
+// complete, before the verifier's re-mark adds to the mark bits and before
+// the sweep): every allocated permanent object of a born span is marked
+// (https://github.com/cx-home/v/issues/134 slice V5b). An object without its
+// permanent bit — its builder frozen inside the allocator — is not read: its
+// span is the class's current one, in flight, and the sweep passes it by.
+// Abort 0x1349 (the span's base | 2).
+fn vgc_pborn_verify_marked() {
+	$if vgc_cm_verify ? {
+		if vgc_minor_this_cycle {
+			return // a minor cycle clears no mark and sweeps no old object
+		}
+		n := C.vgc_atomic_load_u64(&vgc_pborn_n)
+		for i in 0 .. n {
+			span := unsafe { vgc_pborn_spans[i] }
+			if span == unsafe { nil } || !span.pborn || span.perm == 0 || !span.in_use
+				|| span.perm_bits != unsafe { vgc_pborn_bufs[i] }
+				|| span.alloc_bits == unsafe { nil } || span.mark_bits == unsafe { nil } {
+				continue
+			}
+			nb := (span.nelems + 7) / 8
+			for b in 0 .. nb {
+				if unsafe { span.alloc_bits[b] & span.perm_bits[b] & ~span.mark_bits[b] } != 0 {
+					C.vgc_say(0x1349, u64(span.base) | 2) // a permanent object of a born span that is not marked
+					C.abort()
+				}
+			}
+		}
 	}
 }
 
