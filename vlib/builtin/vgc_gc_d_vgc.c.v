@@ -11022,6 +11022,10 @@ fn vgc_update_trigger() {
 			vgc_acct_flush_cur = f
 		}
 	}
+	// https://github.com/cx-home/v/issues/140 slice S2: one counted thread follows the budget too
+	if vgc_acct_flush_one_div > 0 && vgc_acct_threads <= 1 && goal > marked {
+		vgc_acct_flush_cur = vgc_acct_flush_one_for(goal - marked, vgc_acct_flush_one_div)
+	}
 	// cx-examples#249: many slow threads (vgc_acct_flush_slow_for)
 	flush_counted := vgc_acct_flush_cur // the one counted thread keeps this flush
 	slow_live := u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads))
@@ -11047,6 +11051,23 @@ fn vgc_update_trigger() {
 			vgc_cache(li).flush_at = if li == vgc_acct_fast_idx { flush_counted } else { vgc_acct_flush_cur }
 		}
 	}
+}
+
+// vgc_acct_flush_one_for is the flush of a cycle one thread allocated in: budget / d, at least
+// vgc_acct_flush_min, at most vgc_acct_flush; d = 0 keeps vgc_acct_flush
+// (https://github.com/cx-home/v/issues/140 slice S2).
+fn vgc_acct_flush_one_for(budget u64, d u64) u64 {
+	if d == 0 {
+		return vgc_acct_flush
+	}
+	mut f := budget / d
+	if f < vgc_acct_flush_min {
+		f = vgc_acct_flush_min
+	}
+	if f > vgc_acct_flush {
+		f = vgc_acct_flush
+	}
+	return f
 }
 
 // ============================================================

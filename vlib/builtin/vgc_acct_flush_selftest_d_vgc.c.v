@@ -202,3 +202,59 @@ pub fn vgc_acct_flush_selftest() u32 {
 	vgc_aft_sink = usize(live)
 	return 3
 }
+
+// vgc_acct_flush_one_selftest (https://github.com/cx-home/v/issues/140 slice S2): a cycle one thread
+// allocated in sets the flush to budget / vgc_acct_flush_one_div, between 64 KB and 1 MB, and
+// keeps 1 MB with the divisor 0. Returns 0, else the failed check: 1 no slot; 2 the formula
+// (1,145 KB / 2, / 4, / 16, a small budget's 64 KB, a large one's 1 MB, d = 0); 3 with d = 16
+// over an 8 MB live set the flush stayed 1 MB; 4 it fell under 64 KB; 5 with d = 0 it left 1 MB.
+pub fn vgc_acct_flush_one_selftest() u32 {
+	if C.vgc_get_cache_idx() < 0 {
+		return 1
+	}
+	b := u64(1145) * 1024
+	if vgc_acct_flush_one_for(b, 2) != b / 2 || vgc_acct_flush_one_for(b, 4) != b / 4
+		|| vgc_acct_flush_one_for(b, 16) != b / 16
+		|| vgc_acct_flush_one_for(u64(512) * 1024, 16) != vgc_acct_flush_min
+		|| vgc_acct_flush_one_for(u64(64) << 20, 4) != vgc_acct_flush
+		|| vgc_acct_flush_one_for(b, 0) != vgc_acct_flush {
+		return 2
+	}
+	d0 := vgc_acct_flush_one_div
+	otp := vgc_one_thread_pct
+	vgc_one_thread_pct = 50
+	defer {
+		vgc_acct_flush_one_div = d0
+		vgc_one_thread_pct = otp
+	}
+	live := unsafe { malloc_noscan(8 * 1024 * 1024) }
+	vgc_acct_flush_one_div = 16
+	vgc_force_collect()
+	for _ in 0 .. 2 * 1024 * 1024 / 64 {
+		_ = unsafe { malloc_noscan(64) }
+	}
+	vgc_force_collect()
+	one := vgc_acct_flush_cur
+	if one >= vgc_acct_flush {
+		C.printf(c'vgc_acct_flush_one_selftest: d = 16 left the flush at %llu B\n', one)
+		vgc_aft_sink = usize(live)
+		return 3
+	}
+	if one < vgc_acct_flush_min {
+		vgc_aft_sink = usize(live)
+		return 4
+	}
+	vgc_acct_flush_one_div = 0
+	for _ in 0 .. 2 * 1024 * 1024 / 64 {
+		_ = unsafe { malloc_noscan(64) }
+	}
+	vgc_force_collect()
+	if vgc_acct_flush_cur != vgc_acct_flush {
+		C.printf(c'vgc_acct_flush_one_selftest: d = 0 set the flush to %llu B\n',
+			vgc_acct_flush_cur)
+		vgc_aft_sink = usize(live)
+		return 5
+	}
+	vgc_aft_sink = usize(live)
+	return 0
+}

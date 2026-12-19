@@ -4934,6 +4934,13 @@ pub fn vgc_init() {
 			vgc_headroom_floor_lo1 = u64(l1k) * 1024
 		}
 	}
+	afo_env := C.getenv(c'VGC_ACCT_FLUSH_ONE_DIV')
+	if afo_env != unsafe { nil } {
+		afo := C.atoll(afo_env)
+		if afo >= 0 {
+			vgc_acct_flush_one_div = u64(afo)
+		}
+	}
 	afd_env := C.getenv(c'VGC_ACCT_FLUSH_DIV')
 	if afd_env != unsafe { nil } {
 		afd := C.atoll(afd_env)
@@ -10488,6 +10495,11 @@ const vgc_acct_flush = u64(1) << 20
 __global vgc_acct_flush_cur = u64(1048576)
 // vgc_acct_flush (a plain cast: a const or a shift leaves the global untyped in files checked before this one)
 __global vgc_acct_flush_div = u64(16)
+// https://github.com/cx-home/v/issues/140 slice S2: the flush of a cycle ONE thread allocated in —
+// (goal - marked) / this, between vgc_acct_flush_min and vgc_acct_flush (vgc_acct_flush_one_for).
+// One thread hides up to one flush from the pacer: with the fixed 1 MB under a ~1.1 MB budget
+// the trigger came up to a whole budget late. 0 keeps the fixed 1 MB. VGC_ACCT_FLUSH_ONE_DIV=<n>.
+__global vgc_acct_flush_one_div = u64(0)
 // cx-home/v#77: the flush a thread registered since the last stop uses — the
 // cycle's budget / vgc_acct_flush_div, at least vgc_acct_flush_min — whatever
 // the stop set vgc_acct_flush_cur to. A stop that one thread allocated in keeps
