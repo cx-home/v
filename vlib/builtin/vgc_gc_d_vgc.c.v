@@ -8656,7 +8656,11 @@ fn vgc_do_sweep() {
 	}
 	if C.vgc_atomic_load_u32(&vgc_eager_trim_pending) != 0 {
 		C.vgc_atomic_store_u32(&vgc_eager_trim_pending, 0)
-		vgc_pool_trim_all()
+		if vgc_collect_trim_all {
+			vgc_pool_trim_all()
+		} else {
+			vgc_pool_trim() // https://github.com/cx-home/v/issues/139 slice S0
+		}
 	} else {
 		vgc_pool_trim()
 	}
