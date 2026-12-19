@@ -14,6 +14,9 @@
 //   3. a grown heap whose scaled pause is under own -> the scaled pause
 //   4. own under P -> P
 //   5. M0 0 -> P
+//   6. https://github.com/cx-home/v/issues/141: pbm1 ds222b/a1 trace4's gc 56 (P 446 us over
+//      8 MB, an 81 MB cycle with stops 2,690 us and own 12,216 us; the stop-the-world fulls
+//      its back-off sent paused 11.8-16.0 ms) -> own, so 2 x stops does not back off
 //
 // Run: ./v -gc e test bench/parallel-alloc/vgc_cm_ref_rule_test.v
 module main

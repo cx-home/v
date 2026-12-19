@@ -2411,6 +2411,14 @@ pub fn vgc_cm_ref_selftest() u32 {
 	if vgc_cm_ref_ns(2000 * us, 0, 8 * mb, 50000 * us) != 2000 * us {
 		return 5
 	}
+	// https://github.com/cx-home/v/issues/141: pbm1 ds222b/a1 trace4's gc 56 — P 446 us over
+	// 8 MB (gc 10), an 81 MB concurrent cycle whose stops read 2,690 us and stops + mark
+	// 12,216 us. The stop-the-world fulls that its back-off sent paused 11,849-15,994 us at
+	// 93-118 MB: own was right and the pause scaled by the marked sets (~4.5 ms) was 2.5x
+	// low. The reference is own, so 2 x 2,690 us does not back off.
+	if vgc_cm_ref_ns(446 * us, 8 * mb, 81 * mb, 12216 * us) != 12216 * us {
+		return 6
+	}
 	return 0
 }
 
