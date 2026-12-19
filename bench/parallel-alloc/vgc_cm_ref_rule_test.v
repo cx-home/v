@@ -4,14 +4,15 @@
 // P (the last stop-the-world full's pause), M0 (its marked set), M (this cycle's marked set)
 // and own (this cycle's two stops plus its own mark):
 //   ref = P                              when M <= M0 or M0 == 0
-//   ref = max(P, min(P x M / M0, own))   when M > M0
+//   ref = max(P, own)                    when M > M0 (https://github.com/cx-home/v/issues/141;
+//                                        #119 had max(P, min(P x M / M0, own)))
 // The back-off's rule is unchanged: back off when 2 x (stop1 + stop2) >= ref.
 // Rows (vgc_cm_ref_selftest, module builtin; 0 = ok, else the first failed row):
 //   1. pbm1's red run (pv119c/red-1.out): P 1,570 us over 879 KB, a 38 MB concurrent cycle
 //      whose stops + mark read 37,008 us -> 37,008 us (the pause scaled by the marked sets
 //      alone reads about 69 ms: half the pause becomes about a quarter, a weaker bound)
 //   2. M <= M0 -> P
-//   3. a grown heap whose scaled pause is under own -> the scaled pause
+//   3. a grown heap whose scaled pause is under own -> own (#119 read the scaled pause)
 //   4. own under P -> P
 //   5. M0 0 -> P
 //   6. https://github.com/cx-home/v/issues/141: pbm1 ds222b/a1 trace4's gc 56 (P 446 us over

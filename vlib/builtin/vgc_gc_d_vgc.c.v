@@ -4713,8 +4713,8 @@ fn vgc_gc_start_concurrent() {
 	vgc_cm_stop2_ns = vgc_gc_last_end - t_stop2
 	vgc_cm_pause_ns = vgc_cm_stop1_ns + vgc_cm_stop2_ns
 	// the feedback (vgc_cm_backoff): this cycle's stops against the last
-	// stop-the-world pause (https://github.com/cx-home/v/issues/119: over a grown marked set,
-	// that pause scaled to it and bounded by this cycle's stops plus its own mark,
+	// stop-the-world pause (https://github.com/cx-home/v/issues/119, https://github.com/cx-home/v/issues/141:
+	// over a grown marked set, this cycle's stops plus its own mark, never under that pause;
 	// vgc_cm_ref_ns)
 	if vgc_cm_mode == 2 && vgc_stw_last_pause_ns > 0 {
 		cm_own_ns := vgc_cm_pause_ns + cm_own_mark_ns

@@ -2369,20 +2369,19 @@ pub fn vgc_stw_last_pause_probe() u64 {
 // last stop-the-world full's pause and marked set, m this cycle's marked set, own this
 // cycle's two stops plus its own mark (what a stop-the-world full over the same marked set
 // does: roots, count and sweep, plus the mark). Over a marked set no larger than m0 (or with
-// no m0) the measured pause is the reference. Over a larger one the pause scaled by the
-// marked sets, bounded by own — the scaling alone is no measurement (a start-up full costs
-// 1.6 ms a MB against the steady 0.94, so it turned half the pause into about a quarter) —
-// and never under p: a cycle the pause kept concurrent stays concurrent.
+// no m0) the measured pause is the reference. Over a larger one it is own, never under p: a
+// cycle the pause kept concurrent stays concurrent. The pause scaled by the marked sets is
+// no measurement in either direction: a start-up full costs 1.6 ms a MB against the steady
+// 0.94 (#119: twice too high), and a mark costs 0.058 ms a MB at 8 MB against 0.127 at 93 MB
+// (https://github.com/cx-home/v/issues/141, pbm1 ds222b/a1 trace4: 2.5x too low — its back-off
+// sent 8 stop-the-world fulls of 11.8-16.0 ms, the whole mark inside the pause, where own
+// read 12.2 ms). Over a grown heap the rule reads: back off when the two stops cost as much
+// as the mark they moved out of the stop.
 fn vgc_cm_ref_ns(p u64, m0 u64, m u64, own u64) u64 {
 	if m0 == 0 || m <= m0 {
 		return p
 	}
-	scaled := u64(f64(p) * (f64(m) / f64(m0)))
-	mut r := if scaled < own { scaled } else { own }
-	if r < p {
-		r = p
-	}
-	return r
+	return if own > p { own } else { p }
 }
 
 // vgc_cm_ref_selftest checks vgc_cm_ref_ns (bench/parallel-alloc/vgc_cm_ref_rule_test.v):
@@ -2399,8 +2398,8 @@ pub fn vgc_cm_ref_selftest() u32 {
 	if vgc_cm_ref_ns(2000 * us, 4 * mb, 3 * mb, 50000 * us) != 2000 * us {
 		return 2
 	}
-	// a grown heap whose scaled pause is under own: the scaled pause
-	if vgc_cm_ref_ns(1000 * us, 1 * mb, 4 * mb, 10000 * us) != 4000 * us {
+	// a grown heap whose scaled pause (4 ms) is under own: own (https://github.com/cx-home/v/issues/141)
+	if vgc_cm_ref_ns(1000 * us, 1 * mb, 4 * mb, 10000 * us) != 10000 * us {
 		return 3
 	}
 	// own under the measured pause: the measured pause
