@@ -1,42 +1,46 @@
+@[has_globals]
 module edwards25519
 
-import sync
+// the C atomics declarations (C.atomic_load_ptr / C.atomic_store_ptr)
+import sync.stdatomic as _
 
-struct BasepointTablePrecomp {
-mut:
-	table    []AffineLookupTable
-	initonce sync.Once
-}
+// The two base-point tables are built on first use and published once a
+// process (https://github.com/cx-home/cx-platform-fabric/issues/33): each
+// call allocated a fresh holder with a fresh sync.Once, so every
+// scalar_base_mult rebuilt the 32 affine tables (256 point doublings) and
+// every verify rebuilt the NAF table — about 0.7 ms an Ed25519 key
+// derivation or sign. Two threads that race on the first use each build a
+// table and the last store wins; both are the same values. Not a const: a
+// const is built before main by every program that links the module
+// (https://github.com/cx-home/cx-private/issues/2068).
+__global g_ed25519_basepoint_table voidptr
+__global g_ed25519_basepoint_naf_table voidptr
 
 // basepoint_table is a set of 32 affineLookupTables, where table i is generated
 // from 256i * basepoint. It is precomputed the first time it's used.
 fn basepoint_table() []AffineLookupTable {
-	mut bpt := &BasepointTablePrecomp{
-		table:    []AffineLookupTable{len: 32}
-		initonce: sync.new_once()
+	p := C.atomic_load_ptr(unsafe { voidptr(&g_ed25519_basepoint_table) })
+	if p != unsafe { nil } {
+		return unsafe { *&[]AffineLookupTable(p) }
 	}
+	t := &[]AffineLookupTable{}
+	unsafe {
+		*t = basepoint_table_build()
+	}
+	C.atomic_store_ptr(unsafe { voidptr(&g_ed25519_basepoint_table) }, voidptr(t))
+	return *t
+}
 
-	// replaced to use do_with_param on newest sync lib
-	/*
-	bpt.initonce.do(fn [mut bpt] () {
-		mut p := new_generator_point()
-		for i := 0; i < 32; i++ {
-			bpt.table[i].from_p3(p)
-			for j := 0; j < 8; j++ {
-				p.add(p, p)
-			}
+fn basepoint_table_build() []AffineLookupTable {
+	mut table := []AffineLookupTable{len: 32}
+	mut p := new_generator_point()
+	for i := 0; i < 32; i++ {
+		table[i].from_p3(p)
+		for j := 0; j < 8; j++ {
+			p.add(p, p)
 		}
-	})*/
-	bpt.initonce.do_with_param(fn (mut o BasepointTablePrecomp) {
-		mut p := new_generator_point()
-		for i := 0; i < 32; i++ {
-			o.table[i].from_p3(p)
-			for j := 0; j < 8; j++ {
-				p.add(p, p)
-			}
-		}
-	}, bpt)
-	return bpt.table
+	}
+	return table
 }
 
 // scalar_base_mult sets v = x * B, where B is the canonical generator, and
@@ -135,18 +139,17 @@ pub fn (mut v Point) scalar_mult(mut x Scalar, q Point) Point {
 	return v
 }
 
-struct BasepointNaftablePrecomp {
-mut:
-	table    NafLookupTable8
-	initonce sync.Once
-}
-
+// basepoint_naf_table is the NAF table of the base point, built on first use
+// and published once (see g_ed25519_basepoint_table)
 fn basepoint_naf_table() NafLookupTable8 {
-	mut bnft := &BasepointNaftablePrecomp{}
-	bnft.initonce.do_with_param(fn (mut o BasepointNaftablePrecomp) {
-		o.table.from_p3(new_generator_point())
-	}, bnft)
-	return bnft.table
+	p := C.atomic_load_ptr(unsafe { voidptr(&g_ed25519_basepoint_naf_table) })
+	if p != unsafe { nil } {
+		return unsafe { *&NafLookupTable8(p) }
+	}
+	mut t := &NafLookupTable8{}
+	t.from_p3(new_generator_point())
+	C.atomic_store_ptr(unsafe { voidptr(&g_ed25519_basepoint_naf_table) }, voidptr(t))
+	return *t
 }
 
 // vartime_double_scalar_base_mult sets v = a * A + b * B, where B is the canonical

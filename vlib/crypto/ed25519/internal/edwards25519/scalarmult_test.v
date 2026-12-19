@@ -192,3 +192,15 @@ fn test_the_basepoint_table_is_built_once_a_process() {
 	assert a.len == 32 && b.len == 32
 	assert a.data == b.data, 'the base-point table was built again'
 }
+
+// the published tables are the tables a fresh build makes, and the NAF table
+// is published on its first use
+fn test_the_published_basepoint_tables_are_the_built_ones() {
+	assert basepoint_table() == basepoint_table_build()
+	n := basepoint_naf_table()
+	assert g_ed25519_basepoint_naf_table != unsafe { nil }
+	mut fresh := NafLookupTable8{}
+	fresh.from_p3(new_generator_point())
+	assert n == fresh
+	assert basepoint_naf_table() == fresh
+}
