@@ -4745,6 +4745,13 @@ pub fn vgc_init() {
 			vgc_headroom_cap = u64(cmb) * 1024 * 1024
 		}
 	}
+	pfl_env := C.getenv(c'VGC_POOL_FLOOR_KB')
+	if pfl_env != unsafe { nil } {
+		pfl := C.atoll(pfl_env)
+		if pfl >= 0 {
+			vgc_pool_floor_min = u64(pfl) * 1024
+		}
+	}
 	live_env := C.getenv(c'VGC_HEADROOM_LIVE_PCT')
 	if live_env != unsafe { nil } {
 		lp := C.atoll(live_env)
@@ -7398,6 +7405,29 @@ const vgc_pool_trim_age = u32(2)
 const vgc_pool_trim_max_decommits = 128
 const vgc_pool_trim_max_examined = 2048
 
+// https://github.com/cx-home/v/issues/139: the FLOOR pass. A workload that
+// re-pops its pool every cycle never lets a span age 2 cycles, so the aged
+// pass above returns nothing and the hot pool rides at what the last sweep
+// freed: cx-platform-connector#75's row (22 KB texts over ~15 MB marked,
+// ~88 paced cycles a run) read pool=4560KB on its last paced cycle, and only
+// an explicit gc_collect() (vgc_pool_trim_all) gave it back — 1.02 MB of the
+// row's peak. After the aged pass, a paced cycle now trims each hot chain from
+// its tail (its oldest end) until the hot pool is at most vgc_pool_floor():
+// vgc_pool_floor_min, or 1/vgc_pool_floor_marked_div of the marked set when
+// that is more, so a large live set keeps a proportional pool and does not
+// recommit its whole working pool every cycle. The same decommit and examine
+// budgets bound it (shared with the aged pass), so its STW cost stays flat.
+// Oversized spans are left to the aged pass and the over-goal rule.
+// VGC_POOL_FLOOR_KB sets the minimum (decimal KB); 0 switches the pass off.
+__global vgc_pool_floor_min = u64(256 * 1024)
+
+const vgc_pool_floor_marked_div = u64(64)
+
+fn vgc_pool_floor() u64 {
+	share := C.vgc_atomic_load_u64(&vgc_heap.heap_marked) / vgc_pool_floor_marked_div
+	return if share > vgc_pool_floor_min { share } else { vgc_pool_floor_min }
+}
+
 fn vgc_pool_trim() {
 	if vgc_heap.pool_bytes == 0 {
 		return
@@ -7452,6 +7482,25 @@ fn vgc_pool_trim() {
 			// blocker itself ages past vgc_pool_trim_age (<= 2 cycles), so the
 			// walk converges without paying for the young majority.
 			break
+		}
+	}
+	// v#139: the floor pass (see vgc_pool_floor_min).
+	if vgc_pool_floor_min == 0 {
+		return
+	}
+	floor := vgc_pool_floor()
+	for idx := vgc_max_pooled_pages; idx >= 1 && vgc_heap.pool_bytes > floor; idx-- {
+		if decommits >= vgc_pool_trim_max_decommits || examined >= vgc_pool_trim_max_examined {
+			break
+		}
+		mut s := vgc_heap.free_spans_tail[idx]
+		for s != unsafe { nil } && vgc_heap.pool_bytes > floor
+			&& decommits < vgc_pool_trim_max_decommits && examined < vgc_pool_trim_max_examined {
+			examined++
+			prv := s.prev
+			vgc_pool_trim_decommit(mut s)
+			decommits++
+			s = unsafe { prv }
 		}
 	}
 }
