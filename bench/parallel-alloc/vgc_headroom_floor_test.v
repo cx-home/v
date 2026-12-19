@@ -18,7 +18,14 @@
 //   - a negative value answers the floor and leaves it;
 //   - gc_set_headroom_floor_mb(0) answers 6 and clears it: the same churn collects adaptively
 //     again (at least twice the floored count);
-//   - the pure rule (an operator's pin is left as set): vgc_headroom_floor_selftest() == 0.
+//   - the pure rule (an operator's pin is left as set): vgc_headroom_floor_selftest() == 0;
+//   - the floor's cap (gc_set_headroom_floor_cap_mb): the floor never lifts the goal over the cap.
+//     cx's connector row marks 14 to 15 MB; the flat floor bought it 3 to 5 collections of 89 for
+//     2.25 MB of peak (https://github.com/cx-home/cx-platform-store/issues/212, cell
+//     pbm1-ps212p3c-t). With the floor at 6 MB under a cap of 12 MB the ~5 MB live set still
+//     collects once per 6 MB allocated; beside 6 MB the program holds (~11 MB marked) it collects
+//     as it does with no floor, within 15 %; the cap is answered, left by a negative value and
+//     cleared by 0.
 //
 // Run: ./v -gc vgc test bench/parallel-alloc/vgc_headroom_floor_test.v (VGC_NEXT_GC_MB unset)
 module main
@@ -101,4 +108,40 @@ fn test_a_floor_under_the_headroom_is_set_and_taken_back() {
 	assert per * 100 >= 6 * mb * 85 && per * 100 <= 6 * mb * 115, 'a 6 MB floor: ${per / 1024} KB allocated a collection'
 	assert beside <= floored, 'beside 32 MB held ${beside}, floored ${floored}: a floor, not a budget'
 	assert again >= floored * 2, 'cleared ${again}, floored ${floored}'
+}
+
+fn test_the_floor_does_not_lift_the_goal_over_its_cap() {
+	if os.getenv('VGC_NEXT_GC_MB') != '' || os.getenv('VGC_GC_PERCENT') != '' {
+		eprintln('skip: VGC_NEXT_GC_MB or VGC_GC_PERCENT is set')
+		return
+	}
+	$if !vgc ? {
+		eprintln('skip: not a vgc build')
+		return
+	}
+	mb := u64(1024 * 1024)
+	mut ring := [][]u8{len: ring_n}
+	assert gc_headroom_floor_cap_mb() == 0, 'no cap before a call'
+	assert gc_set_headroom_floor_mb(6) == 0
+	assert gc_set_headroom_floor_cap_mb(12) == 0
+	assert gc_set_headroom_floor_cap_mb(-1) == 12
+	assert gc_headroom_floor_cap_mb() == 12
+	small, s_bytes := churn_cycles(mut ring)
+	kept := hold(6)
+	capped, _ := churn_cycles(mut ring)
+	assert gc_set_headroom_floor_cap_mb(0) == 12
+	flat, _ := churn_cycles(mut ring)
+	assert gc_set_headroom_floor_mb(0) == 6
+	none, _ := churn_cycles(mut ring)
+	mut ksum := 0
+	for b in kept {
+		ksum += b[0]
+	}
+	assert ksum == 6 * 16
+	unsafe { kept.free() }
+	per := s_bytes / (small + 1)
+	eprintln('floor 6 MB under a 12 MB cap, 384 MB churned: ${small} collections at ~5 MB live (${per / 1024} KB a collection); beside 6 MB held ${capped} under the cap, ${flat} at the floor with no cap, ${none} with no floor')
+	assert per * 100 >= 6 * mb * 85 && per * 100 <= 6 * mb * 115, 'under the cap at ~5 MB live: ${per / 1024} KB allocated a collection'
+	assert capped * 100 >= none * 85 && capped * 100 <= none * 115, 'beside 6 MB held: ${capped} under the cap, ${none} with no floor'
+	assert capped * 2 >= flat * 3, 'beside 6 MB held: ${capped} under the cap, ${flat} at the flat floor'
 }
