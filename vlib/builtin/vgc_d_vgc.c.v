@@ -3806,6 +3806,63 @@ fn vgc_goal_floor_extra(extra u64, marked u64, floor u64) u64 {
 	return extra
 }
 
+// vgc_prog_headroom_floor is a floor under the growth the next collection waits for over its
+// marked set, while a program asks for one (gc_set_headroom_floor_mb,
+// https://github.com/cx-home/v/issues/125); 0: none, the pacing as it adapts. The goal floor above
+// is under the GOAL (a process that marks more grows less before a collection); this one is under
+// the HEADROOM: no more than one collection per `floor` bytes of growth whatever the marked set,
+// and fewer where the pacer's own terms ask for more. The flat budget below replaces every term,
+// so a process that marks 100 MB would collect every `budget` bytes under it; under this floor it
+// keeps its GOGC term. cx's journal append (bar 1's row of the issue: one thread, ~5 MB live,
+// 2 KB allocated a record, ~4 MB a millisecond) paced at the one-thread lift's 2 MB and collected
+// 805 times over 768,000 records, 521.6 ms against Python's 409.7; at a fixed 6 MB of headroom 256
+// times, 411.5 ms, its peak 18.14 MB against a bar of 18.62 (pbm1 cell p4j-t1; 4 MB misses the
+// time, 8 MB the peak). No rule of the pacer finds that size (the lift at the whole marked set was
+// read on 12-12 and held neither row); the store asks for it for the stretch of its append.
+// An operator's pin (VGC_NEXT_GC_MB, gc_pin_headroom_mb) is left as set: no floor under it.
+__global vgc_prog_headroom_floor = u64(0)
+
+// vgc_set_headroom_floor sets the floor (0 clears it) and answers the previous one.
+fn vgc_set_headroom_floor(bytes u64) u64 {
+	prev := vgc_prog_headroom_floor
+	vgc_prog_headroom_floor = bytes
+	return prev
+}
+
+// vgc_headroom_floor_extra answers the growth the next collection waits for: `extra`, or `floor`
+// when extra is under it and the headroom is not pinned.
+@[inline]
+fn vgc_headroom_floor_extra(extra u64, floor u64, pinned bool) u64 {
+	if !pinned && extra < floor {
+		return floor
+	}
+	return extra
+}
+
+// vgc_headroom_floor_selftest checks vgc_headroom_floor_extra
+// (bench/parallel-alloc/vgc_headroom_floor_test.v): 0 = ok, else the number of the first failed
+// case.
+pub fn vgc_headroom_floor_selftest() u32 {
+	mb := u64(1) << 20
+	// the journal row: a 2 MB lift under a 6 MB floor waits for 6 MB
+	if vgc_headroom_floor_extra(2 * mb, 6 * mb, false) != 6 * mb {
+		return 1
+	}
+	// a term over the floor stands (37 MB marked at GOGC 100)
+	if vgc_headroom_floor_extra(37 * mb, 6 * mb, false) != 37 * mb {
+		return 2
+	}
+	// no floor: the term
+	if vgc_headroom_floor_extra(2 * mb, 0, false) != 2 * mb {
+		return 3
+	}
+	// an operator's pin is left as set, under the floor or over it
+	if vgc_headroom_floor_extra(2 * mb, 6 * mb, true) != 2 * mb || vgc_headroom_floor_extra(8 * mb, 6 * mb, true) != 8 * mb {
+		return 4
+	}
+	return 0
+}
+
 // vgc_flat_budget_bytes is a flat budget between collections while a program asks for one
 // (gc_set_flat_budget_mb, https://github.com/cx-home/cx-platform-store/issues/99); 0: none, the
 // pacing as it is. vgc_flat_prev_marked is the marked set of the collection before (the smaller

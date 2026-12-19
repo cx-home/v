@@ -854,6 +854,42 @@ pub fn gc_flat_budget_mb() int {
 	}
 }
 
+// gc_set_headroom_floor_mb keeps the growth the collector's next collection waits for over its
+// marked set at `mb` MB or more until it is cleared, and answers the previous floor in MB: no more
+// than one collection per `mb` MB the program allocates over a steady live set, and fewer where
+// the pacer's own terms (the GOGC term, the adaptive headroom, the goal floor) already wait for
+// more. It differs from the two calls above: gc_set_goal_floor_mb floors the goal, so a process
+// that marks more of it grows less before a collection; gc_set_flat_budget_mb replaces every term,
+// so a process that marks much collects as often as one that marks little. This floor adds to
+// neither: a small live set gets `mb` MB of growth, a large one keeps its own term. An operator's
+// pin (VGC_NEXT_GC_MB, gc_pin_headroom_mb) is left as set, and a flat budget stands while it is
+// set; the soft heap limit and the arena capacity still clamp the goal. A bulk writer on one
+// thread keeps it for its stretch and gives the memory back after it (cx's journal append session,
+// https://github.com/cx-home/v/issues/125: 805 collections over 768,000 records at the adaptive
+// 2 MB, 256 at a 6 MB floor). 0 clears it; a negative value leaves it and answers it; 0 with no
+// collector that paces. It takes effect at the next collection's trigger (gc_hold_trigger_mb moves
+// the trigger now).
+pub fn gc_set_headroom_floor_mb(mb int) int {
+	$if vgc ? {
+		if mb < 0 {
+			return int(vgc_prog_headroom_floor / (1024 * 1024))
+		}
+		return int(vgc_set_headroom_floor(u64(mb) * 1024 * 1024) / (1024 * 1024))
+	} $else {
+		return 0
+	}
+}
+
+// gc_headroom_floor_mb answers the floor gc_set_headroom_floor_mb set, in MB (0: none, or with no
+// collector that paces).
+pub fn gc_headroom_floor_mb() int {
+	$if vgc ? {
+		return int(vgc_prog_headroom_floor / (1024 * 1024))
+	} $else {
+		return 0
+	}
+}
+
 // gc_pinned_headroom_mb answers the headroom the collector's pacer is pinned at, in MB (by
 // gc_pin_headroom_mb or VGC_NEXT_GC_MB); 0 while it adapts, or with no collector that paces.
 pub fn gc_pinned_headroom_mb() int {

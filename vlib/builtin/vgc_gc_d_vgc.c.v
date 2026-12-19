@@ -10833,6 +10833,9 @@ fn vgc_update_trigger() {
 	// a program's floor under the goal (gc_set_goal_floor_mb,
 	// https://github.com/cx-home/cx-core-code/issues/324): over the terms above, under the clamps below
 	extra = vgc_goal_floor_extra(extra, marked, vgc_goal_floor_bytes)
+	// a program's floor under the growth itself (gc_set_headroom_floor_mb,
+	// https://github.com/cx-home/v/issues/125): never under an operator's pin
+	extra = vgc_headroom_floor_extra(extra, vgc_prog_headroom_floor, vgc_headroom_pinned)
 	mut goal := marked + extra
 	// a program's flat budget in place of the terms above (gc_set_flat_budget_mb, vgc_flat_goal,
 	// https://github.com/cx-home/cx-platform-store/issues/99): the smaller of the last two marked
@@ -10957,6 +10960,7 @@ fn vgc_update_trigger() {
 			share = share_lo
 		}
 		share = vgc_goal_floor_extra(share, marked, vgc_goal_floor_bytes)
+		share = vgc_headroom_floor_extra(share, vgc_prog_headroom_floor, vgc_headroom_pinned)
 		mut next := marked + share
 		if vgc_young_run_cap && next >= vgc_full_goal {
 			next = vgc_full_goal

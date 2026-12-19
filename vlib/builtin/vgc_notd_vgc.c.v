@@ -86,6 +86,7 @@ __global vgc_arena_lo = usize(0)
 __global vgc_arena_hi = usize(0)
 __global vgc_watch_addr = usize(0)
 __global vgc_goal_floor_bytes = u64(0)
+__global vgc_prog_headroom_floor = u64(0)
 __global vgc_flat_budget_bytes = u64(0)
 
 fn C.vgc_atomic_load_u64(ptr &u64) u64
@@ -136,7 +137,7 @@ fn vgc_spchk_report(pkey voidptr, myframe usize) {
 }
 
 // the gc_set_* knobs in allocation.c.v (gc_set_percent, gc_set_goal_floor_mb,
-// gc_set_flat_budget_mb, gc_pin_headroom_mb) and the owned closure contexts of
+// gc_set_flat_budget_mb, gc_set_headroom_floor_mb, gc_pin_headroom_mb) and the owned closure contexts of
 // builtin.closure (cx-home/v#105) read these inside their vgc arms.
 fn vgc_pin_headroom(bytes u64) {
 }
@@ -150,6 +151,10 @@ fn vgc_set_goal_floor(bytes u64) u64 {
 }
 
 fn vgc_set_flat_budget(bytes u64) u64 {
+	return 0
+}
+
+fn vgc_set_headroom_floor(bytes u64) u64 {
 	return 0
 }
 
