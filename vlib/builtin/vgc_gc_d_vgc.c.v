@@ -11193,11 +11193,11 @@ fn vgc_tm_split_emit() {
 		}
 		t := if pages > slots { pages - slots } else { u64(0) }
 		tail += t
-		free := slots - marked
-		fi += free
+		unmarked := slots - marked
+		fi += unmarked
 		nfi++
 		if span.class_idx < 136 {
-			vgc_tm_cls[span.class_idx] += free
+			vgc_tm_cls[span.class_idx] += unmarked
 		}
 	}
 	// (iv): the cache slots' spans (and each class's shared span), stamped by
