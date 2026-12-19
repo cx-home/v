@@ -890,6 +890,37 @@ pub fn gc_headroom_floor_mb() int {
 	}
 }
 
+// gc_set_headroom_floor_cap_mb keeps gc_set_headroom_floor_mb's floor from lifting the collector's
+// goal over `mb` MB, and answers the previous cap in MB. Under it the floor is the smaller of
+// itself and what the cap leaves over the marked set: whole while the process marks `mb` less the
+// floor or under, less by each MB marked over that, none from `mb` marked on (the pacer's own
+// terms alone). So the floor is for the small live set it was read on, and a process that marks
+// more pays no memory for it (cx's connector row marks 14 to 15 MB: the flat 6 MB floor cost it
+// 2.25 MB of peak for 3 to 5 collections of 89,
+// https://github.com/cx-home/cx-platform-store/issues/212). 0 clears it (the floor as set
+// whatever is marked); a negative value leaves it and answers it; 0 with no collector that paces.
+// It takes effect at the next collection's trigger.
+pub fn gc_set_headroom_floor_cap_mb(mb int) int {
+	$if vgc ? {
+		if mb < 0 {
+			return int(vgc_prog_headroom_cap / (1024 * 1024))
+		}
+		return int(vgc_set_headroom_cap(u64(mb) * 1024 * 1024) / (1024 * 1024))
+	} $else {
+		return 0
+	}
+}
+
+// gc_headroom_floor_cap_mb answers the cap gc_set_headroom_floor_cap_mb set, in MB (0: none, or
+// with no collector that paces).
+pub fn gc_headroom_floor_cap_mb() int {
+	$if vgc ? {
+		return int(vgc_prog_headroom_cap / (1024 * 1024))
+	} $else {
+		return 0
+	}
+}
+
 // gc_pinned_headroom_mb answers the headroom the collector's pacer is pinned at, in MB (by
 // gc_pin_headroom_mb or VGC_NEXT_GC_MB); 0 while it adapts, or with no collector that paces.
 pub fn gc_pinned_headroom_mb() int {
