@@ -2772,6 +2772,7 @@ fn vgc_perm_promote() {
 		// not promoted by this promotion: it stays young and is traced as any
 		// young object, until a later promotion or for good.
 		vgc_perm_excluded_old = 0
+		vgc_perm_excluded_bytes = 0
 		vgc_perm_excluded = vgc_perm_exclude_stack_refs()
 		if vgc_perm_excluded_old != 0 {
 			// an object an earlier promotion made permanent lost its bit: the
@@ -2798,7 +2799,16 @@ fn vgc_perm_promote() {
 		}
 		vgc_perm_range_set(lo, hi)
 		vgc_perm_spans = nsp
-		vgc_perm_bytes = nbytes_total
+		// https://github.com/cx-home/v/issues/140: an object the exclusion above left young
+		// (a stack, register or spill word names it) was summed with its span before its bit
+		// was cleared. It is not permanent, and the deferred pass adds its slot when it
+		// promotes it: counted here too, the count held it twice from then on
+		// (vgc_perm_bytes_test: 2,485 KB permanent of 2,423 KB marked).
+		vgc_perm_bytes = if nbytes_total > vgc_perm_excluded_bytes {
+			nbytes_total - vgc_perm_excluded_bytes
+		} else {
+			u64(0)
+		}
 		vgc_perm_promoted_cycle = vgc_heap.gc_cycle
 		vgc_perm_request = false
 		vgc_perm_on = 1
@@ -2946,6 +2956,10 @@ __global vgc_perm_defer_age = &u8(unsafe { nil })
 __global vgc_perm_defer_n = u64(0)
 __global vgc_perm_defer_cap = u64(0)
 __global vgc_perm_defer_promoted = u64(0)
+// the slots' bytes the deferred passes promoted (vgc_perm_defer_promoted counts the objects)
+__global vgc_perm_defer_promoted_bytes = u64(0)
+// the slots' bytes the running promotion's exclusion left young (vgc_perm_exclude_one)
+__global vgc_perm_excluded_bytes = u64(0)
 __global vgc_perm_stack_mode = 0
 
 fn vgc_perm_stack_word(a usize) u64 {
@@ -3179,6 +3193,7 @@ fn vgc_perm_deferred_pass() {
 			}
 			vgc_perm_bytes += u64(span.elem_size)
 			vgc_perm_defer_promoted++
+			vgc_perm_defer_promoted_bytes += u64(span.elem_size)
 			if named {
 				vgc_perm_named_add(obj, u64(span.elem_size))
 			}
@@ -3408,6 +3423,12 @@ pub fn vgc_perm_excluded_last() u64 {
 	return vgc_perm_excluded
 }
 
+// vgc_perm_defer_promoted_kb: the bytes the deferred passes have promoted so far, in KB —
+// objects a promotion left young because a word named them, promoted once none did
+pub fn vgc_perm_defer_promoted_kb() u64 {
+	return vgc_perm_defer_promoted_bytes / 1024
+}
+
 // vgc_perm_exclude_one clears the permanent bit of the object a holds, if a
 // is a word into one this promotion just set (a word that names no object is
 // skipped, as the root scan skips it).
@@ -3456,6 +3477,7 @@ fn vgc_perm_exclude_one(a usize) u64 {
 	unsafe {
 		*pp = *pp & ~m
 	}
+	vgc_perm_excluded_bytes += u64(span.elem_size)
 	vgc_perm_defer_add(span.base + usize(idx) * usize(span.elem_size))
 	return 1
 }
