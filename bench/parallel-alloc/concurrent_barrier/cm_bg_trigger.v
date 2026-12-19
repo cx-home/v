@@ -15,7 +15,8 @@ import time
 struct Node {
 	next &Node = unsafe { nil }
 	val  u64
-	pad  [5]u64
+mut:
+	pad [5]u64
 }
 
 fn main() {
@@ -36,9 +37,10 @@ fn main() {
 		t0 := time.sys_mono_now()
 		mut nd := &Node{
 			next: head
-			val:  u64(i) + (x & 0)
+			val:  u64(i)
 		}
 		dt := i64(time.sys_mono_now() - t0)
+		nd.pad[0] = x
 		head = nd
 		if dt > max_call {
 			max_call = dt

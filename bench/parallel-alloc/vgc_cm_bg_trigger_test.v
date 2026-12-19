@@ -6,9 +6,12 @@
 // middle now runs on the collector's driver thread; the triggering thread pays stop 1 and,
 // at its next poll, stop 2 — as any other mutator.
 // concurrent_barrier/cm_bg_trigger.v grows a 100 MB linked list on one thread under VGC_CM=1
-// and times every allocation call. Asserted on the default build: the longest call is under
-// half the longest middle, the driver ran the cycles, and the list is whole. The VGC_CM_BG=0
-// run (the inline form) is printed beside it: its longest call holds a whole middle.
+// and times every allocation call; WORK=200 computes between two allocations, so the middle's
+// births stay under the born bound (a bare allocation loop reaches it and waits at
+// vgc_cm_throttle, as any mutator: printed, not asserted). Asserted: the longest call is under
+// half the longest middle, the driver ran the cycles, and the list is whole — the grow gate's
+// collections included (S2b: they ran inline as forced cycles). The VGC_CM_BG=0 run (the
+// inline form) is printed beside it: its longest call holds a whole middle.
 //
 // Run: ./v -gc e -cc cc test bench/parallel-alloc/vgc_cm_bg_trigger_test.v
 module main
@@ -35,11 +38,13 @@ fn test_the_triggering_thread_does_not_run_the_middle() {
 	defer {
 		os.rm(exe) or {}
 	}
-	off := os.execute('VGC_CM=1 VGC_CM_BG=0 ${os.quoted_path(exe)}')
+	bare := os.execute('VGC_CM=1 WORK=0 ${os.quoted_path(exe)}')
+	println('WORK=0: ${bare.output.trim_space()}')
+	off := os.execute('VGC_CM=1 VGC_CM_BG=0 WORK=200 ${os.quoted_path(exe)}')
 	println('VGC_CM_BG=0: ${off.output.trim_space()}')
 	assert off.exit_code == 0, off.output
 	for k in 0 .. 3 {
-		r := os.execute('VGC_CM=1 ${os.quoted_path(exe)}')
+		r := os.execute('VGC_CM=1 WORK=200 ${os.quoted_path(exe)}')
 		println('run ${k}: ${r.output.trim_space()}')
 		assert r.exit_code == 0, r.output
 		assert r.output.contains(' sum_ok=true'), r.output
