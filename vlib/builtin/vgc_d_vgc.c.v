@@ -10499,7 +10499,10 @@ __global vgc_acct_flush_div = u64(16)
 // (goal - marked) / this, between vgc_acct_flush_min and vgc_acct_flush (vgc_acct_flush_one_for).
 // One thread hides up to one flush from the pacer: with the fixed 1 MB under a ~1.1 MB budget
 // the trigger came up to a whole budget late. 0 keeps the fixed 1 MB. VGC_ACCT_FLUSH_ONE_DIV=<n>.
-__global vgc_acct_flush_one_div = u64(0)
+// 8 by the read on https://github.com/cx-home/cx-platform-connector/issues/61's row (pbm1, 9 rounds,
+// full cache): peak RSS 28.39 -> 27.42 MB, wall -0.45 ms (the cell's spread is 0.8 ms), 26 -> 33
+// collections; 16 read over +1 ms on a fresh cache, 2 changed nothing (its half is above the cap).
+__global vgc_acct_flush_one_div = u64(8)
 // cx-home/v#77: the flush a thread registered since the last stop uses — the
 // cycle's budget / vgc_acct_flush_div, at least vgc_acct_flush_min — whatever
 // the stop set vgc_acct_flush_cur to. A stop that one thread allocated in keeps

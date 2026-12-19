@@ -124,7 +124,11 @@ pub fn vgc_acct_flush_selftest() u32 {
 	}
 	vgc_force_collect()
 	one := vgc_acct_flush_cur
-	if vgc_acct_flush_div > 0 && one != vgc_acct_flush {
+	// https://github.com/cx-home/v/issues/140 slice S2: with vgc_acct_flush_one_div set, one thread's
+	// flush is its own share of the budget (vgc_acct_flush_one_selftest checks the value); with 0 it
+	// keeps the fixed 1 MB, and no setting may take it under 64 KB or over 1 MB
+	if vgc_acct_flush_div > 0 && ((vgc_acct_flush_one_div == 0 && one != vgc_acct_flush)
+		|| one < vgc_acct_flush_min || one > vgc_acct_flush) {
 		C.printf(c'vgc_acct_flush_selftest: one allocating thread set the flush to %llu B\n', one)
 		vgc_aft_sink = usize(live)
 		return 5
