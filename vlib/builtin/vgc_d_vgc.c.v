@@ -1952,8 +1952,13 @@ __global vgc_cm_backoff_len = int(8)
 // (cx-platform-store#222: 17 of the 21 commits over 8.6 ms in its r3 read). The driver is no
 // mutator (never registered, holds no roots, allocates nothing from the heap, as a pool
 // thread): its stop 2 parks the thread that triggered the cycle like any other.
-// VGC_CM_BG=0: the triggering thread runs the whole cycle, as before.
-__global vgc_cm_bg_on = int(1)
+// Opt-in (S2f): VGC_CM_BG=1 or gc_set_cm_bg(true). Off (the default, VGC_CM_BG=0), the
+// triggering thread runs the whole cycle, as before: the collector's one-thread heuristics
+// read the stop's own thread as the allocating one (the trigger's unseen bytes,
+// vgc_acct_large_pub_test; the one-hot pool's pacing, vgc_one_hot_pool_test; the born
+// bound's middles, vgc_cm_born_test — pbm1 ds222d/s4), and their rows are read before the
+// default moves.
+__global vgc_cm_bg_on = int(0)
 // 0 not started, 1 the driver runs (waits on vgc_cm_bg_go), 2 could not start (inline from then on)
 __global vgc_cm_bg_state = u32(0)
 __global vgc_cm_bg_go = u32(0) // the generation the driver waits on, one a handed cycle
@@ -5089,8 +5094,9 @@ pub fn vgc_init() {
 			vgc_cm_mode = 0
 		}
 		cmbg_env := C.getenv(c'VGC_CM_BG')
-		if cmbg_env != unsafe { nil } && unsafe { cmbg_env[0] } == `0` {
-			vgc_cm_bg_on = 0 // https://github.com/cx-home/v/issues/141 S2
+		if cmbg_env != unsafe { nil } {
+			// https://github.com/cx-home/v/issues/141 S2: 1 on, 0 off (the default)
+			vgc_cm_bg_on = if unsafe { cmbg_env[0] } == `1` { 1 } else { 0 }
 		}
 		cmbgp_env := C.getenv(c'VGC_CM_BG_PARK_US')
 		if cmbgp_env != unsafe { nil } {

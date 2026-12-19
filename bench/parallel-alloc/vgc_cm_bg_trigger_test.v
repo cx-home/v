@@ -4,7 +4,8 @@
 // that won the phase CAS, so that thread's allocation call lasted the whole cycle: 6-15 ms
 // at 80-120 MB marked on pbm1 (cx-platform-store#222's commits over 8.6 ms, 17 of 21). The
 // middle now runs on the collector's driver thread; the triggering thread pays stop 1 and,
-// at its next poll, stop 2 — as any other mutator.
+// at its next poll, stop 2 — as any other mutator. The driver is opt-in (VGC_CM_BG=1 or
+// gc_set_cm_bg(true)); VGC_CM_BG=0 is the default.
 // concurrent_barrier/cm_bg_trigger.v grows a 100 MB linked list on one thread under VGC_CM=1
 // and times every allocation call; WORK=200 computes between two allocations, so the middle's
 // births stay under the born bound (a bare allocation loop reaches it and waits at
@@ -38,13 +39,13 @@ fn test_the_triggering_thread_does_not_run_the_middle() {
 	defer {
 		os.rm(exe) or {}
 	}
-	bare := os.execute('VGC_CM=1 WORK=0 ${os.quoted_path(exe)}')
+	bare := os.execute('VGC_CM=1 VGC_CM_BG=1 WORK=0 ${os.quoted_path(exe)}')
 	println('WORK=0: ${bare.output.trim_space()}')
 	off := os.execute('VGC_CM=1 VGC_CM_BG=0 WORK=200 ${os.quoted_path(exe)}')
 	println('VGC_CM_BG=0: ${off.output.trim_space()}')
 	assert off.exit_code == 0, off.output
 	for k in 0 .. 3 {
-		r := os.execute('VGC_CM=1 WORK=200 ${os.quoted_path(exe)}')
+		r := os.execute('VGC_CM=1 VGC_CM_BG=1 WORK=200 ${os.quoted_path(exe)}')
 		println('run ${k}: ${r.output.trim_space()}')
 		assert r.exit_code == 0, r.output
 		assert r.output.contains(' sum_ok=true'), r.output

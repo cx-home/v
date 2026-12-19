@@ -911,6 +911,33 @@ pub fn gc_set_headroom_floor_cap_mb(mb int) int {
 	}
 }
 
+// gc_set_cm_bg makes the concurrent collector run each concurrent cycle's middle, its second
+// stop and its sweep on its own driver thread instead of on the thread whose allocation
+// triggered the cycle (https://github.com/cx-home/v/issues/141), and answers the previous
+// setting. That thread then pays the cycle's two stops, not its mark: at 80-120 MB marked a
+// middle is 6-15 ms on pbm1, and a latency-bound thread (cx-platform-store#222's commit) paid
+// it whole. The grow and frag gates' collections over a mark of 2 ms or more go the same way
+// (the carve goes ahead). Off by default (VGC_CM_BG=1 turns it on at start); false with no
+// concurrent collector. It takes effect at the next cycle.
+pub fn gc_set_cm_bg(on bool) bool {
+	$if vgc ? {
+		was := vgc_cm_bg_on != 0
+		vgc_cm_bg_on = if on { 1 } else { 0 }
+		return was
+	} $else {
+		return false
+	}
+}
+
+// gc_cm_bg answers whether gc_set_cm_bg (or VGC_CM_BG=1) turned the driver thread on.
+pub fn gc_cm_bg() bool {
+	$if vgc ? {
+		return vgc_cm_bg_on != 0
+	} $else {
+		return false
+	}
+}
+
 // gc_headroom_floor_cap_mb answers the cap gc_set_headroom_floor_cap_mb set, in MB (0: none, or
 // with no collector that paces).
 pub fn gc_headroom_floor_cap_mb() int {
