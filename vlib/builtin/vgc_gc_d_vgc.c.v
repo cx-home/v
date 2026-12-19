@@ -895,7 +895,13 @@ fn vgc_stw_stop(self_idx int) {
 				} else {
 					stable++
 					if stable > 2000 {
-						break
+						// https://github.com/cx-home/v/issues/141 S2d: on the driver's stop the
+						// thread that handed the cycle over is an allocating thread by
+						// construction; it gets up to vgc_cm_bg_park_ns to reach its poll
+						if !vgc_cm_bg_trig_running(sw0) {
+							break
+						}
+						stable = 0
 					}
 				}
 				C.vgc_cpu_pause()
@@ -4553,6 +4559,7 @@ fn vgc_gc_start_concurrent() {
 		// plan and stop 1 is carried into the cycle's cost.
 		cpu_now := C.vgc_thread_cpu_ns()
 		vgc_cm_bg_cpu_carry = if cpu_now > vgc_gc_cpu_t0 { cpu_now - vgc_gc_cpu_t0 } else { u64(0) }
+		vgc_cm_bg_trig = self_idx // S2d: stop 2 waits for it to park (vgc_cm_bg_trig_running)
 		vgc_gc_owner = -1
 		C.vgc_atomic_store_u32(&vgc_cm_bg_busy, 1)
 		vgc_stw_resume(self_idx)
@@ -4788,6 +4795,7 @@ fn vgc_cm_finish(self_idx int) {
 	vgc_rescan_nworkers_cur = 1 // the stop-the-world collector's re-scan is serial
 	if self_idx < 0 {
 		// https://github.com/cx-home/v/issues/141 S2: before the phase opens the next cycle
+		vgc_cm_bg_trig = -1
 		_ = C.vgc_atomic_add_u64(&vgc_cm_bg_cycles, 1)
 		C.vgc_atomic_store_u32(&vgc_cm_bg_busy, 0)
 	}
@@ -4832,6 +4840,30 @@ fn vgc_cm_gate_bg() bool {
 			&& C.vgc_atomic_load_u32(&vgc_cm_bg_state) != 2 && vgc_mark_last_ns >= vgc_cm_bg_gate_ns
 	}
 	return false
+}
+
+// vgc_cm_bg_trig_running answers whether the stop's park wait keeps waiting for the thread
+// that handed a concurrent cycle to the driver (https://github.com/cx-home/v/issues/141 S2d):
+// it is registered, not finished, not inside a safe region and not yet parked for this stop,
+// and the stop has waited less than vgc_cm_bg_park_ns. That thread was the collector before
+// S2 and never needed to park; it allocates by construction (it just crossed the trigger), so
+// it reaches its poll within one refill — the plateau's 2,000 pauses are a few microseconds on
+// arm64, under its gap, and a thread suspended instead keeps its cache spans out of the sweep
+// and its bytes unflushed (vgc_cache_flush_at_stop_test 279 KB, vgc_acct_large_pub_test 275 KB).
+fn vgc_cm_bg_trig_running(sw0 u64) bool {
+	t := vgc_cm_bg_trig
+	if t < 0 || t >= vgc_heap.ncaches {
+		return false
+	}
+	c := unsafe { vgc_cache(t) }
+	if !c.registered || c.finished || c.mach_port == 0 || C.vgc_atomic_load_u32(&vgc_cache(t).safe) != 0 {
+		return false
+	}
+	if C.vgc_atomic_load_u32(&vgc_cache(t).stopped) != 0
+		&& c.park_seq == C.vgc_atomic_load_u32(&vgc_heap.gc_stop_seq) {
+		return false
+	}
+	return C.vgc_now_ns() - sw0 < vgc_cm_bg_park_ns
 }
 
 // vgc_cm_bg_main is the driver thread (https://github.com/cx-home/v/issues/141 S2): never

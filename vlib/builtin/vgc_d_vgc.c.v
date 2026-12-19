@@ -1965,6 +1965,11 @@ __global vgc_cm_bg_cycles = u64(0) // cycles the driver ran (vgc_cm_bg_probe)
 // forcing an inline collection; vgc_cm_gate_bg_n counts them
 __global vgc_cm_bg_gate_ns = u64(2000) * 1000
 __global vgc_cm_gate_bg_n = u64(0)
+// https://github.com/cx-home/v/issues/141 S2d: the thread that handed the cycle to the driver
+// (its cache index, -1 none) and how long the driver's stop 2 waits for it to park
+// (VGC_CM_BG_PARK_US, default 1000)
+__global vgc_cm_bg_trig = int(-1)
+__global vgc_cm_bg_park_ns = u64(1000) * 1000
 __global vgc_cm_t_resume1 = u64(0) // stop 1's resume (the middle's start)
 // cx-private#1910 cut 1: the concurrent middle's births. Every object the
 // alloc-black hook marks during the middle is counted (vgc_cm_born_add: a
@@ -5086,6 +5091,13 @@ pub fn vgc_init() {
 		cmbg_env := C.getenv(c'VGC_CM_BG')
 		if cmbg_env != unsafe { nil } && unsafe { cmbg_env[0] } == `0` {
 			vgc_cm_bg_on = 0 // https://github.com/cx-home/v/issues/141 S2
+		}
+		cmbgp_env := C.getenv(c'VGC_CM_BG_PARK_US')
+		if cmbgp_env != unsafe { nil } {
+			cmbgp := C.atoll(cmbgp_env)
+			if cmbgp >= 0 {
+				vgc_cm_bg_park_ns = u64(cmbgp) * 1000
+			}
 		}
 		cmbgg_env := C.getenv(c'VGC_CM_BG_GATE_US')
 		if cmbgg_env != unsafe { nil } {
