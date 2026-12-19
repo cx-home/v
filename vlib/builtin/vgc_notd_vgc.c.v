@@ -89,6 +89,8 @@ __global vgc_goal_floor_bytes = u64(0)
 __global vgc_prog_headroom_floor = u64(0)
 __global vgc_prog_headroom_cap = u64(0)
 __global vgc_flat_budget_bytes = u64(0)
+// gc_set_cm_bg / gc_cm_bg read it in their vgc arms (-cross checks them)
+__global vgc_cm_bg_on = int(0)
 
 fn C.vgc_atomic_load_u64(ptr &u64) u64
 fn C.vgc_atomic_store_u64(ptr &u64, val u64)
