@@ -181,3 +181,14 @@ fn test_vartime_double_scalar_base_mult() {
 	assert check_on_curve(p, check, q1, q2) == true
 	assert p.equal(check) == 1
 }
+
+// https://github.com/cx-home/cx-platform-fabric/issues/33: the base-point
+// table is built once a process — a second scalar_base_mult reads the
+// table the first one built (each call rebuilt all 32 tables: ~0.7 ms an
+// Ed25519 sign, 3.5 ms of a served fabric link's 4.8 ms open)
+fn test_the_basepoint_table_is_built_once_a_process() {
+	a := basepoint_table()
+	b := basepoint_table()
+	assert a.len == 32 && b.len == 32
+	assert a.data == b.data, 'the base-point table was built again'
+}
