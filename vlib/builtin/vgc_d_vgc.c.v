@@ -3069,6 +3069,87 @@ fn vgc_pborn_alloc(n usize, noscan bool, zero_fill bool) voidptr {
 	}
 }
 
+// TEETH KNOB -d vgc_pborn_park (testing only; vgc_perm_born_park_test,
+// https://github.com/cx-home/v/issues/134 slice V5b): a born allocation armed
+// by vgc_pborn_park_arm waits inside vgc_alloc_black_hook — its allocation bit
+// set, the phase read off (no mark), the object's address not formed, the
+// born lock held — until a concurrent cycle's first stop has passed (the
+// barrier is on), then goes on to its permanent bit. That is the freeze
+// the keeper's read named
+// (https://github.com/cx-home/v/issues/134#issuecomment-7855779994).
+// vgc_pborn_park_read: 0 not parked yet, 1 parked, 2 a first stop passed
+// while parked, 3 no cycle came (gave up).
+__global vgc_pborn_park_armed = u32(0)
+__global vgc_pborn_park_state = u32(0)
+
+fn vgc_pborn_park_here(span &VGC_Span) {
+	$if vgc_pborn_park ? {
+		if !span.pborn || C.vgc_atomic_load_u32(&vgc_pborn_park_armed) == 0 {
+			return
+		}
+		C.vgc_atomic_store_u32(&vgc_pborn_park_armed, 0)
+		C.vgc_atomic_store_u32(&vgc_pborn_park_state, 1)
+		mut n := u64(0)
+		// the cycle's start stores the phase before its first stop; the
+		// barrier mode's bit 0 is stored under that stop, after the clear walk
+		for (C.vgc_atomic_load_u32(&vgc_heap.wb_enabled) & 1) == 0 {
+			C.vgc_yield()
+			n++
+			if n > 200_000_000 {
+				C.vgc_atomic_store_u32(&vgc_pborn_park_state, 3)
+				return
+			}
+		}
+		C.vgc_atomic_store_u32(&vgc_pborn_park_state, 2)
+	}
+}
+
+// vgc_pborn_park_arm: the next born allocation parks (-d vgc_pborn_park).
+pub fn vgc_pborn_park_arm() {
+	C.vgc_atomic_store_u32(&vgc_pborn_park_armed, 1)
+}
+
+pub fn vgc_pborn_park_read() u32 {
+	return C.vgc_atomic_load_u32(&vgc_pborn_park_state)
+}
+
+// vgc_pborn_probe (tests): the collector's phase in bits 8.., and of the slot
+// p lies in: 1 allocated, 2 marked, 4 permanent, 8 in a born span, 16 its
+// span in flight; 0x80 no slot.
+pub fn vgc_pborn_probe(p voidptr) u32 {
+	ph := C.vgc_atomic_load_u32(&vgc_heap.gc_phase) << 8
+	if p == unsafe { nil } || usize(p) < vgc_arena_lo || usize(p) >= vgc_arena_hi {
+		return ph | 0x80
+	}
+	span := vgc_find_span(p)
+	if span == unsafe { nil } || !span.in_use || span.elem_size == 0
+		|| span.alloc_bits == unsafe { nil } {
+		return ph | 0x80
+	}
+	idx := u32((usize(p) - span.base) / usize(span.elem_size))
+	if idx >= span.nelems {
+		return ph | 0x80
+	}
+	mut r := ph
+	if C.vgc_bitmap_get(span.alloc_bits, idx) != 0 {
+		r |= 1
+	}
+	if span.mark_bits != unsafe { nil } && C.vgc_bitmap_get(span.mark_bits, idx) != 0 {
+		r |= 2
+	}
+	if span.perm != 0 && span.perm_bits != unsafe { nil }
+		&& C.vgc_bitmap_get(span.perm_bits, idx) != 0 {
+		r |= 4
+	}
+	if span.pborn {
+		r |= 8
+	}
+	if C.vgc_atomic_load_u32(&span.inflight) != 0 {
+		r |= 16
+	}
+	return r
+}
+
 // vgc_pborn_named_word (a stop's stack walk, vgc_perm_stack_mode 2): a word
 // that names a held object marks it named. Answers 0 (nothing the verifier's
 // re-walk counts).
@@ -9425,6 +9506,12 @@ fn vgc_alloc_black_hook(span &VGC_Span, obj_idx u32) {
 					}
 				}
 			}
+		}
+	} else {
+		$if vgc_pborn_park ? {
+			// TEETH KNOB (testing only; https://github.com/cx-home/v/issues/134
+			// slice V5b): the phase read off above, the address not formed yet
+			vgc_pborn_park_here(span)
 		}
 	}
 }
