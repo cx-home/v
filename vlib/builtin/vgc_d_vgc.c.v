@@ -3822,6 +3822,38 @@ fn vgc_goal_floor_extra(extra u64, marked u64, floor u64) u64 {
 // An operator's pin (VGC_NEXT_GC_MB, gc_pin_headroom_mb) is left as set: no floor under it.
 __global vgc_prog_headroom_floor = u64(0)
 
+// vgc_prog_headroom_cap is the heap the floor above may ask for (gc_set_headroom_floor_cap_mb,
+// https://github.com/cx-home/v/issues/125 slice S1c-V); 0: none, the floor as set whatever is
+// marked. The flat floor fits a process that marks ~5 MB (two collections in three go) and costs
+// one that marks more: cx's connector row marks 14 to 15 MB, its own term is 4 MB, and the 6 MB
+// floor bought it 3 to 5 collections of 89 for 2.25 to 3 MB of peak
+// (https://github.com/cx-home/cx-platform-store/issues/212, cells pbm1-ps212p3c-t and -s4). Under
+// the cap the floor is the smaller of itself and (cap - marked): whole up to cap - floor marked,
+// then less by what is marked over that, none from the cap on. No step: a process just over a
+// bound paces as one just under it.
+__global vgc_prog_headroom_cap = u64(0)
+
+// vgc_set_headroom_cap sets the floor's cap (0 clears it) and answers the previous one.
+fn vgc_set_headroom_cap(bytes u64) u64 {
+	prev := vgc_prog_headroom_cap
+	vgc_prog_headroom_cap = bytes
+	return prev
+}
+
+// vgc_headroom_floor_under answers the floor a collection that marked `marked` gets under `cap`:
+// `floor` with no cap, else the smaller of it and what the cap leaves over the marked set.
+@[inline]
+fn vgc_headroom_floor_under(floor u64, marked u64, cap u64) u64 {
+	if cap == 0 || floor == 0 {
+		return floor
+	}
+	if marked >= cap {
+		return 0
+	}
+	left := cap - marked
+	return if left < floor { left } else { floor }
+}
+
 // vgc_set_headroom_floor sets the floor (0 clears it) and answers the previous one.
 fn vgc_set_headroom_floor(bytes u64) u64 {
 	prev := vgc_prog_headroom_floor
@@ -3859,6 +3891,30 @@ pub fn vgc_headroom_floor_selftest() u32 {
 	// an operator's pin is left as set, under the floor or over it
 	if vgc_headroom_floor_extra(2 * mb, 6 * mb, true) != 2 * mb || vgc_headroom_floor_extra(8 * mb, 6 * mb, true) != 8 * mb {
 		return 4
+	}
+	// the cap: whole under cap - floor marked (the journal row, ~5 MB), what the cap leaves
+	// over it (8 MB marked), none from the cap on (the connector row, 14 MB); no cap: the floor
+	if vgc_headroom_floor_under(6 * mb, 5 * mb, 12 * mb) != 6 * mb
+		|| vgc_headroom_floor_under(6 * mb, 6 * mb, 12 * mb) != 6 * mb {
+		return 5
+	}
+	if vgc_headroom_floor_under(6 * mb, 8 * mb, 12 * mb) != 4 * mb {
+		return 6
+	}
+	if vgc_headroom_floor_under(6 * mb, 12 * mb, 12 * mb) != 0
+		|| vgc_headroom_floor_under(6 * mb, 14 * mb, 12 * mb) != 0 {
+		return 7
+	}
+	if vgc_headroom_floor_under(6 * mb, 14 * mb, 0) != 6 * mb
+		|| vgc_headroom_floor_under(0, 5 * mb, 12 * mb) != 0 {
+		return 8
+	}
+	// the capped floor under a term: the connector row keeps its 4 MB, the journal row gets 6
+	if vgc_headroom_floor_extra(4 * mb, vgc_headroom_floor_under(6 * mb, 14 * mb, 12 * mb), false) != 4 * mb {
+		return 9
+	}
+	if vgc_headroom_floor_extra(2 * mb, vgc_headroom_floor_under(6 * mb, 5 * mb, 12 * mb), false) != 6 * mb {
+		return 10
 	}
 	return 0
 }

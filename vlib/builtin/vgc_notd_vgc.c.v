@@ -87,6 +87,7 @@ __global vgc_arena_hi = usize(0)
 __global vgc_watch_addr = usize(0)
 __global vgc_goal_floor_bytes = u64(0)
 __global vgc_prog_headroom_floor = u64(0)
+__global vgc_prog_headroom_cap = u64(0)
 __global vgc_flat_budget_bytes = u64(0)
 
 fn C.vgc_atomic_load_u64(ptr &u64) u64
@@ -155,6 +156,10 @@ fn vgc_set_flat_budget(bytes u64) u64 {
 }
 
 fn vgc_set_headroom_floor(bytes u64) u64 {
+	return 0
+}
+
+fn vgc_set_headroom_cap(bytes u64) u64 {
 	return 0
 }
 
