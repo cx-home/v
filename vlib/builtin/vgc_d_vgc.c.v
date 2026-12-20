@@ -7642,9 +7642,12 @@ fn vgc_pool_trim_all() {
 // a reserve leave in the same cycle: no age gate, outside the 128 cap.
 //   - The reserve is the head of the hot 1-page list (the most recently
 //     pooled spans): vgc_trim_1p_reserve spans (64 = 512 KB), or, with
-//     vgc_trim_1p_demand, the 1-page spans the last epoch took for a size
-//     class (vgc_span_init) when that is more — a heap that takes back what
-//     it frees keeps all of it hot and pays no syscall, as before.
+//     vgc_trim_1p_demand, the spans the threads took from the pool and their
+//     stashes in the last epoch (the caches' pool_refills, read under the
+//     stop: every span of a size class, so no fewer than the 1-page ones)
+//     when that is more — a heap that takes back what it frees keeps all of
+//     it hot and pays no syscall, as before. No word is written on the
+//     allocation path for it.
 //   - Spans go from the tail (the oldest end). Each goes with the hot 1-page
 //     spans that adjoin it, as one range and one decommit, while the list is
 //     over the reserve; and always with the hot 1-page spans that share its
@@ -7664,8 +7667,8 @@ __global vgc_trim_1p_reserve = u64(64)
 __global vgc_trim_1p_demand = true
 // hot 1-page spans pooled now (vgc_pool_push / vgc_pool_unlink, under free_spans_lock)
 __global vgc_pool_hot_1p = u64(0)
-// 1-page spans taken for a size class since the last trim (atomic)
-__global vgc_trim_1p_took = u32(0)
+// the caches' pool_refills summed at the last trim (collector only)
+__global vgc_trim_1p_refills = u64(0)
 // statistics: decommit runs and spans sent cold by the 1-page trim, all cycles
 __global vgc_trim_1p_runs = u64(0)
 __global vgc_trim_1p_spans = u64(0)
@@ -7703,13 +7706,18 @@ fn vgc_pool_go_cold_1p(mut span VGC_Span) {
 
 // Same contract as vgc_pool_trim: the sweep's end under the stop, free_spans_lock held.
 fn vgc_pool_trim_1p() {
-	took := u64(C.vgc_atomic_exchange_u32(&vgc_trim_1p_took, 0))
 	if !vgc_trim_1p {
 		return
 	}
 	mut keep := vgc_trim_1p_reserve
-	if vgc_trim_1p_demand && took > keep {
-		keep = took
+	if vgc_trim_1p_demand {
+		refills, _ := vgc_pool_refill_stats()
+		// a slot taken again by a new thread starts its count over: no demand read
+		took := if refills >= vgc_trim_1p_refills { refills - vgc_trim_1p_refills } else { u64(0) }
+		vgc_trim_1p_refills = refills
+		if took > keep {
+			keep = took
+		}
 	}
 	pg := usize(C.vgc_os_page())
 	for vgc_pool_hot_1p > keep {
@@ -9711,9 +9719,6 @@ fn vgc_span_init(mut span VGC_Span, class_idx u8, noscan bool) {
 	span.elem_size = size
 	span.npages = npages
 	span.nelems = nobjs
-	if npages == 1 {
-		C.vgc_atomic_add_u32(&vgc_trim_1p_took, 1) // vgc_pool_trim_1p's demand
-	}
 	span.free_index = 0
 	span.alloc_count = 0
 	span.is_tiny = false // reset on (re)use; set true only when the tiny allocator carves a packed block
