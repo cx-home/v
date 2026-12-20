@@ -5058,6 +5058,18 @@ pub fn vgc_init() {
 	if pgc_env != unsafe { nil } {
 		vgc_pool_goal_comp = C.atoll(pgc_env) != 0
 	}
+	t1p_env := C.getenv(c'VGC_TRIM_1P')
+	if t1p_env != unsafe { nil } {
+		vgc_trim_1p = C.atoll(t1p_env) != 0
+	}
+	t1pr_env := C.getenv(c'VGC_TRIM_1P_RESERVE_KB')
+	if t1pr_env != unsafe { nil } {
+		vgc_trim_1p_reserve = u64(C.atoll(t1pr_env)) * 1024 / u64(vgc_page_size)
+	}
+	t1pd_env := C.getenv(c'VGC_TRIM_1P_DEMAND')
+	if t1pd_env != unsafe { nil } {
+		vgc_trim_1p_demand = C.atoll(t1pd_env) != 0
+	}
 	pcmr_env := C.getenv(c'VGC_POOL_COLD_MERGE_RECUR')
 	if pcmr_env != unsafe { nil } {
 		vgc_pool_cold_merge_recur = C.atoll(pcmr_env) != 0
@@ -6164,6 +6176,9 @@ fn vgc_pool_push(mut span VGC_Span) {
 			}
 			vgc_heap.free_spans[span.npages] = span
 			vgc_pool_hot_bits[span.npages >> 6] |= u64(1) << u64(span.npages & 63)
+			if span.npages == 1 {
+				vgc_pool_hot_1p++ // vgc_pool_trim_1p's count
+			}
 		}
 	}
 	vgc_pool_kind_note(mut span, 1)
@@ -6291,6 +6306,9 @@ fn vgc_pool_unlink(mut span VGC_Span) {
 		vgc_heap.pool_trimmed_bytes -= sz
 	} else {
 		vgc_heap.pool_bytes -= sz
+		if span.npages == 1 {
+			vgc_pool_hot_1p-- // vgc_pool_trim_1p's count
+		}
 	}
 	unsafe {
 		if span.prev != nil {
@@ -7518,6 +7536,7 @@ const vgc_pool_trim_max_decommits = 128
 const vgc_pool_trim_max_examined = 2048
 
 fn vgc_pool_trim() {
+	vgc_pool_trim_1p()
 	if vgc_heap.pool_bytes == 0 {
 		return
 	}
@@ -7605,6 +7624,132 @@ fn vgc_pool_trim_all() {
 			vgc_pool_trim_decommit(mut s)
 			s = unsafe { nxt }
 		}
+	}
+}
+
+// ── https://github.com/cx-home/cx-platform-store/issues/224 S11: the 1-page trim ──
+// vgc_pool_trim ages a pooled span two full cycles and returns at most 128
+// spans a cycle, largest first. A heap whose cycles free more 1-page spans
+// than the next epoch takes back keeps the surplus committed for as long as
+// the frees outrun 128 a cycle, and a 1-page span returned alone gives the OS
+// nothing where the hardware page is two vgc pages (16 KB arm64): its half
+// stays resident, flagged cold, until the other half is trimmed too. The
+// store's journal row read +1.84 MB of such spans resident from 3 M to 12 M
+// records (pooled and committed +1.34 MB, 298 of 302 spans 1-page; flagged
+// cold and still resident +0.50 MB, 93 of 134 spans lone 8 KB halves).
+//
+// At the end of each sweep, before the aged trim, the hot 1-page spans beyond
+// a reserve leave in the same cycle: no age gate, outside the 128 cap.
+//   - The reserve is the head of the hot 1-page list (the most recently
+//     pooled spans): vgc_trim_1p_reserve spans (64 = 512 KB), or, with
+//     vgc_trim_1p_demand, the 1-page spans the last epoch took for a size
+//     class (vgc_span_init) when that is more — a heap that takes back what
+//     it frees keeps all of it hot and pays no syscall, as before.
+//   - Spans go from the tail (the oldest end). Each goes with the hot 1-page
+//     spans that adjoin it, as one range and one decommit, while the list is
+//     over the reserve; and always with the hot 1-page spans that share its
+//     first and last hardware page, reserve or not, so no half is returned
+//     alone beside a free half. vgc_pool_decommit_pages widens over a cold
+//     neighbour's share as before.
+//   - Every span of the range is flagged cold and re-filed, so its pop
+//     recommits. A half whose hardware-page neighbour is in use is flagged
+//     cold with nothing returned, as the aged trim does today: the neighbour's
+//     own trim returns the page.
+// Cost: one walk step and one page-map read per span that leaves, one
+// decommit per run; a zero-fill fault per hardware page when a cold span is
+// taken again. VGC_TRIM_1P=0 is the head (the aged trim alone);
+// VGC_TRIM_1P_RESERVE_KB sets the reserve; VGC_TRIM_1P_DEMAND=0 keeps it fixed.
+__global vgc_trim_1p = true
+__global vgc_trim_1p_reserve = u64(64)
+__global vgc_trim_1p_demand = true
+// hot 1-page spans pooled now (vgc_pool_push / vgc_pool_unlink, under free_spans_lock)
+__global vgc_pool_hot_1p = u64(0)
+// 1-page spans taken for a size class since the last trim (atomic)
+__global vgc_trim_1p_took = u32(0)
+// statistics: decommit runs and spans sent cold by the 1-page trim, all cycles
+__global vgc_trim_1p_runs = u64(0)
+__global vgc_trim_1p_spans = u64(0)
+
+// vgc_trim_1p_stats reports the 1-page trim's runs and spans so far and the
+// hot 1-page spans pooled now (a test's read; racy outside a quiet heap).
+pub fn vgc_trim_1p_stats() (u64, u64, u64) {
+	return vgc_trim_1p_runs, vgc_trim_1p_spans, vgc_pool_hot_1p
+}
+
+// vgc_pool_hot_1p_at answers the hot pooled 1-page span that holds the vgc
+// page at addr, or nil. Caller holds free_spans_lock.
+@[inline]
+fn vgc_pool_hot_1p_at(a &VGC_Arena, addr usize) &VGC_Span {
+	if addr < a.base || addr >= a.base + usize(a.used) {
+		return unsafe { nil }
+	}
+	p := (addr - a.base) / vgc_page_size
+	s := unsafe { &VGC_Span(voidptr(C.vgc_atomic_load_u64(&u64(voidptr(&a.page_span[p]))))) }
+	if s == unsafe { nil } || !s.pooled || s.in_use || s.decommitted || s.npages != 1 {
+		return unsafe { nil }
+	}
+	return s
+}
+
+// vgc_pool_go_cold_1p moves a hot pooled span to the cold list, its pages not
+// yet returned (the caller decommits the range it belongs to).
+@[inline]
+fn vgc_pool_go_cold_1p(mut span VGC_Span) {
+	vgc_pool_unlink(mut span)
+	span.decommitted = true
+	vgc_pool_push(mut span)
+	vgc_trim_1p_spans++
+}
+
+// Same contract as vgc_pool_trim: the sweep's end under the stop, free_spans_lock held.
+fn vgc_pool_trim_1p() {
+	took := u64(C.vgc_atomic_exchange_u32(&vgc_trim_1p_took, 0))
+	if !vgc_trim_1p {
+		return
+	}
+	mut keep := vgc_trim_1p_reserve
+	if vgc_trim_1p_demand && took > keep {
+		keep = took
+	}
+	pg := usize(C.vgc_os_page())
+	for vgc_pool_hot_1p > keep {
+		mut s := vgc_heap.free_spans_tail[1]
+		if s == unsafe { nil } {
+			break
+		}
+		mut lo := s.base
+		mut hi := lo + vgc_page_size
+		vgc_pool_go_cold_1p(mut s)
+		arena_idx := vgc_arena_of(lo)
+		if arena_idx >= 0 {
+			a := unsafe { &vgc_heap.arenas[arena_idx] }
+			// the adjoining hot 1-page spans, while the list is over the reserve;
+			// then those sharing the range's first and last hardware page
+			for lo > a.base {
+				if vgc_pool_hot_1p <= keep && (pg <= vgc_page_size || lo & (pg - 1) == 0) {
+					break
+				}
+				mut q := vgc_pool_hot_1p_at(a, lo - vgc_page_size)
+				if q == unsafe { nil } {
+					break
+				}
+				vgc_pool_go_cold_1p(mut q)
+				lo -= vgc_page_size
+			}
+			for {
+				if vgc_pool_hot_1p <= keep && (pg <= vgc_page_size || hi & (pg - 1) == 0) {
+					break
+				}
+				mut q := vgc_pool_hot_1p_at(a, hi)
+				if q == unsafe { nil } {
+					break
+				}
+				vgc_pool_go_cold_1p(mut q)
+				hi += vgc_page_size
+			}
+		}
+		vgc_pool_decommit_pages(lo, hi - lo)
+		vgc_trim_1p_runs++
 	}
 }
 
@@ -9566,6 +9711,9 @@ fn vgc_span_init(mut span VGC_Span, class_idx u8, noscan bool) {
 	span.elem_size = size
 	span.npages = npages
 	span.nelems = nobjs
+	if npages == 1 {
+		C.vgc_atomic_add_u32(&vgc_trim_1p_took, 1) // vgc_pool_trim_1p's demand
+	}
 	span.free_index = 0
 	span.alloc_count = 0
 	span.is_tiny = false // reset on (re)use; set true only when the tiny allocator carves a packed block

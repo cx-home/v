@@ -193,10 +193,15 @@ fn test_free_one_page_spans_leave_core_as_the_heap_frees_them() {
 	_ := scrub_stack()
 	g2 := pace(2)
 	after, _ := resident_kb(b, held)
-	println('vgc_trim_1p: ${range_kb} KB of hardware pages hold the ${n_even} + ${n_odd} objects, resident ${before} KB after the fill, ${mid} KB after the even half was dropped and 2 paced collections (${g1 >> 20} MB of garbage), ${after} KB after the odd half was dropped and 2 more (${g2 >> 20} MB); bound 2 x ${reserve_kb} + ${slack_kb} KB; head arm ${head}')
+	runs, sent, hot := vgc_trim_1p_stats()
+	println('vgc_trim_1p: ${range_kb} KB of hardware pages hold the ${n_even} + ${n_odd} objects, resident ${before} KB after the fill, ${mid} KB after the even half was dropped and 2 paced collections (${g1 >> 20} MB of garbage), ${after} KB after the odd half was dropped and 2 more (${g2 >> 20} MB); bound 2 x ${reserve_kb} + ${slack_kb} KB; the one-page trim sent ${sent} spans cold in ${runs} runs, ${hot} hot one-page spans pooled; head arm ${head}')
 	if head {
+		assert sent == 0, 'VGC_TRIM_1P=0 is the head, yet the one-page trim sent ${sent} spans cold'
 		assert after > 8 * 1024, 'VGC_TRIM_1P=0 is the head, yet the free one-page spans left core: ${after} KB resident of ${range_kb}'
 		return
 	}
+	// the hot one-page pool is the reserve: 64 spans, and one more where a
+	// hardware page's other half came with it
+	assert hot * 8 <= reserve_kb + 16, 'the hot one-page pool holds ${hot} spans 2 paced collections after the drop (reserve ${reserve_kb} KB + 16 KB)'
 	assert after <= 2 * reserve_kb + slack_kb, 'free one-page spans stay resident: ${after} KB of their ${range_kb} KB in core 2 paced collections after they were dropped (bound 2 x ${reserve_kb} + ${slack_kb} KB)'
 }
