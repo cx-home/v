@@ -6078,11 +6078,9 @@ fn vgc_pool_kind_row(kind u8, cold bool) int {
 
 // vgc_pool_kind_note adds d (+1 linked, -1 unlinked) to the tally of span's kind
 // on its list, and keeps the list's bit for that kind.
+// (span.pkind, noted by vgc_pool_push: an arena's kind never changes).
 fn vgc_pool_kind_note(mut span VGC_Span, d int) {
-	kind := vgc_span_kind(span)
-	if d > 0 {
-		span.pkind = kind
-	}
+	kind := span.pkind
 	if kind > vgc_kind_small {
 		return
 	}
@@ -6103,9 +6101,7 @@ fn vgc_pool_kind_note(mut span VGC_Span, d int) {
 	ti := row * 8193 + n
 	bi := row * 129 + (n >> 6)
 	bit := u64(1) << u64(n & 63)
-	if span.lone {
-		// tallied here, found on its own list (vgc_pool_at)
-	} else if d > 0 {
+	if d > 0 {
 		vgc_pool_kind_link(mut span, kind, false, ti)
 	} else {
 		vgc_pool_kind_unlink(mut span, kind, false, ti)
@@ -6183,7 +6179,7 @@ fn vgc_pool_first_at_least(n u32) u32 {
 // free_spans[1] are halves of hardware pages that are free whole.
 //   - A span is filed by its other half as it is pushed (vgc_pool_push), and a
 //     push or an unlink of any span re-files the lone-able spans that share its
-//     first and last hardware page (vgc_pair_refile). Every pooled span passes
+//     first and last hardware page (vgc_pair_freed, vgc_pair_broken). Every pooled span passes
 //     through the two under free_spans_lock; a carve only turns an uncarved
 //     half into one in use, which changes nothing here.
 //   - A pair is as old as its last half: a lone span whose other half is freed
@@ -6196,22 +6192,28 @@ fn vgc_pool_first_at_least(n u32) u32 {
 // page is not two vgc pages no span is lone.
 __global vgc_pair_first = true
 
+// vgc_pair_on: this host's hardware page is two vgc pages, and the lever is on.
+@[inline]
+fn vgc_pair_on() bool {
+	$if windows {
+		return false
+	} $else {
+		return vgc_pair_first && usize(C.vgc_os_page()) == 2 * usize(vgc_page_size)
+	}
+}
+
 // vgc_pair_arena answers the arena index of a small-arena span where pairs are
 // kept, else -1.
 @[inline]
 fn vgc_pair_arena(span &VGC_Span) int {
-	$if windows {
+	if !vgc_pair_on() {
 		return -1
-	} $else {
-		if !vgc_pair_first || usize(C.vgc_os_page()) != 2 * usize(vgc_page_size) {
-			return -1
-		}
-		i := vgc_arena_of(span.base)
-		if i < 0 || unsafe { vgc_heap.arenas[i].kind } != vgc_kind_small {
-			return -1
-		}
-		return i
 	}
+	i := vgc_arena_of(span.base)
+	if i < 0 || unsafe { vgc_heap.arenas[i].kind } != vgc_kind_small {
+		return -1
+	}
+	return i
 }
 
 // vgc_pair_at answers the span that holds the vgc page at addr of arena a, or
@@ -6225,55 +6227,110 @@ fn vgc_pair_at(a &VGC_Arena, addr usize) &VGC_Span {
 	return unsafe { &VGC_Span(voidptr(C.vgc_atomic_load_u64(&u64(voidptr(&a.page_span[p]))))) }
 }
 
-// vgc_pair_refile_at files the hot pooled 1-page span at addr, if there is one,
-// by its other half's state: free (pooled) or not.
-fn vgc_pair_refile_at(a &VGC_Arena, addr usize, free bool) {
-	mut q := vgc_pair_at(a, addr)
-	if q == unsafe { nil } || !q.pooled || q.decommitted || q.npages != 1 || q.lone != free {
-		return
+// The lone list's own link and unlink: one size, one kind, hot. The tally and
+// the bytes are the hot 1-page list's (vgc_pool_kind_note, vgc_pool_link).
+fn vgc_pool_lone_link(mut span VGC_Span) {
+	ti := int(vgc_kind_small) * 2 * 8193 + 1
+	unsafe {
+		me := &VGC_Span(voidptr(&span))
+		span.lone = true
+		span.pooled = true
+		span.pkind = vgc_kind_small
+		span.prev = nil
+		span.next = vgc_heap.pool_lone_head
+		if span.next != nil {
+			span.next.prev = me
+		}
+		vgc_heap.pool_lone_head = me
 	}
-	gen := q.pool_gen
-	vgc_pool_delink(mut q)
-	q.lone = !free
-	vgc_pool_link(mut q)
-	if !free {
-		q.pool_gen = gen
+	vgc_heap.pool_lone_n++
+	vgc_heap.pool_bytes += u64(vgc_page_size)
+	vgc_pool_kind_tally[ti]++
+	vgc_pool_kind_bits[int(vgc_kind_small) * 2 * 129] |= u64(2)
+}
+
+fn vgc_pool_lone_unlink(mut span VGC_Span) {
+	ti := int(vgc_kind_small) * 2 * 8193 + 1
+	unsafe {
+		if span.prev != nil {
+			span.prev.next = span.next
+		} else {
+			vgc_heap.pool_lone_head = span.next
+		}
+		if span.next != nil {
+			span.next.prev = span.prev
+		}
+		span.next = nil
+		span.prev = nil
+	}
+	span.lone = false
+	span.pooled = false
+	vgc_heap.pool_lone_n--
+	vgc_heap.pool_bytes -= u64(vgc_page_size)
+	vgc_pool_kind_tally[ti]--
+	if vgc_pool_kind_tally[ti] == 0 {
+		vgc_pool_kind_bits[int(vgc_kind_small) * 2 * 129] &= ~u64(2)
 	}
 }
 
-// vgc_pair_refile files again the spans that share span's first and last
-// hardware page: span is about to be pooled (free) or was just unlinked.
+// vgc_pair_freed files the lone half q, whose other half is being pooled, on
+// free_spans[1]: the pair is free whole, as of this cycle.
 @[inline]
-fn vgc_pair_refile(arena_idx int, span &VGC_Span, free bool) {
-	a := unsafe { &vgc_heap.arenas[arena_idx] }
-	hw := usize(2) * usize(vgc_page_size) - 1
-	if span.base & hw != 0 {
-		vgc_pair_refile_at(a, span.base - vgc_page_size, free)
+fn vgc_pair_freed(mut q VGC_Span) {
+	if q.lone {
+		vgc_pool_lone_unlink(mut q)
+		vgc_pool_link(mut q)
 	}
-	end := span.base + usize(span.npages) * vgc_page_size
-	if end & hw != 0 {
-		vgc_pair_refile_at(a, end, free)
+}
+
+// vgc_pair_broken files the hot pooled 1-page span q, whose other half was just
+// unlinked, on the lone list, its age kept.
+@[inline]
+fn vgc_pair_broken(mut q VGC_Span) {
+	if q.pooled && !q.decommitted && !q.lone && q.npages == 1 {
+		vgc_pool_delink(mut q)
+		vgc_pool_lone_link(mut q)
 	}
 }
 
 // vgc_pool_push pools a span that was on no list. Callers hold free_spans_lock.
 fn vgc_pool_push(mut span VGC_Span) {
-	i := vgc_pair_arena(span)
+	i := vgc_arena_of(span.base)
+	span.pkind = if i < 0 { u8(vgc_kind_plain) } else { unsafe { vgc_heap.arenas[i].kind } }
 	span.lone = false
-	if i >= 0 {
-		if span.npages == 1 && !span.decommitted {
-			o := vgc_pair_at(unsafe { &vgc_heap.arenas[i] }, span.base ^ vgc_page_size)
-			span.lone = o == unsafe { nil } || !o.pooled
-		}
-		if !span.lone {
-			vgc_pair_refile(i, span, true)
+	if i >= 0 && span.pkind == vgc_kind_small && vgc_pair_on() {
+		a := unsafe { &vgc_heap.arenas[i] }
+		if span.npages == 1 {
+			mut o := vgc_pair_at(a, span.base ^ vgc_page_size)
+			if o != unsafe { nil } && o.pooled {
+				vgc_pair_freed(mut o)
+			} else if !span.decommitted {
+				vgc_pool_lone_link(mut span)
+				span.pool_gen = u32(vgc_heap.gc_cycle)
+				return
+			}
+		} else {
+			hw := usize(2) * usize(vgc_page_size) - 1
+			end := span.base + usize(span.npages) * vgc_page_size
+			if span.base & hw != 0 {
+				mut l := vgc_pair_at(a, span.base - vgc_page_size)
+				if l != unsafe { nil } {
+					vgc_pair_freed(mut l)
+				}
+			}
+			if end & hw != 0 {
+				mut h := vgc_pair_at(a, end)
+				if h != unsafe { nil } {
+					vgc_pair_freed(mut h)
+				}
+			}
 		}
 	}
 	vgc_pool_link(mut span)
 }
 
-// vgc_pool_link files a span on its list with this cycle's gen: the lone list
-// by span.lone, else by size and decommit state.
+// vgc_pool_link files a span on its list with this cycle's gen, by size and decommit state, its kind noted (span.pkind). A lone span goes
+// through vgc_pool_lone_link instead.
 fn vgc_pool_link(mut span VGC_Span) {
 	span.pooled = true
 	span.pool_gen = u32(vgc_heap.gc_cycle)
@@ -6291,13 +6348,6 @@ fn vgc_pool_link(mut span VGC_Span) {
 				span.next.prev = span
 			}
 			vgc_heap.free_oversized = span
-		} else if span.lone {
-			span.next = vgc_heap.pool_lone_head
-			if span.next != nil {
-				span.next.prev = span
-			}
-			vgc_heap.pool_lone_head = span
-			vgc_heap.pool_lone_n++
 		} else if span.decommitted {
 			// Cold pool: head-linked only (the trim never walks it, reuse pops
 			// the head), so no tail maintenance.
@@ -6552,14 +6602,56 @@ pub fn vgc_pair_check() (u64, u64) {
 // vgc_pool_unlink removes a pooled span from whichever free list holds it.
 // Same locking contract as vgc_pool_push.
 fn vgc_pool_unlink(mut span VGC_Span) {
-	was_lone := span.lone
+	vgc_pool_unlink_for(mut span, false)
+}
+
+// vgc_pool_unlink_for is the unlink; taken says the span goes to a request
+// whole, so a cold other half goes hot with it (vgc_pair_taken's rule, without
+// a second look-up). Neighbours sharing a hardware page are filed again.
+fn vgc_pool_unlink_for(mut span VGC_Span, taken bool) {
+	if span.lone {
+		// its other half is not pooled: nobody to file again
+		vgc_pool_lone_unlink(mut span)
+		return
+	}
 	vgc_pool_delink(mut span)
-	span.lone = false
-	if !was_lone {
-		i := vgc_pair_arena(span)
-		if i >= 0 {
-			vgc_pair_refile(i, span, false)
+	if span.pkind != vgc_kind_small || !vgc_pair_on() {
+		return
+	}
+	i := vgc_arena_of(span.base)
+	if i < 0 {
+		return
+	}
+	a := unsafe { &vgc_heap.arenas[i] }
+	if span.npages == 1 {
+		mut o := vgc_pair_at(a, span.base ^ vgc_page_size)
+		if o != unsafe { nil } && o.pooled {
+			if o.decommitted {
+				if taken {
+					vgc_pair_warm(mut o)
+				}
+			} else {
+				vgc_pair_broken(mut o)
+			}
 		}
+		return
+	}
+	hw := usize(2) * usize(vgc_page_size) - 1
+	end := span.base + usize(span.npages) * vgc_page_size
+	if span.base & hw != 0 {
+		mut l := vgc_pair_at(a, span.base - vgc_page_size)
+		if l != unsafe { nil } {
+			vgc_pair_broken(mut l)
+		}
+	}
+	if end & hw != 0 {
+		mut h := vgc_pair_at(a, end)
+		if h != unsafe { nil } {
+			vgc_pair_broken(mut h)
+		}
+	}
+	if taken {
+		vgc_pair_taken(span)
 	}
 }
 
@@ -6600,21 +6692,29 @@ fn vgc_pair_left(span &VGC_Span) {
 	a := unsafe { &vgc_heap.arenas[i] }
 	o := vgc_pair_at(a, span.base ^ vgc_page_size)
 	if o == unsafe { nil } || !o.pooled {
-		vgc_pair_warm_at(a, span.base)
+		mut q := unsafe { &VGC_Span(voidptr(span)) }
+		vgc_pair_warm(mut q)
 	}
 }
 
 fn vgc_pair_warm_at(a &VGC_Arena, addr usize) {
 	mut q := vgc_pair_at(a, addr)
-	if q == unsafe { nil } || !q.pooled || !q.decommitted || q.npages != 1 {
+	if q != unsafe { nil } && q.pooled {
+		vgc_pair_warm(mut q)
+	}
+}
+
+// vgc_pair_warm recommits the hardware page of the pooled span q and files q on
+// the lone list, when it is a cold 1-page span.
+fn vgc_pair_warm(mut q VGC_Span) {
+	if !q.decommitted || q.npages != 1 {
 		return
 	}
 	hw := usize(2) * usize(vgc_page_size) - 1
-	C.vgc_os_recommit(voidptr(addr & ~hw), hw + 1)
+	C.vgc_os_recommit(voidptr(q.base & ~hw), hw + 1)
 	vgc_pool_delink(mut q)
 	q.decommitted = false
-	q.lone = true
-	vgc_pool_link(mut q)
+	vgc_pool_lone_link(mut q)
 }
 
 // vgc_pool_delink takes a span off the list it is on, its neighbours as they
@@ -6626,26 +6726,9 @@ fn vgc_pool_delink(mut span VGC_Span) {
 		vgc_heap.pool_trimmed_bytes -= sz
 	} else {
 		vgc_heap.pool_bytes -= sz
-		if span.npages == 1 && !span.lone {
+		if span.npages == 1 {
 			vgc_pool_hot_1p-- // vgc_pool_trim_1p's count
 		}
-	}
-	if span.lone {
-		unsafe {
-			if span.prev != nil {
-				span.prev.next = span.next
-			} else {
-				vgc_heap.pool_lone_head = span.next
-			}
-			if span.next != nil {
-				span.next.prev = span.prev
-			}
-			span.next = nil
-			span.prev = nil
-		}
-		vgc_heap.pool_lone_n--
-		span.pooled = false
-		return
 	}
 	unsafe {
 		if span.prev != nil {
@@ -7682,8 +7765,7 @@ fn vgc_get_free_span_cached(cache_idx int, npages u32, kind u8) (&VGC_Span, bool
 	mut first := vgc_pool_at(npages, vgc_kind_small)
 	if first != unsafe { nil } {
 		cold := first.decommitted
-		vgc_pool_unlink(mut first)
-		vgc_pair_taken(first)
+		vgc_pool_unlink_for(mut first, true)
 		want := vgc_tpool_batch(npages, c.alloc_flushed + c.alloc_delta) - 1
 		mut got := 0
 		for got < want {
@@ -7691,8 +7773,7 @@ fn vgc_get_free_span_cached(cache_idx int, npages u32, kind u8) (&VGC_Span, bool
 			if more == unsafe { nil } {
 				break
 			}
-			vgc_pool_unlink(mut more)
-			vgc_pair_taken(more)
+			vgc_pool_unlink_for(mut more, true)
 			unsafe {
 				more.next = c.tpool[npages]
 				c.tpool[npages] = more
@@ -8125,10 +8206,9 @@ fn vgc_pool_trim_decommit(mut span VGC_Span) {
 }
 
 // vgc_pool_go_cold files a hot pooled span cold, its pages the caller's to
-// return. It stays pooled, so no neighbour is filed again (vgc_pair_refile).
+// return. It stays pooled, so no neighbour is filed again.
 fn vgc_pool_go_cold(mut span VGC_Span) {
 	vgc_pool_delink(mut span)
-	span.lone = false
 	span.decommitted = true
 	vgc_pool_link(mut span)
 }
@@ -11843,8 +11923,7 @@ fn vgc_large_free_pool(span &VGC_Span) {
 	if ci >= 0 && ci < vgc_heap.ncaches && s.npages <= u32(vgc_tpool_max_pages) && s.pooled {
 		mut c := unsafe { vgc_cache(ci) }
 		if unsafe { c.tpool[s.npages] } == unsafe { nil } {
-			vgc_pool_unlink(mut s)
-			vgc_pair_taken(s)
+			vgc_pool_unlink_for(mut s, true)
 			unsafe {
 				s.next = c.tpool[s.npages]
 				c.tpool[s.npages] = s
