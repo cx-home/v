@@ -393,6 +393,10 @@ mut:
 	knext &VGC_Span = unsafe { nil }
 	kprev &VGC_Span = unsafe { nil }
 	pkind u8
+	// https://github.com/cx-home/v/issues/143: this hot pooled 1-page span is on
+	// vgc_heap.pool_lone_head, not on free_spans[1] — the other half of its
+	// hardware page is in use (vgc_pair_first).
+	lone bool
 	// Which central list this span is currently linked on: 0=none, 1=partial, 2=full.
 	// The sweep MUST unlink a span from its central list before recycling it via
 	// vgc_put_free_span (which reuses `next`); otherwise the central list's `next`
@@ -915,6 +919,12 @@ mut:
 	// oversized arena hosts exactly its one span, so it has no in-arena neighbors).
 	// Short by construction, so trim/reuse walk it whole.
 	free_oversized &VGC_Span = unsafe { nil }
+	// https://github.com/cx-home/v/issues/143: the hot pooled 1-page spans of the
+	// small arenas whose hardware page is half in use (VGC_Span.lone; see
+	// vgc_pair_first), and their number. In here, like the lists above, they are
+	// outside the root scan.
+	pool_lone_head &VGC_Span = unsafe { nil }
+	pool_lone_n    u64
 	// Per-thread caches (cx-home/v#27): the chunk-pointer table lives in C
 	// (vgc_cache_chunk / vgc_cache_chunks_ensure in vgc_platform.h), NOT here:
 	// _vinit zero-inits this global AFTER builtin's HEAP consts registered the
@@ -5062,6 +5072,10 @@ pub fn vgc_init() {
 	if pcmr_env != unsafe { nil } {
 		vgc_pool_cold_merge_recur = C.atoll(pcmr_env) != 0
 	}
+	pf_env := C.getenv(c'VGC_PAIR_FIRST')
+	if pf_env != unsafe { nil } {
+		vgc_pair_first = C.atoll(pf_env) != 0
+	}
 	vgc_test_pool_arrive = C.getenv(c'VGC_TEST_POOL_ARRIVE') != unsafe { nil }
 	tah_env := C.getenv(c'VGC_TEST_ARENA_HINT')
 	if tah_env != unsafe { nil } {
@@ -6067,7 +6081,9 @@ fn vgc_pool_kind_note(mut span VGC_Span, d int) {
 	ti := row * 8193 + n
 	bi := row * 129 + (n >> 6)
 	bit := u64(1) << u64(n & 63)
-	if d > 0 {
+	if span.lone {
+		// tallied here, found on its own list (vgc_pool_at)
+	} else if d > 0 {
 		vgc_pool_kind_link(mut span, kind, false, ti)
 	} else {
 		vgc_pool_kind_unlink(mut span, kind, false, ti)
@@ -6129,7 +6145,113 @@ fn vgc_pool_first_at_least(n u32) u32 {
 	return 0
 }
 
+// ── https://github.com/cx-home/v/issues/143 S1: pair-first placement ─────────
+// The hardware page, not the vgc page, is the unit that is filled. Where it is
+// two vgc pages (16 KB arm64 macOS) a decommit returns nothing for a free
+// 1-page span whose other half is in use, and the pool handed 1-page spans out
+// last in, first out: live 8 KB spans spread over the carved range, and the
+// store's journal row held 1.12 MB (3 M records) and 1.58 MB (12 M) resident in
+// free halves beside a half in use.
+//
+// A hot pooled 1-page span of a small arena whose other half is not pooled (in
+// use, in flight to a thread or in its stash, or not carved yet) is LONE: it is
+// kept on vgc_heap.pool_lone_head and on neither free_spans[1] nor its kind's
+// list, and a 1-page request takes from there first (vgc_pool_at). So half-used
+// hardware pages fill before a free one is broken, and the spans left on
+// free_spans[1] are halves of hardware pages that are free whole.
+//   - A span is filed by its other half as it is pushed (vgc_pool_push), and a
+//     push or an unlink of any span re-files the lone-able spans that share its
+//     first and last hardware page (vgc_pair_refile). Every pooled span passes
+//     through the two under free_spans_lock; a carve only turns an uncarved
+//     half into one in use, which changes nothing here.
+//   - A pair is as old as its last half: a lone span whose other half is freed
+//     goes to the head of free_spans[1] with this cycle's gen.
+//   - The trims never see the lone list: there is nothing to return. It counts
+//     in pool_bytes and in the hot tally of its kind — it is committed.
+// Cost: one page-map read per 1-page push and per unlink, and one re-file per
+// pair broken or made whole. VGC_PAIR_FIRST=0 is the head. Where the hardware
+// page is not two vgc pages no span is lone.
+__global vgc_pair_first = true
+
+// vgc_pair_arena answers the arena index of a small-arena span where pairs are
+// kept, else -1.
+@[inline]
+fn vgc_pair_arena(span &VGC_Span) int {
+	$if windows {
+		return -1
+	} $else {
+		if !vgc_pair_first || usize(C.vgc_os_page()) != 2 * usize(vgc_page_size) {
+			return -1
+		}
+		i := vgc_arena_of(span.base)
+		if i < 0 || unsafe { vgc_heap.arenas[i].kind } != vgc_kind_small {
+			return -1
+		}
+		return i
+	}
+}
+
+// vgc_pair_at answers the span that holds the vgc page at addr of arena a, or
+// nil outside its carved range.
+@[inline]
+fn vgc_pair_at(a &VGC_Arena, addr usize) &VGC_Span {
+	if addr < a.base || addr >= a.base + a.size {
+		return unsafe { nil }
+	}
+	p := (addr - a.base) / vgc_page_size
+	return unsafe { &VGC_Span(voidptr(C.vgc_atomic_load_u64(&u64(voidptr(&a.page_span[p]))))) }
+}
+
+// vgc_pair_refile_at files the hot pooled 1-page span at addr, if there is one,
+// by its other half's state: free (pooled) or not.
+fn vgc_pair_refile_at(a &VGC_Arena, addr usize, free bool) {
+	mut q := vgc_pair_at(a, addr)
+	if q == unsafe { nil } || !q.pooled || q.decommitted || q.npages != 1 || q.lone != free {
+		return
+	}
+	gen := q.pool_gen
+	vgc_pool_delink(mut q)
+	q.lone = !free
+	vgc_pool_link(mut q)
+	if !free {
+		q.pool_gen = gen
+	}
+}
+
+// vgc_pair_refile files again the spans that share span's first and last
+// hardware page: span is about to be pooled (free) or was just unlinked.
+@[inline]
+fn vgc_pair_refile(arena_idx int, span &VGC_Span, free bool) {
+	a := unsafe { &vgc_heap.arenas[arena_idx] }
+	hw := usize(2) * usize(vgc_page_size) - 1
+	if span.base & hw != 0 {
+		vgc_pair_refile_at(a, span.base - vgc_page_size, free)
+	}
+	end := span.base + usize(span.npages) * vgc_page_size
+	if end & hw != 0 {
+		vgc_pair_refile_at(a, end, free)
+	}
+}
+
+// vgc_pool_push pools a span that was on no list. Callers hold free_spans_lock.
 fn vgc_pool_push(mut span VGC_Span) {
+	i := vgc_pair_arena(span)
+	span.lone = false
+	if i >= 0 {
+		if span.npages == 1 && !span.decommitted {
+			o := vgc_pair_at(unsafe { &vgc_heap.arenas[i] }, span.base ^ vgc_page_size)
+			span.lone = o == unsafe { nil } || !o.pooled
+		}
+		if !span.lone {
+			vgc_pair_refile(i, span, true)
+		}
+	}
+	vgc_pool_link(mut span)
+}
+
+// vgc_pool_link files a span on its list with this cycle's gen: the lone list
+// by span.lone, else by size and decommit state.
+fn vgc_pool_link(mut span VGC_Span) {
 	span.pooled = true
 	span.pool_gen = u32(vgc_heap.gc_cycle)
 	sz := u64(span.npages) * u64(vgc_page_size)
@@ -6146,6 +6268,13 @@ fn vgc_pool_push(mut span VGC_Span) {
 				span.next.prev = span
 			}
 			vgc_heap.free_oversized = span
+		} else if span.lone {
+			span.next = vgc_heap.pool_lone_head
+			if span.next != nil {
+				span.next.prev = span
+			}
+			vgc_heap.pool_lone_head = span
+			vgc_heap.pool_lone_n++
 		} else if span.decommitted {
 			// Cold pool: head-linked only (the trim never walks it, reuse pops
 			// the head), so no tail maintenance.
@@ -6207,7 +6336,7 @@ __global vgc_pool_aged_steps = u64(0)
 fn vgc_pool_push_aged(mut span VGC_Span, gen u32) {
 	vgc_pool_push(mut span)
 	span.pool_gen = gen
-	if span.decommitted || span.npages > u32(vgc_max_pooled_pages) {
+	if span.decommitted || span.lone || span.npages > u32(vgc_max_pooled_pages) {
 		return
 	}
 	unsafe {
@@ -6228,7 +6357,7 @@ fn vgc_pool_push_aged(mut span VGC_Span, gen u32) {
 			t = vgc_heap.free_spans_tail[n]
 		} else {
 			m := vgc_heap.free_spans_aged_mark[slot]
-			if m != nil && voidptr(m) != voidptr(me) && m.pooled && !m.decommitted && m.npages == n
+			if m != nil && voidptr(m) != voidptr(me) && m.pooled && !m.decommitted && !m.lone && m.npages == n
 				&& m.pool_gen == gen && m.prev != nil {
 				t = m.prev
 			} else {
@@ -6292,7 +6421,7 @@ pub fn vgc_pair_probe() (u64, u64) {
 	mut half := u64(0)
 	mut whole := u64(0)
 	$if !windows {
-		if usize(C.vgc_os_page()) != 2 * vgc_page_size {
+		if usize(C.vgc_os_page()) != 2 * usize(vgc_page_size) {
 			return 0, 0
 		}
 		C.vgc_mutex_lock(&vgc_heap.free_spans_lock)
@@ -6321,15 +6450,98 @@ pub fn vgc_pair_probe() (u64, u64) {
 	return half, whole
 }
 
+// vgc_pair_check answers (wrong, lone) to a test: the hot pooled 1-page spans
+// filed on the wrong side of the pair-first rule (VGC_Span.lone against the
+// state of the other half), the lone list's broken links and miscounts among
+// them, and the length of the lone list.
+pub fn vgc_pair_check() (u64, u64) {
+	mut wrong := u64(0)
+	mut flagged := u64(0)
+	C.vgc_mutex_lock(&vgc_heap.free_spans_lock)
+	nar := int(C.vgc_atomic_load_u32(&u32(voidptr(&vgc_heap.narenas))))
+	for i in 0 .. nar {
+		a := unsafe { &vgc_heap.arenas[i] }
+		if a.page_span == unsafe { nil } {
+			continue
+		}
+		for addr := a.base; addr < a.base + a.used; addr += vgc_page_size {
+			s := vgc_pair_at(a, addr)
+			if s == unsafe { nil } || !s.pooled || s.npages != 1 {
+				continue
+			}
+			if s.lone {
+				flagged++
+			}
+			if s.decommitted || vgc_pair_arena(s) < 0 {
+				if s.lone {
+					wrong++
+				}
+				continue
+			}
+			o := vgc_pair_at(a, addr ^ vgc_page_size)
+			if s.lone != (o == unsafe { nil } || !o.pooled) {
+				wrong++
+			}
+		}
+	}
+	mut n := u64(0)
+	mut prev := unsafe { &VGC_Span(nil) }
+	mut s := vgc_heap.pool_lone_head
+	for s != unsafe { nil } && n <= flagged {
+		if !s.lone || !s.pooled || voidptr(s.prev) != voidptr(prev) {
+			wrong++
+		}
+		n++
+		prev = s
+		s = s.next
+	}
+	if n != flagged || n != vgc_heap.pool_lone_n {
+		wrong++
+	}
+	C.vgc_mutex_unlock(&vgc_heap.free_spans_lock)
+	return wrong, n
+}
+
 // vgc_pool_unlink removes a pooled span from whichever free list holds it.
 // Same locking contract as vgc_pool_push.
 fn vgc_pool_unlink(mut span VGC_Span) {
+	was_lone := span.lone
+	vgc_pool_delink(mut span)
+	span.lone = false
+	if !was_lone {
+		i := vgc_pair_arena(span)
+		if i >= 0 {
+			vgc_pair_refile(i, span, false)
+		}
+	}
+}
+
+// vgc_pool_delink takes a span off the list it is on, its neighbours as they
+// are (vgc_pool_unlink, and the moves between lists that leave it pooled).
+fn vgc_pool_delink(mut span VGC_Span) {
 	vgc_pool_kind_note(mut span, -1)
 	sz := u64(span.npages) * u64(vgc_page_size)
 	if span.decommitted {
 		vgc_heap.pool_trimmed_bytes -= sz
 	} else {
 		vgc_heap.pool_bytes -= sz
+	}
+	if span.lone {
+		unsafe {
+			if span.prev != nil {
+				span.prev.next = span.next
+			} else {
+				vgc_heap.pool_lone_head = span.next
+			}
+			if span.next != nil {
+				span.next.prev = span.prev
+			}
+			span.next = nil
+			span.prev = nil
+		}
+		vgc_heap.pool_lone_n--
+		span.pooled = false
+		return
 	}
 	unsafe {
 		if span.prev != nil {
@@ -6890,6 +7102,11 @@ fn vgc_pool_at(n u32, kind u8) &VGC_Span {
 	mut s := &VGC_Span(unsafe { nil })
 	if kind > vgc_kind_small || n > u32(vgc_max_pooled_pages) {
 		return s
+	}
+	// https://github.com/cx-home/v/issues/143: a half-used hardware page first
+	if n == 1 && kind == vgc_kind_small && vgc_heap.pool_lone_head != unsafe { nil } {
+		vgc_pool_kind_steps++
+		return vgc_heap.pool_lone_head
 	}
 	// cx-home/v#108: the head of the kind's own list — no span of another kind
 	// is looked at (cx-platform-store#55 skipped only lists holding none)
@@ -7652,10 +7869,17 @@ fn vgc_pool_trim_all() {
 // pool_bytes), flip the flag, re-push (cold list, pool_trimmed_bytes). The
 // pool_gen restamp on the cold push is irrelevant — cold spans never age.
 fn vgc_pool_trim_decommit(mut span VGC_Span) {
-	vgc_pool_unlink(mut span)
 	vgc_pool_decommit_pages(span.base, usize(span.npages) * vgc_page_size)
+	vgc_pool_go_cold(mut span)
+}
+
+// vgc_pool_go_cold files a hot pooled span cold, its pages the caller's to
+// return. It stays pooled, so no neighbour is filed again (vgc_pair_refile).
+fn vgc_pool_go_cold(mut span VGC_Span) {
+	vgc_pool_delink(mut span)
+	span.lone = false
 	span.decommitted = true
-	vgc_pool_push(mut span)
+	vgc_pool_link(mut span)
 }
 
 // vgc_pool_decommit_pages returns the pooled range [base, base + size) to the
@@ -8067,9 +8291,7 @@ fn vgc_pool_decommit_run(arena_idx int, start usize, npages u64) {
 	for p < end {
 		mut s := unsafe { &VGC_Span(voidptr(C.vgc_atomic_load_u64(&u64(voidptr(&a.page_span[p]))))) }
 		n := usize(s.npages)
-		vgc_pool_unlink(mut s)
-		s.decommitted = true
-		vgc_pool_push(mut s)
+		vgc_pool_go_cold(mut s)
 		p += n
 	}
 }

@@ -15,8 +15,15 @@
 // pages. 1,000 new spans are allocated: they must land in the 1,000 halves.
 // RED on 025647393a: the newest spans are handed out, the halves stay.
 //
+// VGC_PAIR_FIRST=0 is the head on the same binary: the test then demands the
+// head's reading. The second test churns spans of one to five pages on four
+// threads across paced and forced collections and checks every pooled 1-page
+// span's list against its other half's state (vgc_pair_check).
+//
 // Run: ./v -gc e test bench/parallel-alloc/vgc_pair_first_test.v
 module main
+
+import os
 
 fn C.getpagesize() int
 
@@ -153,6 +160,61 @@ fn test_half_used_hardware_pages_fill_first() {
 	println('vgc_pair_first: hardware pages half used / free whole: ${half1} / ${whole1} after ${n} lone halves were dropped, ${half2} / ${whole2} after 2,000 whole pairs, ${half3} / ${whole3} after ${n} new spans')
 	assert half2 >= 980 && whole2 >= whole1 + 980, 'the drops did not reach the pool: ${half2} half used, ${whole2} free whole'
 	assert changed(h) == 0, 'a live span changed'
+	wrong, _ := vgc_pair_check()
+	assert wrong == 0, '${wrong} pooled one-page spans are on the wrong list'
+	if os.getenv('VGC_PAIR_FIRST') == '0' {
+		assert half3 >= 900, 'VGC_PAIR_FIRST=0 is the head, yet only ${half3} hardware pages stay half used'
+		return
+	}
 	assert half3 <= 16, '${half3} hardware pages stay half used after ${n} spans were taken with ${half2} lone halves free'
 	assert whole3 >= 984, '${whole3} hardware pages are free whole after ${n} spans were taken with ${half2} lone halves free'
+}
+
+// churn keeps a window of buffers of one to five vgc pages, replaced in a
+// scrambled order, each filled with its own byte and read back as it goes.
+fn churn(seed u32, rounds int) int {
+	sizes := [8000, 200, 2000, 16000, 24000, 40000]!
+	mut win := [][]u8{len: 600}
+	mut x := seed
+	mut bad := 0
+	for r in 0 .. rounds {
+		x = x * 1664525 + 1013904223
+		k := int((x >> 8) % 600)
+		w := win[k]
+		if w.len > 0 && (w[0] != w[w.len - 1] || w[0] != w[w.len / 2]) {
+			bad++
+		}
+		win[k] = []u8{len: sizes[int((x >> 20) % 6)], init: u8(r % 251)}
+	}
+	return bad
+}
+
+fn test_every_pooled_span_is_on_its_own_list() {
+	mut most := u64(0)
+	for round in 0 .. 12 {
+		mut ts := []thread int{}
+		for t in 0 .. 4 {
+			ts << spawn churn(u32(round * 4 + t + 1), 20000)
+		}
+		// read beside the running threads too
+		for _ in 0 .. 5 {
+			wrong, lone := vgc_pair_check()
+			assert wrong == 0, 'round ${round}, threads running: ${wrong} pooled one-page spans on the wrong list (${lone} lone)'
+			if lone > most {
+				most = lone
+			}
+			pace(1)
+		}
+		bad := ts.wait()
+		assert bad == [0, 0, 0, 0], 'live buffers changed: ${bad}'
+		if round % 4 == 3 {
+			gc_collect()
+		}
+		wrong, lone := vgc_pair_check()
+		assert wrong == 0, 'round ${round}: ${wrong} pooled one-page spans on the wrong list (${lone} lone)'
+	}
+	println('vgc_pair_check: at most ${most} lone spans, none on the wrong list')
+	if C.getpagesize() == 2 * int(vpage) && os.getenv('VGC_PAIR_FIRST') != '0' {
+		assert most > 0, 'the churn never pooled a lone span: nothing was checked'
+	}
 }
