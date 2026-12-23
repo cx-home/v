@@ -6282,6 +6282,45 @@ fn vgc_pool_push_aged(mut span VGC_Span, gen u32) {
 	}
 }
 
+// vgc_pair_probe reports the hardware pages of the small arenas to a test
+// (https://github.com/cx-home/v/issues/143): how many are half used — one vgc
+// page in a pooled 1-page span, the other in use, or in flight to a thread —
+// and how many are free whole (both vgc pages pooled, hot or cold). 0, 0 where
+// the hardware page is not two vgc pages. `pooled` changes only under
+// free_spans_lock, so the walk needs no stop.
+pub fn vgc_pair_probe() (u64, u64) {
+	mut half := u64(0)
+	mut whole := u64(0)
+	$if !windows {
+		if usize(C.vgc_os_page()) != 2 * vgc_page_size {
+			return 0, 0
+		}
+		C.vgc_mutex_lock(&vgc_heap.free_spans_lock)
+		nar := int(C.vgc_atomic_load_u32(&u32(voidptr(&vgc_heap.narenas))))
+		for i in 0 .. nar {
+			a := unsafe { &vgc_heap.arenas[i] }
+			if a.kind != vgc_kind_small || a.page_span == unsafe { nil } {
+				continue
+			}
+			npg := a.used / vgc_page_size
+			for p := usize(0); p + 1 < npg; p += 2 {
+				l := unsafe { &VGC_Span(voidptr(C.vgc_atomic_load_u64(&u64(voidptr(&a.page_span[p]))))) }
+				r := unsafe { &VGC_Span(voidptr(C.vgc_atomic_load_u64(&u64(voidptr(&a.page_span[p + 1]))))) }
+				if l == unsafe { nil } || r == unsafe { nil } {
+					continue
+				}
+				if l.pooled && r.pooled {
+					whole++
+				} else if (l.pooled && l.npages == 1) || (r.pooled && r.npages == 1) {
+					half++
+				}
+			}
+		}
+		C.vgc_mutex_unlock(&vgc_heap.free_spans_lock)
+	}
+	return half, whole
+}
+
 // vgc_pool_unlink removes a pooled span from whichever free list holds it.
 // Same locking contract as vgc_pool_push.
 fn vgc_pool_unlink(mut span VGC_Span) {
