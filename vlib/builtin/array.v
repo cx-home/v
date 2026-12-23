@@ -176,6 +176,11 @@ fn (mut a array) clone_shallow_to_cap(new_cap int) {
 		// ensure_cap's)
 		unsafe { vmemset(&u8(new_data) + copy_size, 0, total_size - copy_size) }
 	}
+	$if vgc_concurrent ? {
+		if !use_noscan_data {
+			vgc_wb_store_into(new_data) // concurrent-mark barrier: as ensure_cap's (cx-home/v#145)
+		}
+	}
 	if a.data != unsafe { nil } && copy_size > 0 {
 		unsafe { vmemcpy(new_data, a.data, copy_size) }
 	}
@@ -617,9 +622,23 @@ pub fn (mut a array) insert(i int, val voidptr) {
 	} else if required > a.cap {
 		a.ensure_cap(required)
 	}
+	mut wb_e := usize(0)
+	mut wb_scan := false
+	$if vgc_concurrent ? {
+		if !a.uses_noscan_data() {
+			wb_scan = true
+			wb_e = vgc_wb_epoch_read()
+			vgc_wb_store_into(a.data) // concurrent-mark barrier: the shift moves elements within the heap buffer (cx-home/v#145)
+		}
+	}
 	unsafe {
 		vmemmove(a.get_unsafe(i + 1), a.get_unsafe(i), u64((a.len - i)) * u64(a.element_size))
 		a.set_unsafe(i, val)
+	}
+	$if vgc_concurrent ? {
+		if wb_scan {
+			vgc_wb_store_after(a.data, wb_e) // cx-home/v#120: again when a stop ran in between
+		}
 	}
 	a.len++
 }
@@ -742,6 +761,18 @@ pub fn (mut a array) delete_many(i int, size int) {
 	}
 	if !a.needs_unique_shrink() {
 		new_len := a.len - size
+		// cx-home/v#145: the shift moves the element at the mark's scan position into the
+		// part already scanned; without the barrier the mark never saw it, and a string
+		// only this list held was swept while live
+		mut wb_e := usize(0)
+		mut wb_scan := false
+		$if vgc_concurrent ? {
+			if !a.uses_noscan_data() {
+				wb_scan = true
+				wb_e = vgc_wb_epoch_read()
+				vgc_wb_store_into(a.data) // concurrent-mark barrier: the shift moves elements within the heap buffer
+			}
+		}
 		unsafe {
 			vmemmove(&u8(a.data) + u64(i) * u64(a.element_size), &u8(a.data) + u64(i +
 				size) * u64(a.element_size), u64(a.len - i - size) * u64(a.element_size))
@@ -749,6 +780,11 @@ pub fn (mut a array) delete_many(i int, size int) {
 			$if !vgc ? {
 				vmemset(&u8(a.data) + u64(new_len) * u64(a.element_size), 0,
 					u64(size) * u64(a.element_size))
+			}
+		}
+		$if vgc_concurrent ? {
+			if wb_scan {
+				vgc_wb_store_after(a.data, wb_e) // cx-home/v#120: again when a stop ran in between
 			}
 		}
 		a.len = new_len
@@ -769,6 +805,11 @@ pub fn (mut a array) delete_many(i int, size int) {
 	new_cap := new_size
 	use_noscan_data := a.uses_noscan_data()
 	a.data = a.alloc_array_data_like(u64(new_cap) * u64(a.element_size))
+	$if vgc_concurrent ? {
+		if !use_noscan_data {
+			vgc_wb_store_into(a.data) // concurrent-mark barrier: as ensure_cap's (cx-home/v#145)
+		}
+	}
 	unsafe { vmemcpy(a.data, old_data, u64(i) * u64(a.element_size)) }
 	unsafe {
 		vmemcpy(&u8(a.data) + u64(i) * u64(a.element_size), &u8(old_data) + u64(i +
@@ -1420,16 +1461,46 @@ pub fn (mut a array) reverse_in_place() {
 	if a.len < 2 || a.element_size == 0 {
 		return
 	}
+	mut wb_e := usize(0)
+	mut wb_scan := false
+	$if vgc_concurrent ? {
+		if !a.uses_noscan_data() {
+			wb_scan = true
+			wb_e = vgc_wb_epoch_read()
+			vgc_wb_store_into(a.data) // concurrent-mark barrier: the swaps move elements within the heap buffer (cx-home/v#145)
+		}
+	}
+	// the element in hand lies in tmp_value alone during a swap: on the stack, which every
+	// stop scans, unless it is too big for it
+	mut tmp_buf := [16]u64{}
 	unsafe {
-		mut tmp_value := malloc(a.element_size)
+		small := a.element_size <= 128
+		mut tmp_value := if small { &u8(&tmp_buf[0]) } else { &u8(malloc(a.element_size)) }
 		for i in 0 .. a.len / 2 {
+			$if vgc_concurrent ? {
+				if wb_scan {
+					// a stop since the last swap: the buffer (and the block in hand) again
+					vgc_wb_store_after(a.data, wb_e)
+					if !small {
+						vgc_wb_store_into(tmp_value)
+					}
+					wb_e = vgc_wb_epoch_read()
+				}
+			}
 			vmemcpy(tmp_value, &u8(a.data) + u64(i) * u64(a.element_size), a.element_size)
 			vmemcpy(&u8(a.data) + u64(i) * u64(a.element_size), &u8(a.data) + u64(a.len - 1 -
 				i) * u64(a.element_size), a.element_size)
 			vmemcpy(&u8(a.data) + u64(a.len - 1 - i) * u64(a.element_size), tmp_value,
 				a.element_size)
 		}
-		free(tmp_value)
+		if !small {
+			free(tmp_value)
+		}
+	}
+	$if vgc_concurrent ? {
+		if wb_scan {
+			vgc_wb_store_after(a.data, wb_e) // cx-home/v#120: again when a stop ran in between
+		}
 	}
 }
 

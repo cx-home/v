@@ -97,7 +97,20 @@ fn (mut d DenseArray) zeros_to_end() {
 	mut tmp_value := unsafe { malloc(d.value_bytes) }
 	mut tmp_key := unsafe { malloc(d.key_bytes) }
 	mut count := 0
+	// cx-home/v#145: concurrent-mark barrier — the compaction moves live keys and values down
+	// into slots the mark may have scanned
+	mut wb_e := usize(0)
+	$if vgc_concurrent ? {
+		wb_e = vgc_wb_epoch_read()
+		vgc_wb_store_into(d.keys)
+		vgc_wb_store_into(d.values)
+	}
 	for i in 0 .. d.len {
+		$if vgc_concurrent ? {
+			vgc_wb_store_after(d.keys, wb_e)
+			vgc_wb_store_after(d.values, wb_e)
+			wb_e = vgc_wb_epoch_read()
+		}
 		if d.has_index(i) {
 			// swap (TODO: optimize)
 			unsafe {
@@ -114,6 +127,10 @@ fn (mut d DenseArray) zeros_to_end() {
 			}
 			count++
 		}
+	}
+	$if vgc_concurrent ? {
+		vgc_wb_store_after(d.keys, wb_e)
+		vgc_wb_store_after(d.values, wb_e)
 	}
 	unsafe {
 		free(tmp_value)
