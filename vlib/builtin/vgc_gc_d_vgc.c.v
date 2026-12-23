@@ -10661,11 +10661,12 @@ fn vgc_update_trigger() {
 		// the 4 MB clamp): fasta 19.5 -> 17.4 MB (Python 8.8), pi-digits
 		// 25.0 -> 18.8 (9.8), json-codec 66-74 -> 59.5 (32-36), at about twice
 		// the collections of a cycle that costs 0.45-0.6 ms. Several allocating
-		// threads keep clamp(2 x marked, vgc_headroom_floor_lo, live_floor) as
+		// threads keep clamp(vgc_several_base_pct % of marked,
+		// vgc_headroom_floor_lo, live_floor) as
 		// the base the per-thread scaling multiplies (integrator ruling
 		// 2026-10-11T08:19:47Z: that scaling is bounded by the live set only
 		// after the cx-private#1910 cycle-cost work).
-		mut f := marked * 2
+		mut f := marked * vgc_several_base_pct / 100
 		mut lo := vgc_several_floor_lo(marked, vgc_small_live_threads_now())
 		if one {
 			lo = vgc_headroom_floor_lo1
