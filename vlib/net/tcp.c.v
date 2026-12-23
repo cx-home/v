@@ -432,6 +432,15 @@ fn ipv4_fallback_listen_addr(saddr string) !string {
 
 fn listen_tcp_with_family(family AddrFamily, saddr string, options ListenOptions) !&TcpListener {
 	mut s := new_tcp_socket(family) or { return error('${err.msg()}; could not create new socket') }
+	return listen_on_socket(mut s, family, saddr, options) or {
+		// nobody else holds the socket of a listen that failed, so it is closed here
+		// (https://github.com/cx-home/cx-platform-net/issues/46)
+		close(s.handle) or {}
+		return err
+	}
+}
+
+fn listen_on_socket(mut s TcpSocket, family AddrFamily, saddr string, options ListenOptions) !&TcpListener {
 	s.set_dualstack(options.dualstack) or {}
 
 	addrs := resolve_addrs(saddr, family, .tcp) or {
@@ -658,12 +667,18 @@ pub fn new_tcp_socket(family AddrFamily) !TcpSocket {
 	// use the non-blocking socket option instead please :)
 
 	// Some options need to be set before the connection is established, otherwise they will not work.
-	s.set_default_options(family)!
+	s.set_default_options(family) or {
+		close(handle) or {}
+		return err
+	}
 
 	// Set the desired "blocking/non-blocking" mode before the connection is established,
 	// and do not change it once the connection is successful.
 	$if net_nonblocking_sockets ? {
-		set_blocking(handle, false)!
+		set_blocking(handle, false) or {
+			close(handle) or {}
+			return err
+		}
 	}
 	return s
 }
