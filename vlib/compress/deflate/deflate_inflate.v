@@ -54,7 +54,7 @@ fn build_huff_tree(lengths []int) !HuffTree {
 	}
 	if max_bits == 0 {
 		return HuffTree{
-			table:    [u32(0)]
+			table:    [u32(0xffff_ffff)] // no code: any bits are invalid
 			max_bits: 0
 		}
 	}

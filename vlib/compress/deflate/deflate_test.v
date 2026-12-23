@@ -148,3 +148,61 @@ fn test_fixed_block_wins_on_short_input() {
 	assert best.len == wf.buf.len, 'short input must keep the fixed block'
 	assert decompress_raw_with_consumed(best)!.decoded == data
 }
+
+// dynamic_block builds one final dynamic block (RFC 1951 section 3.2.7) from its literal/length and
+// distance code lengths, each 0, 1 or 2, and the bits of its body, written as '0' and '1' in stream order.
+fn dynamic_block(litlen []int, dist []int, body string) []u8 {
+	mut bits := '1' + '01' // final, type 2 (its low bit first)
+	bits += low_first(litlen.len - 257, 5) + low_first(dist.len - 1, 5) + low_first(18 - 4, 4)
+	// The code length code: 0, 1 and 2 take two bits each (codes 00, 01, 10).
+	for sym in [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1] {
+		bits += low_first(if sym <= 2 { 2 } else { 0 }, 3)
+	}
+	for lens in [litlen, dist] {
+		for l in lens {
+			bits += ['00', '01', '10'][l]
+		}
+	}
+	bits += body
+	mut out := []u8{len: (bits.len + 7) / 8}
+	for i, c in bits {
+		if c == `1` {
+			out[i / 8] |= u8(1) << (i % 8)
+		}
+	}
+	return out
+}
+
+fn low_first(n int, width int) string {
+	mut s := ''
+	for i in 0 .. width {
+		s += if (n >> i) & 1 == 1 { '1' } else { '0' }
+	}
+	return s
+}
+
+// An empty literal/length code read as symbol 0 of no bits, so the block wrote zeros without end.
+fn test_dynamic_block_without_literal_codes_fails() {
+	block := dynamic_block([]int{len: 257}, [0], '')
+	inflate(block) or {
+		assert err.msg().contains('invalid Huffman code'), err.msg()
+		return
+	}
+	assert false, 'a block with no literal/length code must fail'
+}
+
+// A block of literals alone may leave its distance code empty.
+fn test_dynamic_block_without_distance_codes() {
+	mut litlen := []int{len: 257}
+	litlen[`a`] = 1
+	litlen[256] = 1
+	assert inflate(dynamic_block(litlen, [0], '0001'))! == 'aaa'.bytes()
+	// The same block asking for a match has no distance to read.
+	litlen << 2
+	litlen[256] = 2
+	inflate(dynamic_block(litlen, [0], '0' + '11' + '10')) or {
+		assert err.msg().contains('invalid Huffman code'), err.msg()
+		return
+	}
+	assert false, 'a match without a distance code must fail'
+}
