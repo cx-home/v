@@ -5068,6 +5068,28 @@ pub fn vgc_init() {
 	if pgc_env != unsafe { nil } {
 		vgc_pool_goal_comp = C.atoll(pgc_env) != 0
 	}
+	t1p_env := C.getenv(c'VGC_TRIM_1P')
+	if t1p_env != unsafe { nil } {
+		vgc_trim_1p = C.atoll(t1p_env) != 0
+	}
+	t1pr_env := C.getenv(c'VGC_TRIM_1P_RESERVE_KB')
+	if t1pr_env != unsafe { nil } {
+		vgc_trim_1p_reserve = u64(C.atoll(t1pr_env)) * 1024 / u64(vgc_page_size)
+	}
+	t1pd_env := C.getenv(c'VGC_TRIM_1P_DEMAND')
+	if t1pd_env != unsafe { nil } {
+		vgc_trim_1p_demand = C.atoll(t1pd_env) != 0
+	}
+	t1pe_env := C.getenv(c'VGC_TRIM_1P_EPOCHS')
+	if t1pe_env != unsafe { nil } {
+		vgc_trim_1p_epochs = int(C.atoll(t1pe_env))
+		if vgc_trim_1p_epochs < 1 {
+			vgc_trim_1p_epochs = 1
+		}
+		if vgc_trim_1p_epochs > vgc_trim_1p_epochs_max {
+			vgc_trim_1p_epochs = vgc_trim_1p_epochs_max
+		}
+	}
 	pcmr_env := C.getenv(c'VGC_POOL_COLD_MERGE_RECUR')
 	if pcmr_env != unsafe { nil } {
 		vgc_pool_cold_merge_recur = C.atoll(pcmr_env) != 0
@@ -6293,6 +6315,9 @@ fn vgc_pool_link(mut span VGC_Span) {
 			}
 			vgc_heap.free_spans[span.npages] = span
 			vgc_pool_hot_bits[span.npages >> 6] |= u64(1) << u64(span.npages & 63)
+			if span.npages == 1 {
+				vgc_pool_hot_1p++ // vgc_pool_trim_1p's count
+			}
 		}
 	}
 	vgc_pool_kind_note(mut span, 1)
@@ -6525,6 +6550,9 @@ fn vgc_pool_delink(mut span VGC_Span) {
 		vgc_heap.pool_trimmed_bytes -= sz
 	} else {
 		vgc_heap.pool_bytes -= sz
+		if span.npages == 1 && !span.lone {
+			vgc_pool_hot_1p-- // vgc_pool_trim_1p's count
+		}
 	}
 	if span.lone {
 		unsafe {
@@ -7774,6 +7802,7 @@ const vgc_pool_trim_max_decommits = 128
 const vgc_pool_trim_max_examined = 2048
 
 fn vgc_pool_trim() {
+	vgc_pool_trim_1p()
 	if vgc_heap.pool_bytes == 0 {
 		return
 	}
@@ -7861,6 +7890,144 @@ fn vgc_pool_trim_all() {
 			vgc_pool_trim_decommit(mut s)
 			s = unsafe { nxt }
 		}
+	}
+}
+
+// ── https://github.com/cx-home/v/issues/143 S2: the 1-page trim ──────────────
+// vgc_pool_trim ages a pooled span two full cycles and returns at most 128
+// spans a cycle, largest first. A heap whose cycles free more 1-page spans
+// than the next epochs take back keeps the surplus committed for as long as
+// the frees outrun 128 a cycle: the store's journal row held 0.91 MB of hot
+// free 1-page spans at 3 M records and 2.33 MB at 12 M, idle through its
+// large-buffer phase (S11 of
+// https://github.com/cx-home/cx-platform-store/issues/224, rebased on the
+// pair-first lists).
+//
+// At the end of each sweep, before the aged trim, the hot 1-page spans beyond
+// a reserve leave in the same cycle: no age gate, outside the 128 cap.
+//   - Only free_spans[1] is walked. A lone half (vgc_pair_first) is not on it
+//     and stays hot: a decommit returns nothing for it. Every small-arena span
+//     met here is a half of a hardware page that is free whole.
+//   - The reserve is the head of the list (the most recently pooled spans):
+//     vgc_trim_1p_reserve spans (64 = 512 KB), or, with vgc_trim_1p_demand,
+//     the most spans the threads took from the pool and their stashes in one
+//     of the last vgc_trim_1p_epochs epochs (the caches' pool_refills, read
+//     under the stop: every span of a size class, so no fewer than the 1-page
+//     ones) when that is more — a heap that takes back what it frees keeps all
+//     of it hot and pays no syscall, and one that alternates phases does not
+//     return and fault the same pages every time round. No word is written on
+//     the allocation path for it.
+//   - Spans go from the tail (the oldest end). Each goes with the hot 1-page
+//     spans that adjoin it, as one range and one decommit, while the list is
+//     over the reserve; and always with the one that shares its first or last
+//     hardware page, reserve or not, so a pair leaves whole.
+//     vgc_pool_decommit_pages widens over a cold neighbour's share as before.
+//   - Every span of the range is filed cold, so its pop recommits.
+// Cost: one walk step and one page-map read per span that leaves, one
+// decommit per run; a zero-fill fault per hardware page when a cold span is
+// taken again. VGC_TRIM_1P=0 is the head (the aged trim alone);
+// VGC_TRIM_1P_RESERVE_KB sets the reserve; VGC_TRIM_1P_DEMAND=0 keeps it
+// fixed; VGC_TRIM_1P_EPOCHS=1 reads the last epoch's demand alone.
+const vgc_trim_1p_epochs_max = 16
+
+__global vgc_trim_1p = true
+__global vgc_trim_1p_reserve = u64(64)
+__global vgc_trim_1p_demand = true
+__global vgc_trim_1p_epochs = 4
+// the demand of the last epochs, a ring (collector only)
+__global vgc_trim_1p_took = [16]u32{}
+__global vgc_trim_1p_at = 0
+// hot 1-page spans on free_spans[1] now (vgc_pool_link / vgc_pool_delink, under free_spans_lock)
+__global vgc_pool_hot_1p = u64(0)
+// the caches' pool_refills summed at the last trim (collector only)
+__global vgc_trim_1p_refills = u64(0)
+// statistics: decommit runs and spans sent cold by the 1-page trim, all cycles
+__global vgc_trim_1p_runs = u64(0)
+__global vgc_trim_1p_spans = u64(0)
+
+// vgc_trim_1p_stats reports the 1-page trim's runs and spans so far and the
+// hot 1-page spans pooled now, lone halves aside (a test's read; racy outside
+// a quiet heap).
+pub fn vgc_trim_1p_stats() (u64, u64, u64) {
+	return vgc_trim_1p_runs, vgc_trim_1p_spans, vgc_pool_hot_1p
+}
+
+// vgc_pool_hot_1p_at answers the hot pooled 1-page span on free_spans[1] that
+// holds the vgc page at addr, or nil. Caller holds free_spans_lock.
+@[inline]
+fn vgc_pool_hot_1p_at(a &VGC_Arena, addr usize) &VGC_Span {
+	s := vgc_pair_at(a, addr)
+	if s == unsafe { nil } || !s.pooled || s.lone || s.in_use || s.decommitted || s.npages != 1 {
+		return unsafe { nil }
+	}
+	return s
+}
+
+// vgc_trim_1p_keep answers the reserve in spans, and files this epoch's demand.
+fn vgc_trim_1p_keep() u64 {
+	mut keep := vgc_trim_1p_reserve
+	if !vgc_trim_1p_demand {
+		return keep
+	}
+	refills, _ := vgc_pool_refill_stats()
+	// a slot taken again by a new thread starts its count over: no demand read
+	mut took := if refills >= vgc_trim_1p_refills { refills - vgc_trim_1p_refills } else { u64(0) }
+	vgc_trim_1p_refills = refills
+	if took > u64(max_u32) {
+		took = u64(max_u32)
+	}
+	vgc_trim_1p_took[vgc_trim_1p_at] = u32(took)
+	vgc_trim_1p_at = (vgc_trim_1p_at + 1) % vgc_trim_1p_epochs
+	for i in 0 .. vgc_trim_1p_epochs {
+		if u64(vgc_trim_1p_took[i]) > keep {
+			keep = u64(vgc_trim_1p_took[i])
+		}
+	}
+	return keep
+}
+
+// Same contract as vgc_pool_trim: the sweep's end under the stop, free_spans_lock held.
+fn vgc_pool_trim_1p() {
+	if !vgc_trim_1p {
+		return
+	}
+	keep := vgc_trim_1p_keep()
+	pg := usize(C.vgc_os_page())
+	for vgc_pool_hot_1p > keep {
+		mut s := vgc_heap.free_spans_tail[1]
+		if s == unsafe { nil } {
+			break
+		}
+		mut lo := s.base
+		mut hi := lo + vgc_page_size
+		vgc_pool_go_cold(mut s)
+		vgc_trim_1p_spans++
+		arena_idx := vgc_arena_of(lo)
+		if arena_idx >= 0 {
+			a := unsafe { &vgc_heap.arenas[arena_idx] }
+			// the adjoining hot 1-page spans, while the list is over the reserve;
+			// then those sharing the range's first and last hardware page
+			for vgc_pool_hot_1p > keep || (pg > vgc_page_size && lo & (pg - 1) != 0) {
+				mut q := vgc_pool_hot_1p_at(a, lo - vgc_page_size)
+				if q == unsafe { nil } {
+					break
+				}
+				vgc_pool_go_cold(mut q)
+				vgc_trim_1p_spans++
+				lo -= vgc_page_size
+			}
+			for vgc_pool_hot_1p > keep || (pg > vgc_page_size && hi & (pg - 1) != 0) {
+				mut q := vgc_pool_hot_1p_at(a, hi)
+				if q == unsafe { nil } {
+					break
+				}
+				vgc_pool_go_cold(mut q)
+				vgc_trim_1p_spans++
+				hi += vgc_page_size
+			}
+		}
+		vgc_pool_decommit_pages(lo, hi - lo)
+		vgc_trim_1p_runs++
 	}
 }
 
