@@ -139,20 +139,24 @@ fn test_a_mapped_list_outlives_its_source() {
 	assert x == [want(0), want(1), want(2)]
 }
 
-__global kept_147 []string
+@[heap]
+struct Keeper {
+mut:
+	kept []string
+}
 
-fn keep_147(s string) int {
-	kept_147 << s
+fn (mut k Keeper) keep(s string) int {
+	k.kept << s
 	return s.len
 }
 
 fn test_strings_kept_by_a_map_body_outlive_the_source() {
-	kept_147 = []string{}
+	mut k := &Keeper{}
 	src := [Act{one(0), 0}, Act{one(1), 1}, Act{one(2), 2}]
-	x := src.map(keep_147(it.hash))
+	x := src.map(k.keep(it.hash))
 	assert x == [73, 73, 73]
 	assert reuse() == 5000
-	assert kept_147 == [want(0), want(1), want(2)]
+	assert k.kept == [want(0), want(1), want(2)]
 }
 
 fn test_a_struct_element_outlives_its_list() {
@@ -170,17 +174,17 @@ fn test_lists_of_numbers_still_map_and_filter() {
 	assert y == [2, 4, 6]
 }
 
-fn keep_act_147(a Act) {
+fn (mut k Keeper) keep_act(a Act) {
 	s := a.hash
-	kept_147 << s
+	k.kept << s
 }
 
 fn test_a_string_kept_from_a_struct_argument_outlives_the_list() {
-	kept_147 = []string{}
+	mut k := &Keeper{}
 	src := [Act{one(0), 0}, Act{one(1), 1}, Act{one(2), 2}]
-	keep_act_147(src[1])
+	k.keep_act(src[1])
 	assert reuse() == 5000
-	assert kept_147 == [want(1)]
+	assert k.kept == [want(1)]
 }
 
 fn test_a_string_read_by_an_if_guard_outlives_its_map() {
