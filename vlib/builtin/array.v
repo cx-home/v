@@ -1478,13 +1478,17 @@ pub fn (mut a array) reverse_in_place() {
 		mut tmp_value := if small { &u8(&tmp_buf[0]) } else { &u8(malloc(a.element_size)) }
 		for i in 0 .. a.len / 2 {
 			$if vgc_concurrent ? {
-				if wb_scan {
-					// a stop since the last swap: the buffer (and the block in hand) again
-					vgc_wb_store_after(a.data, wb_e)
+				// a stop since the last look: the buffer again. The swaps allocate nothing, so a
+				// look every 64 of them is enough; a block in hand is marked at each swap
+				if wb_scan && (i & 63 == 0 || !small) {
+					e := vgc_wb_epoch_read()
+					if e != wb_e {
+						vgc_wb_store_into(a.data)
+						wb_e = e
+					}
 					if !small {
 						vgc_wb_store_into(tmp_value)
 					}
-					wb_e = vgc_wb_epoch_read()
 				}
 			}
 			vmemcpy(tmp_value, &u8(a.data) + u64(i) * u64(a.element_size), a.element_size)

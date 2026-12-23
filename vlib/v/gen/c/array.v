@@ -1526,35 +1526,54 @@ fn (mut g Gen) gen_array_sort_call(node ast.CallExpr, qsort_compare_fn string, i
 	deref_field := g.array_receiver_field_access(node.left, resolved_left_type)
 	// eprintln('> qsort: pointer ${node.left_type} | deref_field: `${deref_field}`')
 	g.empty_line = true
-	// https://github.com/cx-home/v/issues/145: v_stable_sort keeps half of the elements in a
-	// block of the C library during a merge, which the collector does not scan, and moves them
-	// without the concurrent mark's barrier: a collection during the sort (the comparison
-	// allocates, or another thread does) freed elements only this array held. Elements that hold
-	// pointers are sorted by builtin's vqsort, the same stable merge over a scanned block.
 	elem_type := if is_array {
 		g.table.final_sym(resolved_left_type).array_info().elem_type
 	} else {
 		(g.table.final_sym(resolved_left_type).info as ast.ArrayFixed).elem_type
 	}
-	scanned := 'vgc' in g.pref.compile_defines && g.contains_ptr(elem_type)
-	sort_fn := if scanned { 'builtin__vqsort' } else { 'v_stable_sort' }
-	sort_cb := if scanned { '(voidptr)${qsort_compare_fn}' } else { qsort_compare_fn }
+	// https://github.com/cx-home/v/issues/145: v_stable_sort keeps some elements only in a block
+	// of the C library during a merge, which the collector does not scan, and moves them without
+	// the concurrent mark's barrier: a collection during the sort freed elements only this array
+	// held. Elements that hold pointers take a scanned block and the barrier (c_stable_sort_vgc).
+	scanned := g.pref.gc_mode == .vgc && 'vgc_concurrent' in g.pref.compile_defines
+		&& g.contains_ptr(elem_type)
+	scratch := if scanned { g.new_tmp_var() } else { '' }
+	sort_fn := if scanned { 'v_stable_sort_vgc' } else { 'v_stable_sort' }
+	sort_end := if scanned {
+		'${qsort_compare_fn}, ${scratch}); builtin___v_free(${scratch});'
+	} else {
+		'${qsort_compare_fn});'
+	}
 	if is_array {
 		g.write('if (')
 		g.write_array_receiver(node.left)
-		g.write2('${deref_field}len > 0) { ', '${sort_fn}(')
+		g.write('${deref_field}len > 0) { ')
+		if scanned {
+			g.write('voidptr ${scratch} = builtin___v_malloc((isize)')
+			g.write_array_receiver(node.left)
+			g.write('${deref_field}len * ')
+			g.write_array_receiver(node.left)
+			g.write('${deref_field}element_size); ')
+		}
+		g.write('${sort_fn}(')
 		g.write_array_receiver(node.left)
 		g.write('${deref_field}data, ')
 		g.write_array_receiver(node.left)
 		g.write('${deref_field}len, ')
 		g.write_array_receiver(node.left)
-		g.write2('${deref_field}element_size, ${sort_cb});', ' }')
+		g.write('${deref_field}element_size, ${sort_end} }')
 	} else {
 		info := g.table.final_sym(node.left_type).info as ast.ArrayFixed
 		elem_styp := g.styp(info.elem_type)
+		if scanned {
+			g.write('{ voidptr ${scratch} = builtin___v_malloc((isize)${info.size} * sizeof(${elem_styp})); ')
+		}
 		g.write('${sort_fn}(&')
 		g.write_array_receiver(node.left)
-		g.write(', ${info.size}, sizeof(${elem_styp}), ${sort_cb});')
+		g.write(', ${info.size}, sizeof(${elem_styp}), ${sort_end}')
+		if scanned {
+			g.write(' }')
+		}
 	}
 	g.writeln('')
 }

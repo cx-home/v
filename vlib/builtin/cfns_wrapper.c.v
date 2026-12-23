@@ -122,13 +122,19 @@ fn vstable_sort_merge(source voidptr, dest voidptr, left usize, mid usize, right
 		vgc_wb_store_into(dest)
 	}
 	for left_index < mid && right_index < right {
-		$if vgc_concurrent ? {
-			vgc_wb_store_after(dest, wb_e)
-			wb_e = vgc_wb_epoch_read()
-		}
 		left_ptr := vsort_ptr_at(source, left_index, size)
 		right_ptr := vsort_ptr_at(source, right_index, size)
-		if sort_cb(left_ptr, right_ptr) <= 0 {
+		order := sort_cb(left_ptr, right_ptr)
+		$if vgc_concurrent ? {
+			// a stop since the last element, most often in the comparison (it may allocate):
+			// one load an element
+			e := vgc_wb_epoch_read()
+			if e != wb_e {
+				vgc_wb_store_into(dest)
+				wb_e = e
+			}
+		}
+		if order <= 0 {
 			vmemcpy(vsort_ptr_at(dest, dest_index, size), left_ptr, isize(size))
 			left_index++
 		} else {
@@ -153,9 +159,7 @@ fn vstable_sort_merge(source voidptr, dest voidptr, left usize, mid usize, right
 // vqsort only calls sort_cb while it sorts (its trace lines print the pointer):
 // a capturing closure given to it can be destroyed once it returns
 // (cx-home/v#104, `closure_borrow` in vlib/v/gen/c/closure_borrowed_params.v).
-// Under vgc the generated C of `.sort()` / `.sorted()` calls it for elements that hold pointers
-// (gen_array_sort_call, cx-home/v#145).
-@[closure_borrow; inline; markused; unsafe]
+@[closure_borrow; inline; unsafe]
 fn vqsort(base voidptr, nmemb usize, size usize, sort_cb FnSortCB) {
 	$if trace_vqsort ? {
 		C.fprintf(C.stderr, c'vqsort base: %p, nmemb: %6uld, size: %6uld, sort_cb: %p\n', base,
