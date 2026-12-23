@@ -146,6 +146,27 @@ fn test_by_default_a_renegotiation_is_refused_and_the_connection_says_so() {
 	c.shutdown() or {}
 }
 
+fn test_a_server_that_closes_without_an_answer_is_not_a_refused_renegotiation() {
+	for renegotiation in [true, false] {
+		mut l, port := rng_listener()
+		srv := spawn fn (mut l SSLListener) {
+			mut conn := l.accept() or { return }
+			mut buf := []u8{len: 64}
+			conn.read(mut buf) or {}
+			conn.shutdown() or {}
+		}(mut l)
+		mut c := rng_client(port, renegotiation, '', '')
+		c.write_string('ask') or { panic(err) }
+		got := rng_read_all(mut c, 5) or { '' }
+		srv.wait()
+		assert got == ''
+		assert !c.renegotiation_refused()
+		assert !c.in_renegotiation()
+		c.shutdown() or {}
+		l.shutdown() or {}
+	}
+}
+
 fn test_a_server_without_secure_renegotiation_is_refused() {
 	mut l, port := rng_listener()
 	defer {
