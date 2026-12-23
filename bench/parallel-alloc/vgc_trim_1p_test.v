@@ -21,6 +21,10 @@
 // reserve: 64 spans, which are 32 whole hardware pages (vgc_pair_first), and
 // 64 KB for a span a stale word keeps. At most 512 + 64 KB resident (RED on
 // 1a018eb4ff: all of them stay resident, 32,064 KB on pbm1).
+// Then 500 spans are taken back, most of them cold. A cold span's first touch
+// faults its whole hardware page in, so its other half must be the next span
+// taken, not stay behind resident under a cold flag: at most 16 hardware pages
+// half used, and no cold half with its bytes in core beside a half in use.
 // VGC_TRIM_1P=0 is the head on the same binary: this test then demands the
 // head's reading (more than 8 MB resident), so the switch is shown to be the
 // lever.
@@ -114,6 +118,30 @@ fn held_pages(h &Halves, b Bounds) []u8 {
 		}
 	}
 	return m
+}
+
+// cold_halves counts the vgc pages of the range that are flagged cold beside a
+// half in use while their hardware page is in core.
+fn cold_halves(b Bounds) int {
+	pg := usize(C.getpagesize())
+	lo := (b.lo ^ mask) & ~(pg - 1)
+	hi := ((b.hi ^ mask) + pg - 1) & ~(pg - 1)
+	mut vec := []u8{len: int((hi - lo) / pg)}
+	if C.mincore(voidptr(lo), hi - lo, &char(vec.data)) != 0 {
+		return -1
+	}
+	mut n := 0
+	for i, v in vec {
+		if v & 1 == 0 {
+			continue
+		}
+		for h in 0 .. int(pg / vpage) {
+			if vgc_pair_cold_half(voidptr(lo + usize(i) * pg + usize(h) * vpage)) {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 // resident_kb: the bytes of the held hardware pages in core, and of all of them.
@@ -212,4 +240,41 @@ fn test_free_one_page_spans_leave_core_as_the_heap_frees_them() {
 	// hardware page's other half came with it
 	assert hot * 8 <= reserve_kb + 16, 'the hot one-page pool holds ${hot} spans 2 paced collections after the drop (reserve ${reserve_kb} KB + 16 KB)'
 	assert after <= reserve_kb + slack_kb, 'free one-page spans stay resident: ${after} KB of their ${range_kb} KB in core 2 paced collections after they were dropped (bound ${reserve_kb} + ${slack_kb} KB)'
+	if C.getpagesize() != 2 * int(vpage) {
+		return
+	}
+	// two passes, the second with one hot span fewer or more in the pool: the
+	// spans come four at a time (vgc_tpool_batch), so a pair is split at the
+	// hot list's end only when the hot spans do not fill the batches evenly
+	mut left := 0
+	mut half := u64(0)
+	for pass in 0 .. 2 {
+		h.odd = [][]u8{cap: 500 * 39}
+		_ := scrub_stack()
+		pace(6)
+		if pass == 1 {
+			// one lone half: its other half holds the only span kept so far
+			h.even << []u8{len: osz, init: u8(7)}
+			pace(1)
+		}
+		for i in 0 .. 500 * 39 {
+			h.odd << []u8{len: osz, init: u8(i % 251)}
+			if i % 39 == 0 {
+				n := cold_halves(b)
+				if n > left {
+					left = n
+				}
+			}
+		}
+		hf, _ := vgc_pair_probe()
+		if hf > half {
+			half = hf
+		}
+	}
+	println('vgc_trim_1p: 500 spans taken back, twice: at most ${half} hardware pages half used, ${left} halves flagged cold beside one in use with their page in core')
+	assert check_odd(h) == 0
+	wrong, _ := vgc_pair_check()
+	assert wrong == 0, '${wrong} pooled one-page spans are on the wrong list'
+	assert half <= 16, '${half} hardware pages stay half used after 500 spans were taken back'
+	assert left == 0, '${left} free halves are resident under a cold flag beside a half in use'
 }

@@ -6475,6 +6475,27 @@ pub fn vgc_pair_probe() (u64, u64) {
 	return half, whole
 }
 
+// vgc_pair_cold_half says to a test whether the vgc page at p is a pooled cold
+// 1-page span whose other half is not pooled: with that half in use its bytes
+// are resident, whatever its flag says.
+pub fn vgc_pair_cold_half(p voidptr) bool {
+	C.vgc_mutex_lock(&vgc_heap.free_spans_lock)
+	defer {
+		C.vgc_mutex_unlock(&vgc_heap.free_spans_lock)
+	}
+	i := vgc_arena_of(usize(p))
+	if i < 0 {
+		return false
+	}
+	a := unsafe { &vgc_heap.arenas[i] }
+	s := vgc_pair_at(a, usize(p))
+	if s == unsafe { nil } || !s.pooled || !s.decommitted || s.npages != 1 {
+		return false
+	}
+	o := vgc_pair_at(a, usize(p) ^ vgc_page_size)
+	return o != unsafe { nil } && !o.pooled
+}
+
 // vgc_pair_check answers (wrong, lone) to a test: the hot pooled 1-page spans
 // filed on the wrong side of the pair-first rule (VGC_Span.lone against the
 // state of the other half), the lone list's broken links and miscounts among
