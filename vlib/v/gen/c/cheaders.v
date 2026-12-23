@@ -1247,9 +1247,11 @@ static inline uint64_t wy2u0k(uint64_t r, uint64_t k){ _wymum(&r,&k); return k; 
 // c_stable_sort_vgc is v_stable_sort for elements that hold pointers under the concurrent vgc
 // (https://github.com/cx-home/v/issues/145). A merge keeps some elements only in the scratch
 // block, so that block comes from the caller, allocated where the collector scans (the C
-// library's is not scanned), and each pass marks the buffer it writes, again when a stop ran
-// since (the comparison may allocate): one load an element, after its store — before the store
-// it cost a sort of 1,000 strings 12 %, after it 2 to 4 %. Written after vgc_wb_gate and the epoch reads (cgen).
+// library's is not scanned). The barrier is one gate and one check a pass, none an element: a
+// pass never writes the buffer it reads, so a stop or a mark during the pass finds every element
+// there, complete. The next pass overwrites that buffer; before it does, the check sets the card
+// of the finished one again when a stop during the pass took it. Written after vgc_wb_gate and
+// the epoch reads (cgen).
 const c_stable_sort_vgc = 'static void v_stable_sort_vgc(void *base, size_t items, size_t item_size, qsort_callback_func cb, void *scratch) {
 	if (items < 2 || item_size == 0) {
 		return;
@@ -1291,10 +1293,6 @@ const c_stable_sort_vgc = 'static void v_stable_sort_vgc(void *base, size_t item
 					j++;
 				}
 				k++;
-				if (VGC_WB_UNLIKELY(*(volatile size_t*)&vgc_wb_epoch != wb_e)) {
-					wb_e = vgc_wb_epoch_now();
-					vgc_wb_gate_again(dst);
-				}
 			}
 			while (i < mid) {
 				char *dstp = dst;
@@ -1314,11 +1312,11 @@ const c_stable_sort_vgc = 'static void v_stable_sort_vgc(void *base, size_t item
 				j++;
 				k++;
 			}
-			if (vgc_wb_epoch_moved(wb_e)) {
-				wb_e = vgc_wb_epoch_now();
-				vgc_wb_gate_again(dst);
-			}
 			left = right;
+		}
+		if (vgc_wb_epoch_moved(wb_e)) {
+			wb_e = vgc_wb_epoch_now();
+			vgc_wb_gate_again(dst);
 		}
 		char *next_src = dst;
 		dst = src;
