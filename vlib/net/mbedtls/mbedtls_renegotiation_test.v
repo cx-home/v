@@ -9,6 +9,8 @@ fn C.cx_reneg_server_run(ssl &C.mbedtls_ssl_context, conf &C.mbedtls_ssl_config)
 
 fn C.cx_reneg_client_legacy(ssl &C.mbedtls_ssl_context)
 
+fn C.cx_reneg_client_in_ticket(ssl &C.mbedtls_ssl_context, on int)
+
 fn C.mbedtls_ssl_get_peer_cert(ssl &C.mbedtls_ssl_context) voidptr
 
 fn C.mbedtls_ssl_get_verify_result(ssl &C.mbedtls_ssl_context) u32
@@ -165,6 +167,23 @@ fn test_a_server_that_closes_without_an_answer_is_not_a_refused_renegotiation() 
 		c.shutdown() or {}
 		l.shutdown() or {}
 	}
+}
+
+fn test_a_client_taking_a_session_ticket_is_not_in_a_renegotiation() {
+	mut l, port := rng_listener()
+	defer {
+		l.shutdown() or {}
+	}
+	srv := spawn rng_serve(mut l, RngServer{ rounds: 0, answer: 'plain' })
+	mut c := rng_client(port, true, '', '')
+	C.cx_reneg_client_in_ticket(&c.ssl, 1)
+	in_ticket := c.in_renegotiation()
+	C.cx_reneg_client_in_ticket(&c.ssl, 0)
+	c.write_string('ask') or { panic(err) }
+	assert rng_read_all(mut c, 5)! == 'plain'
+	c.shutdown() or {}
+	srv.wait()
+	assert !in_ticket
 }
 
 fn test_a_server_without_secure_renegotiation_is_refused() {

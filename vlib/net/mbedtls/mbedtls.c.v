@@ -265,6 +265,6 @@ fn C.v_mbedtls_client_bio_deadline(voidptr, u32)
 
 fn C.v_mbedtls_ssl_hello_request_last(&C.mbedtls_ssl_context) i32
 
-fn C.v_mbedtls_ssl_in_handshake(&C.mbedtls_ssl_context) i32
+fn C.v_mbedtls_ssl_in_renegotiation(&C.mbedtls_ssl_context) i32
 
 fn C.v_mbedtls_ssl_set_bio_nonblocking(&C.mbedtls_ssl_context, &C.mbedtls_net_context)

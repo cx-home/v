@@ -1082,7 +1082,7 @@ pub fn (s &SSLConn) renegotiation_refused() bool {
 // in_renegotiation reports that a renegotiation has begun and not ended: after
 // a failed read, that the read failed in it.
 pub fn (s &SSLConn) in_renegotiation() bool {
-	return s.opened && C.v_mbedtls_ssl_in_handshake(&s.ssl) == 1
+	return s.opened && C.v_mbedtls_ssl_in_renegotiation(&s.ssl) == 1
 }
 
 // connect sets up an ssl connection on an existing TCP connection

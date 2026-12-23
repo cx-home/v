@@ -38,4 +38,11 @@ static void cx_reneg_client_legacy(mbedtls_ssl_context *ssl)
 	ssl->MBEDTLS_PRIVATE(secure_renegotiation) = MBEDTLS_SSL_LEGACY_RENEGOTIATION;
 }
 
+// cx_reneg_client_in_ticket puts a client where a TLS 1.3 one is while it takes
+// a session ticket (on = 1), and back.
+static void cx_reneg_client_in_ticket(mbedtls_ssl_context *ssl, int on)
+{
+	ssl->MBEDTLS_PRIVATE(state) = on ? MBEDTLS_SSL_TLS1_3_NEW_SESSION_TICKET : MBEDTLS_SSL_HANDSHAKE_OVER;
+}
+
 #endif

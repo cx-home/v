@@ -143,11 +143,16 @@ static int v_mbedtls_ssl_hello_request_last(const mbedtls_ssl_context *ssl)
 	       ssl->MBEDTLS_PRIVATE(in_msg)[0] == MBEDTLS_SSL_HS_HELLO_REQUEST;
 }
 
-// v_mbedtls_ssl_in_handshake — 1 while a handshake runs. On an open connection
-// that is a renegotiation: a read that fails then failed in it.
-static int v_mbedtls_ssl_in_handshake(const mbedtls_ssl_context *ssl)
+// v_mbedtls_ssl_in_renegotiation — 1 while a renegotiation has begun and not
+// ended: a read that fails then failed in it. Not `state`: a TLS 1.3 client
+// leaves HANDSHAKE_OVER for each session ticket it takes too.
+static int v_mbedtls_ssl_in_renegotiation(const mbedtls_ssl_context *ssl)
 {
-	return ssl->MBEDTLS_PRIVATE(state) != MBEDTLS_SSL_HANDSHAKE_OVER;
+#if defined(MBEDTLS_SSL_RENEGOTIATION)
+	return ssl->MBEDTLS_PRIVATE(renego_status) == 1; // ssl_misc.h's MBEDTLS_SSL_RENEGOTIATION_IN_PROGRESS
+#else
+	return 0;
+#endif
 }
 
 #endif
