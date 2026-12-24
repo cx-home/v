@@ -5281,6 +5281,11 @@ pub fn vgc_init() {
 		if asl_env != unsafe { nil } {
 			vgc_age_scan_large = C.atoll(asl_env) != 0
 		}
+		// https://github.com/cx-home/v/issues/121 S1b: 0 = a minor's end notes every named old object
+		yac_env := C.getenv(c'VGC_YOUNG_AGE_CUT')
+		if yac_env != unsafe { nil } {
+			vgc_young_cut = C.atoll(yac_env) != 0
+		}
 		// https://github.com/cx-home/v/issues/121 S1c: 0 = no card after a fill (a test's red arm)
 		fc_env := C.getenv(c'VGC_FILL_CARDS')
 		if fc_env != unsafe { nil } {

@@ -55,6 +55,89 @@ fn churn_until_minor() int {
 	return junk
 }
 
+// 1,536 bytes: under the size rule's 2 KB, so only the age list's cut keeps a
+// minor from scanning it whole while the frame names it
+@[heap]
+struct Blob {
+mut:
+	id   u64
+	next &Blob = unsafe { nil }
+	pad  [190]u64
+}
+
+@[heap]
+struct Shelf {
+mut:
+	blobs []&Blob
+}
+
+@[noinline]
+fn shelf(n int) &Shelf {
+	mut sh := &Shelf{}
+	for i in 0 .. n {
+		sh.blobs << &Blob{
+			id: u64(7000 + i)
+		}
+	}
+	return sh
+}
+
+// overwrites the dead frames below, so no stale word names a blob at the full cycle
+@[noinline]
+fn scrub() u64 {
+	mut a := [512]u64{}
+	mut t := u64(0)
+	for i in 0 .. 512 {
+		a[i] = u64(i)
+		t += a[i]
+	}
+	return t
+}
+
+// ARM=named: old, finished objects of 1,536 bytes that the frame starts to
+// name after the full cycle, 100 other ones each round: old at the round's
+// minor's start and on no list it read, so its end does not note them (S1b).
+// A full cycle's end notes every named object as before, so the one minor after
+// a full reads that round's 100; `over` counts the minors that scanned more
+// than 64 KB for the age list.
+@[noinline]
+fn run_named(rounds int) {
+	sh := shelf(100 * rounds)
+	mut junk := int(scrub() & 1)
+	gc_collect()
+	mut held := unsafe { [100]&Blob{} }
+	mut minors := 0
+	mut over := 0
+	mut age_max := u64(0)
+	for r in 0 .. rounds {
+		for i in 0 .. 100 {
+			held[i] = sh.blobs[r * 100 + i]
+		}
+		m0 := vgc_minor_cycles_count()
+		junk += churn_until_minor()
+		if vgc_minor_cycles_count() == m0 + 1 {
+			minors++
+			_, _, _, ab := vgc_minor_last_scan()
+			if ab > age_max {
+				age_max = ab
+			}
+			if ab > 65536 {
+				over++
+			}
+		}
+		for i in 0 .. 100 {
+			junk += int(held[i].id & 1)
+		}
+	}
+	mut bad := 0
+	for i in 0 .. 100 * rounds {
+		if sh.blobs[i].id != u64(7000 + i) {
+			bad++
+		}
+	}
+	println('minor_cost named: rounds=${rounds} blob_bytes=${100 * sizeof(Blob)} junk=${junk} minors=${minors} over=${over} age_max=${age_max} cut=${vgc_young_age_cut_count()} bad=${bad}')
+}
+
 @[noinline]
 fn store_small(mut h Holder, id u64) {
 	h.a = leaf(id)
@@ -69,6 +152,10 @@ fn main() {
 	rounds := os.getenv_opt('ROUNDS') or { '24' }.int()
 	n := os.getenv_opt('TABLE') or { '100000' }.int()
 	big := os.getenv('ARM') == 'big'
+	if os.getenv('ARM') == 'named' {
+		run_named(rounds)
+		return
+	}
 	// the table grows by pushes, as a document does while it is read in
 	mut table := []&Leaf{}
 	for i in 0 .. n {

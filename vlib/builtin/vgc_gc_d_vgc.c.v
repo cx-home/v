@@ -376,9 +376,15 @@ fn vgc_gc_start() {
 	vgc_phi[0] = vgc_instr_now()
 	if vgc_minor_this_cycle {
 		vgc_span_meta_promote_pending()
+		// https://github.com/cx-home/v/issues/121 S1b: this stop's root scan
+		// records the named objects that are young now (before any shade)
+		vgc_young_new_on = vgc_young_cut && vgc_young_on != 0
 	} else {
 		vgc_clear_mark_bits()
+		vgc_young_new_on = false
 	}
+	vgc_young_new_regs_n = 0
+	vgc_young_new_regs_over = false
 	vgc_ph[1] = C.vgc_now_ns()
 	vgc_phi[1] = vgc_instr_now()
 	vgc_watch_snapshot(0) // STAGE 0: post-clear (expect found+in_use+alloc, mark=0)
@@ -493,6 +499,7 @@ fn vgc_gc_start() {
 			vgc_phi[14] = vgc_instr_now()
 			vgc_minor_age_objs = 0
 			vgc_minor_age_bytes = 0
+			vgc_young_age_read_n = vgc_young_age_n // S1b: the list this minor reads
 			if vgc_young_age_n != 0 || C.vgc_atomic_load_u64(&vgc_young_born_n) != 0 {
 				vgc_young_age_scan() // cx-home/v#114 (Y2 list, Y5 births)
 			}
@@ -3598,6 +3605,12 @@ fn vgc_young_age_note_one(a usize, stack bool) u64 {
 		return 0
 	}
 	base := span.base + usize(idx) * usize(span.elem_size)
+	if stack && vgc_young_keep_on && !vgc_young_keep_has(base) {
+		// https://github.com/cx-home/v/issues/121 S1b: old at this minor's start
+		// and on neither list it read — its initialisation ended before
+		vgc_young_cut_last++
+		return 0
+	}
 	if vgc_young_age_n > 0 && unsafe { vgc_young_age_objs[vgc_young_age_n - 1] } == base {
 		return 0
 	}
@@ -3682,6 +3695,174 @@ fn vgc_young_born_overflow() {
 	}
 }
 
+// https://github.com/cx-home/v/issues/121 S1b (DESIGN-121 (3)), the age list's
+// cut: a minor's end notes a stack-named old object only if it was young at
+// that minor's start, on the list the minor read (vgc_young_age_objs as the
+// last end left it), or on the birth list the minor read. Any other named old
+// object was old at the last cycle's end and was not named then, or was left
+// out then by this same rule: by https://github.com/cx-home/v/issues/113's
+// premise (an object being initialised is named by its builder's frame at every
+// stop) its initialisation had ended, and every later store into it goes
+// through a gate. "Young at the minor's start" is read exactly: the root scan
+// tests the mark bit of each word's object BEFORE it shades it — the stack
+// scan where it logs the word (vgc_scan_stack_words: VGC_StackRefLog.ynew), the
+// register and safe-region spill scan through vgc_young_new_probe — and those
+// are the first shades of a minor's stop; an object being initialised is named
+// only by such words. A full cycle clears the marks first, so its end notes
+// every named object as before, and so does a minor whose log overflowed, whose
+// birth list overflowed, or with VGC_YOUNG_AGE_CUT=0.
+__global vgc_young_cut = true
+__global vgc_young_new_on = false
+__global vgc_young_new_regs = &usize(unsafe { nil })
+__global vgc_young_new_regs_n = u32(0)
+__global vgc_young_new_regs_over = false
+__global vgc_young_age_read_n = u64(0)
+__global vgc_young_keep = &usize(unsafe { nil })
+__global vgc_young_keep_cap = u64(0)
+__global vgc_young_keep_n = u64(0)
+__global vgc_young_keep_on = false
+__global vgc_young_cut_last = u64(0)
+__global vgc_young_cut_total = u64(0)
+
+const vgc_young_new_regs_cap = u32(4096)
+
+// vgc_young_new_probe (STW, a minor's register and spill scan, before the
+// shade): records a's object when it is allocated and not marked.
+fn vgc_young_new_probe(a usize) {
+	if a < vgc_arena_lo || a >= vgc_arena_hi {
+		return
+	}
+	span := vgc_find_span(voidptr(a))
+	if span == unsafe { nil } || !span.in_use || span.noscan || span.elem_size == 0
+		|| span.alloc_bits == unsafe { nil } || span.mark_bits == unsafe { nil } || a < span.base {
+		return
+	}
+	idx := u32((a - span.base) / usize(span.elem_size))
+	if idx >= span.nelems {
+		return
+	}
+	if unsafe { span.alloc_bits[idx >> 3] & ~span.mark_bits[idx >> 3] & (u8(1) << (idx & 7)) } == 0 {
+		return
+	}
+	if vgc_young_new_regs == unsafe { nil } {
+		vgc_young_new_regs = &usize(C.vgc_os_alloc(usize(vgc_young_new_regs_cap) * sizeof(usize)))
+	}
+	if vgc_young_new_regs == unsafe { nil } || vgc_young_new_regs_n >= vgc_young_new_regs_cap {
+		vgc_young_new_regs_over = true
+		return
+	}
+	unsafe {
+		vgc_young_new_regs[vgc_young_new_regs_n] = span.base + usize(idx) * usize(span.elem_size)
+	}
+	vgc_young_new_regs_n++
+}
+
+// vgc_young_keep_build (STW, a cycle's end, before the lists are emptied):
+// the sorted set of the objects a minor's note may keep — the list the minor
+// read, the births it read, the objects its root scan found young. False (the
+// note keeps every named object) at a full cycle's end and whenever one of the
+// three is not whole.
+fn vgc_young_keep_build() bool {
+	if !vgc_young_new_on || !vgc_minor_this_cycle || vgc_young_on == 0 || vgc_young_new_regs_over
+		|| !vgc_srl_usable() {
+		return false
+	}
+	nb := C.vgc_atomic_load_u64(&vgc_young_born_n)
+	if nb > vgc_young_born_cap || (nb > 0 && vgc_young_born_objs == unsafe { nil }) {
+		return false
+	}
+	mut total := vgc_young_age_read_n + nb + u64(vgc_young_new_regs_n)
+	for w in 0 .. vgc_srl_slots {
+		total += u64(unsafe { vgc_srl[w].yn })
+	}
+	if total > vgc_young_keep_cap {
+		mut ncap := if vgc_young_keep_cap == 0 { u64(4096) } else { vgc_young_keep_cap }
+		for ncap < total {
+			ncap *= 2
+		}
+		mut nbuf := unsafe { &usize(C.vgc_os_alloc(usize(ncap) * sizeof(usize))) }
+		if nbuf == unsafe { nil } {
+			return false
+		}
+		if vgc_young_keep != unsafe { nil } {
+			C.vgc_os_free(vgc_young_keep, usize(vgc_young_keep_cap) * sizeof(usize))
+		}
+		vgc_young_keep = nbuf
+		vgc_young_keep_cap = ncap
+	}
+	mut n := u64(0)
+	unsafe {
+		for i in 0 .. vgc_young_age_read_n {
+			vgc_young_keep[n] = vgc_young_age_objs[i]
+			n++
+		}
+		for i in 0 .. nb {
+			vgc_young_keep[n] = vgc_young_born_objs[i]
+			n++
+		}
+		for i in 0 .. vgc_young_new_regs_n {
+			vgc_young_keep[n] = vgc_young_new_regs[i]
+			n++
+		}
+		for w in 0 .. vgc_srl_slots {
+			l := &vgc_srl[w]
+			for i in 0 .. l.yn {
+				vgc_young_keep[n] = l.ynew[i]
+				n++
+			}
+		}
+	}
+	vgc_young_keep_n = n
+	// shell sort (gaps 3k+1), under the stop
+	cnt := int(n)
+	mut gap := 1
+	for gap < cnt / 3 {
+		gap = gap * 3 + 1
+	}
+	for gap >= 1 {
+		for i in gap .. cnt {
+			v := unsafe { vgc_young_keep[i] }
+			mut j := i
+			for j >= gap && unsafe { vgc_young_keep[j - gap] } > v {
+				unsafe {
+					vgc_young_keep[j] = vgc_young_keep[j - gap]
+				}
+				j -= gap
+			}
+			unsafe {
+				vgc_young_keep[j] = v
+			}
+		}
+		gap /= 3
+	}
+	return true
+}
+
+// vgc_young_keep_has: base is in the set vgc_young_keep_build made.
+fn vgc_young_keep_has(base usize) bool {
+	mut lo := u64(0)
+	mut hi := vgc_young_keep_n
+	for lo < hi {
+		mid := (lo + hi) / 2
+		v := unsafe { vgc_young_keep[mid] }
+		if v == base {
+			return true
+		}
+		if v < base {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return false
+}
+
+// vgc_young_age_cut_count: the named old objects the cut left out so far
+// (https://github.com/cx-home/v/issues/121 S1b's test).
+pub fn vgc_young_age_cut_count() u64 {
+	return vgc_young_cut_total
+}
+
 // vgc_young_age_note (STW, at the end of every cycle — full or minor — under
 // the armed young regime; https://github.com/cx-home/v/issues/114): an object
 // a thread's stack, registers or safe-region spill names may be in the middle
@@ -3697,6 +3878,9 @@ fn vgc_young_born_overflow() {
 // the regime off (VGC_YOUNG=0, the default) vgc_young_on is 0 and nothing
 // is noted.
 fn vgc_young_age_note() {
+	// https://github.com/cx-home/v/issues/121 S1b: before the two lists are emptied
+	vgc_young_keep_on = vgc_young_keep_build()
+	vgc_young_cut_last = 0
 	vgc_young_age_n = 0
 	// Y5: the births before this stop were traced by this cycle
 	C.vgc_atomic_store_u64(&vgc_young_born_n, 0)
@@ -3705,9 +3889,15 @@ fn vgc_young_age_note() {
 	}
 	if vgc_young_on == 0 {
 		vgc_young_age_noted = 0
+		vgc_young_keep_on = false
+		vgc_young_new_on = false
 		return
 	}
 	vgc_young_age_noted = vgc_stack_refs_walk(true)
+	vgc_young_keep_on = false
+	vgc_young_new_on = false
+	vgc_young_age_read_n = 0
+	vgc_young_cut_total += vgc_young_cut_last
 	// Y6: each thread's last hook birth (VGC_Cache.young_born_last). Its
 	// allocation may not have returned at this stop — then no word the walk
 	// above read names it, and the birth list was just emptied. Noted here it
@@ -3733,6 +3923,7 @@ fn vgc_young_age_note() {
 		C.vgc_say(0x1921, vgc_young_age_cap)
 		C.vgc_say(0x1922, vgc_young_born_last)
 		C.vgc_say(0x1923, inflight)
+		C.vgc_say(0x1924, vgc_young_cut_last) // S1b: named, old, left out
 	}
 }
 
@@ -5291,6 +5482,9 @@ fn vgc_scan_suspended_roots(self_idx int) {
 					vgc_bl_a = u64(i)
 				}
 				for k in 0 .. vgc_safe_spill_words {
+					if vgc_young_new_on {
+						vgc_young_new_probe(unsafe { vgc_cache(i).safe_regs[k] })
+					}
 					vgc_shade(unsafe { vgc_cache(i).safe_regs[k] }, 0)
 					if C.vgc_asan_on() != 0 {
 						vgc_asan_follow(i, unsafe { vgc_cache(i).safe_regs[k] }, 0, 0)
@@ -5312,6 +5506,9 @@ fn vgc_scan_suspended_roots(self_idx int) {
 			}
 			vgc_refresh_stack_range_for_sp(i, sp) // [sp, stack_base]
 			for k in 0 .. n {
+				if vgc_young_new_on {
+					vgc_young_new_probe(regs[k]) // https://github.com/cx-home/v/issues/121 S1b
+				}
 				vgc_shade(regs[k], 0) // register-resident roots
 				if C.vgc_asan_on() != 0 {
 					vgc_asan_follow(i, regs[k], 0, 0) // cx-home/v#92
@@ -6229,6 +6426,11 @@ mut:
 	tab   &usize = unsafe { nil } // the values last seen, two a bucket
 	words &usize = unsafe { nil }
 	n     u32
+	// https://github.com/cx-home/v/issues/121 S1b: the bases of the logged
+	// words' objects that were not marked when a minor's scan read the word
+	// (young at that minor's start; vgc_young_new_on)
+	ynew  &usize = unsafe { nil }
+	yn    u32
 	over  bool
 	dirty bool // the table was written since it was last cleared
 }
@@ -6291,6 +6493,7 @@ fn vgc_srl_begin(n int) {
 			l.dirty = false
 		}
 		l.n = 0
+		l.yn = 0
 		l.over = false
 	}
 }
@@ -6302,13 +6505,14 @@ fn vgc_srl_begin(n int) {
 fn vgc_srl_slot_init(w int) bool {
 	mut l := unsafe { &vgc_srl[w] }
 	tb := usize(vgc_srl_tab_n) * sizeof(usize)
-	m := C.vgc_os_alloc(tb + usize(vgc_srl_cap) * sizeof(usize))
+	m := C.vgc_os_alloc(tb + 2 * usize(vgc_srl_cap) * sizeof(usize))
 	if m == unsafe { nil } {
 		l.over = true
 		return false
 	}
 	l.tab = unsafe { &usize(m) }
 	l.words = unsafe { &usize(voidptr(usize(m) + tb)) }
+	l.ynew = unsafe { &usize(voidptr(usize(m) + tb + usize(vgc_srl_cap) * sizeof(usize))) }
 	return true
 }
 
@@ -6389,6 +6593,19 @@ fn vgc_scan_stack_words(lo usize, hi usize, w int) {
 							l.words[n] = val
 						}
 						n++
+						if vgc_young_new_on && !sp.noscan && sp.alloc_bits != unsafe { nil }
+							&& sp.mark_bits != unsafe { nil } {
+							// https://github.com/cx-home/v/issues/121 S1b: read
+							// before the shade below marks it
+							oi := u32((val - sp.base) / usize(sp.elem_size))
+							if oi < sp.nelems
+								&& unsafe { sp.alloc_bits[oi >> 3] & ~sp.mark_bits[oi >> 3] & (u8(1) << (oi & 7)) } != 0 {
+								unsafe {
+									l.ynew[l.yn] = sp.base + usize(oi) * usize(sp.elem_size)
+								}
+								l.yn++
+							}
+						}
 					} else {
 						l.over = true
 					}
