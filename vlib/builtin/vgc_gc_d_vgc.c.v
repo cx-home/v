@@ -379,9 +379,6 @@ fn vgc_gc_start() {
 		// https://github.com/cx-home/v/issues/121 S1b: this stop's root scan
 		// records the named objects that are young now (before any shade)
 		vgc_young_new_on = vgc_young_cut && vgc_young_on != 0
-		if vgc_young_new_on && vgc_young_new_regs == unsafe { nil } {
-			vgc_young_new_regs = &usize(C.vgc_os_alloc(usize(vgc_young_new_regs_cap) * sizeof(usize)))
-		}
 	} else {
 		vgc_clear_mark_bits()
 		vgc_young_new_on = false
@@ -3716,11 +3713,9 @@ fn vgc_young_born_overflow() {
 // through a gate. "Young at the minor's start" is read exactly: the root scan
 // tests the mark bit of each word's object BEFORE it shades it — the stack
 // scan where it logs the word (vgc_scan_stack_words: VGC_StackRefLog.ynew), the
-// register and safe-region spill scan and the scan of the data segments and
-// the thread cache records (they are read before the stacks) through
-// vgc_young_new_probe — and those are all the shades of a minor's stop up to
-// the stack scan's end: a named object that was young at the start is in one
-// of the three, whichever word shaded it first. A full cycle clears the marks first, so its end notes
+// register and safe-region spill scan through vgc_young_new_probe — and those
+// are the first shades of a minor's stop; an object being initialised is named
+// only by such words. A full cycle clears the marks first, so its end notes
 // every named object as before, and so does a minor whose log overflowed, whose
 // birth list overflowed, or with VGC_YOUNG_AGE_CUT=0.
 __global vgc_young_cut = true
@@ -3737,11 +3732,10 @@ __global vgc_young_keep_ready = false
 __global vgc_young_cut_last = u64(0)
 __global vgc_young_cut_total = u64(0)
 
-const vgc_young_new_regs_cap = u32(16384)
+const vgc_young_new_regs_cap = u32(4096)
 
-// vgc_young_new_probe (STW, a minor's register and spill scan and its scan of
-// the data segments and the thread cache records, before the shade): records
-// a's object when it is allocated and not marked.
+// vgc_young_new_probe (STW, a minor's register and spill scan, before the
+// shade): records a's object when it is allocated and not marked.
 fn vgc_young_new_probe(a usize) {
 	if a < vgc_arena_lo || a >= vgc_arena_hi {
 		return
@@ -3758,21 +3752,17 @@ fn vgc_young_new_probe(a usize) {
 	if unsafe { span.alloc_bits[idx >> 3] & ~span.mark_bits[idx >> 3] & (u8(1) << (idx & 7)) } == 0 {
 		return
 	}
-	// the buffer is made at the minor's start (vgc_gc_start); the index is
-	// taken with one atomic add: the data segments' slices are read by
-	// several markers at once
 	if vgc_young_new_regs == unsafe { nil } {
-		vgc_young_new_regs_over = true
-		return
+		vgc_young_new_regs = &usize(C.vgc_os_alloc(usize(vgc_young_new_regs_cap) * sizeof(usize)))
 	}
-	k := C.vgc_atomic_add_u32(&vgc_young_new_regs_n, 1) - 1
-	if k >= vgc_young_new_regs_cap {
+	if vgc_young_new_regs == unsafe { nil } || vgc_young_new_regs_n >= vgc_young_new_regs_cap {
 		vgc_young_new_regs_over = true
 		return
 	}
 	unsafe {
-		vgc_young_new_regs[k] = span.base + usize(idx) * usize(span.elem_size)
+		vgc_young_new_regs[vgc_young_new_regs_n] = span.base + usize(idx) * usize(span.elem_size)
 	}
+	vgc_young_new_regs_n++
 }
 
 // vgc_young_keep_build (STW, a minor's mark, after its root scan and its age
@@ -3789,11 +3779,7 @@ fn vgc_young_keep_build() bool {
 	if nb > vgc_young_born_cap || (nb > 0 && vgc_young_born_objs == unsafe { nil }) {
 		return false
 	}
-	nreg := C.vgc_atomic_load_u32(&vgc_young_new_regs_n)
-	if nreg > vgc_young_new_regs_cap {
-		return false
-	}
-	mut total := vgc_young_age_read_n + nb + u64(nreg)
+	mut total := vgc_young_age_read_n + nb + u64(vgc_young_new_regs_n)
 	for w in 0 .. vgc_srl_slots {
 		total += u64(unsafe { vgc_srl[w].yn })
 	}
@@ -3822,7 +3808,7 @@ fn vgc_young_keep_build() bool {
 			vgc_young_keep[n] = vgc_young_born_objs[i]
 			n++
 		}
-		for i in 0 .. nreg {
+		for i in 0 .. vgc_young_new_regs_n {
 			vgc_young_keep[n] = vgc_young_new_regs[i]
 			n++
 		}
@@ -6281,20 +6267,9 @@ fn vgc_scan_touched(lo usize, hi usize, w int) {
 // The mark's object scans keep vgc_scan_range.
 fn vgc_scan_data_words(lo usize, hi usize, w int) {
 	$if vgc_rootdiag ? {
-		if vgc_young_new_on {
-			vgc_young_new_regs_over = true // no probe on this path: the minor's end cuts nothing
-		}
 		vgc_scan_range(lo, hi, w)
 		return
 	}
-	// https://github.com/cx-home/v/issues/121 S1b: these ranges are read before
-	// the stacks, so a young object a data word or a cache record's word names
-	// (a global that holds it, a stale word that names its slot's last
-	// occupant) is marked here; the stack scan then read it old, and the
-	// minor's end left a half-built object off the list (young/age_global.v:
-	// 42 triples of 200 lost a field's referent). Each word's object is
-	// probed before the shade, as a register's is.
-	ynew := vgc_young_new_on
 	mut hits := [64]usize{}
 	mut addr := (lo + sizeof(usize) - 1) & ~(usize(sizeof(usize)) - 1)
 	for addr + sizeof(usize) <= hi {
@@ -6302,11 +6277,7 @@ fn vgc_scan_data_words(lo usize, hi usize, w int) {
 		n := C.vgc_word_candidates(addr, hi, vgc_arena_lo, vgc_arena_hi, vgc_closure_lo, vgc_closure_lo +
 			vgc_closure_len, &hits[0], 64, &next)
 		for k in 0 .. n {
-			val := C.vgc_load_word(hits[k])
-			if ynew {
-				vgc_young_new_probe(val)
-			}
-			vgc_shade(val, w)
+			vgc_shade(C.vgc_load_word(hits[k]), w)
 		}
 		addr = next
 	}
