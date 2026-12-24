@@ -486,10 +486,17 @@ fn vgc_gc_start() {
 			vgc_phi[9] = vgc_instr_now()
 		}
 		if vgc_minor_this_cycle {
+			// https://github.com/cx-home/v/issues/121 S1: the two walks' own
+			// instructions (the VGC_GCTRACE=2 line "minor cost")
+			vgc_phi[13] = vgc_instr_now()
 			vgc_minor_cards()
+			vgc_phi[14] = vgc_instr_now()
+			vgc_minor_age_objs = 0
+			vgc_minor_age_bytes = 0
 			if vgc_young_age_n != 0 || C.vgc_atomic_load_u64(&vgc_young_born_n) != 0 {
 				vgc_young_age_scan() // cx-home/v#114 (Y2 list, Y5 births)
 			}
+			vgc_phi[15] = vgc_instr_now()
 		}
 	}
 	vgc_roots_par_n = 1
@@ -2174,6 +2181,7 @@ fn vgc_minor_next(marked u64) bool {
 fn vgc_minor_cards() {
 	mut spans := u64(0)
 	mut objs := u64(0)
+	mut bytes := u64(0)
 	mut visited := u64(0)
 	// cx-core-code#392 K1: a page's cards are vgc_page_card_bytes (a bit for 64 B), read
 	// as two words; a page is dirty when any bit is set, and the old objects
@@ -2247,6 +2255,7 @@ fn vgc_minor_cards() {
 					olo := span.base + usize(idx) * elem
 					vgc_scan_range(olo, olo + elem, 0)
 					objs++
+					bytes += u64(elem)
 				}
 				done = hi + 1
 			}
@@ -2255,6 +2264,7 @@ fn vgc_minor_cards() {
 	}
 	vgc_minor_last_spans = spans
 	vgc_minor_last_objs = objs
+	vgc_minor_last_bytes = bytes
 	vgc_minor_last_visited = visited
 }
 
@@ -3681,6 +3691,8 @@ fn vgc_young_age_scan() {
 			continue
 		}
 		vgc_scan_range(base, base + usize(span.elem_size), 0)
+		vgc_minor_age_objs++
+		vgc_minor_age_bytes += u64(span.elem_size)
 	}
 	vgc_young_age_n = 0
 	// Y5: the births marked since the last cycle's end
@@ -3705,6 +3717,8 @@ fn vgc_young_age_scan() {
 			continue
 		}
 		vgc_scan_range(base, base + usize(span.elem_size), 0)
+		vgc_minor_age_objs++
+		vgc_minor_age_bytes += u64(span.elem_size)
 	}
 }
 
@@ -5091,6 +5105,27 @@ fn vgc_gctrace_emit() {
 				// cx-home/v#56 step 2: the minor cycle's shape
 				C.vgc_gctrace_minor(u64(vgc_heap.gc_cycle), vgc_minor_count, vgc_minor_last_spans,
 					vgc_minor_last_objs, vgc_cm_verify_missed)
+				// https://github.com/cx-home/v/issues/121 S1: what the minor's two walks
+				// scanned and what they cost (instructions)
+				C.vgc__ws(c'[gc ')
+				C.vgc__wdec(u64(vgc_heap.gc_cycle))
+				C.vgc__ws(c'] minor cost mark=')
+				C.vgc__wdec(u64(vgc_phi[5] - vgc_phi[4]))
+				C.vgc__ws(c' cards=')
+				C.vgc__wdec(u64(vgc_phi[14] - vgc_phi[13]))
+				C.vgc__ws(c' card_objs=')
+				C.vgc__wdec(vgc_minor_last_objs)
+				C.vgc__ws(c' card_bytes=')
+				C.vgc__wdec(vgc_minor_last_bytes)
+				C.vgc__ws(c' age=')
+				C.vgc__wdec(u64(vgc_phi[15] - vgc_phi[14]))
+				C.vgc__ws(c' age_objs=')
+				C.vgc__wdec(vgc_minor_age_objs)
+				C.vgc__ws(c' age_bytes=')
+				C.vgc__wdec(vgc_minor_age_bytes)
+				C.vgc__ws(c' born=')
+				C.vgc__wdec(vgc_young_born_last)
+				C.vgc__ws(c'\n')
 			} else if vgc_young_on != 0 {
 				C.vgc_gctrace_young(u64(vgc_heap.gc_cycle), vgc_young_cards_last)
 			}

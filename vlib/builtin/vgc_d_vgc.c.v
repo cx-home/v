@@ -2200,6 +2200,11 @@ __global vgc_young_run_cap = true
 __global vgc_run_close = false
 __global vgc_minor_last_spans = u64(0)
 __global vgc_minor_last_objs = u64(0)
+// https://github.com/cx-home/v/issues/121 S1: the bytes of the old objects the
+// last minor's card walk scanned, and the objects and bytes its age scan did
+__global vgc_minor_last_bytes = u64(0)
+__global vgc_minor_age_objs = u64(0)
+__global vgc_minor_age_bytes = u64(0)
 // cx-home/v#56 lever 9: the spans whose cards the last minor cycle read
 __global vgc_minor_last_visited = u64(0)
 __global vgc_force_full = u32(0)
@@ -2366,6 +2371,14 @@ pub fn vgc_minor_cycles_count() u64 {
 // it read, the spans a card was set in and the old objects it scanned.
 pub fn vgc_minor_last_walk() (u64, u64, u64) {
 	return vgc_minor_last_visited, vgc_minor_last_spans, vgc_minor_last_objs
+}
+
+// vgc_minor_last_scan reports what the last minor cycle scanned outside the
+// roots (https://github.com/cx-home/v/issues/121 S1's test): the old objects
+// its card walk scanned and their bytes, then the objects its age scan
+// (https://github.com/cx-home/v/issues/114) scanned and their bytes.
+pub fn vgc_minor_last_scan() (u64, u64, u64, u64) {
+	return vgc_minor_last_objs, vgc_minor_last_bytes, vgc_minor_age_objs, vgc_minor_age_bytes
 }
 
 // vgc_spans_in_use reports the heap's spans in use (the walk's bound before
