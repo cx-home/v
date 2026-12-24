@@ -1960,6 +1960,29 @@ static inline void vgc_clear_dead_stack(uintptr_t limit_lo, uintptr_t limit_hi) 
     if (limit_lo < limit_hi && (sp < limit_lo + 8 * VGC_DEAD_STACK_BYTES || sp > limit_hi)) return;
     vgc_zero_dead_stack();
 }
+// https://github.com/cx-home/v/issues/148: what the process start left on the stack.
+// main calls _vinit and vgc_init before the program's own main, and their frames
+// (module inits, the closure pages' set-up, the collector's own start) leave
+// words on the dead stack below main. Every later frame of the program is laid
+// on that stack, and a slot a frame reserves and does not write keeps the old
+// word for as long as the frame lives: vgc_metadata_roots_test's test function
+// kept `X_d61f0200` just below its stack canary (a 4-byte constant beside the
+// stale upper half of a mapping's address), which named a list node whenever
+// the arenas covered that offset, and the dropped 245 MB list stayed marked in
+// 82 of 1,080 runs on Linux arm64 with 4 KB pages. vgc_clear_startup_stack
+// zeroes VGC_STARTUP_STACK_BYTES of the dead stack below main once, after
+// vgc_init and before the program runs (cmain.v), in a frame of its own as
+// vgc_zero_dead_stack does. bench/parallel-alloc/vgc_startup_stack_test.v
+// plants the case from a module init.
+#define VGC_STARTUP_STACK_BYTES (64 * 1024)
+#if defined(_MSC_VER) && !defined(__clang__)
+  __declspec(noinline) static void vgc_clear_startup_stack(void) {
+#else
+  VGC_NO_ASAN __attribute__((noinline)) static void vgc_clear_startup_stack(void) {
+#endif
+    volatile uintptr_t pad[VGC_STARTUP_STACK_BYTES / sizeof(uintptr_t)];
+    for (size_t i = 0; i < VGC_STARTUP_STACK_BYTES / sizeof(uintptr_t); i++) pad[i] = 0;
+}
 // cx-home/v#102: the clear above runs in the frame of the collection's entry
 // (gc_collect, vgc_force_collect), which is laid before it: a slot that frame
 // reserves and writes only after the collection kept a dropped block a sibling

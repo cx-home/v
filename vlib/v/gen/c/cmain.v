@@ -242,6 +242,8 @@ fn (mut g Gen) gen_c_main_header() {
 		// vgc_heap), so running vgc_init before it would have gc_enabled/next_gc
 		// wiped back to 0 -> GC disabled for the whole program -> unbounded heap.
 		g.writeln('\tbuiltin__vgc_init();')
+		// cx-home/v#148: the program's frames are laid on zeroed stack (vgc_platform.h)
+		g.writeln('\tvgc_clear_startup_stack();')
 	}
 	g.gen_c_main_profile_hook()
 	if g.pref.is_livemain {
@@ -292,6 +294,8 @@ sapp_desc sokol_main(int argc, char* argv[]) {
 	if g.pref.gc_mode == .vgc {
 		// after _vinit(): _vinit zero-inits all globals incl. vgc_heap (see above)
 		g.writeln('\tbuiltin__vgc_init();')
+		// cx-home/v#148: the program's frames are laid on zeroed stack (vgc_platform.h)
+		g.writeln('\tvgc_clear_startup_stack();')
 	}
 	g.gen_c_main_profile_hook()
 	g.writeln('\tmain__main();')
@@ -371,6 +375,8 @@ pub fn (mut g Gen) gen_c_main_for_tests() {
 	if g.pref.gc_mode == .vgc {
 		// after _vinit(): _vinit zero-inits all globals incl. vgc_heap (see above)
 		g.writeln('\tbuiltin__vgc_init();')
+		// cx-home/v#148: the program's frames are laid on zeroed stack (vgc_platform.h)
+		g.writeln('\tvgc_clear_startup_stack();')
 	}
 	g.gen_c_main_profile_hook()
 
