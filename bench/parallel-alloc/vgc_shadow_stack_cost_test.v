@@ -28,6 +28,20 @@
 // cx itself decides (ten interpreted programs, instructions retired against
 // the pinned V): every shape that uses the local for real where it is declared
 // read +13 to +30 % at worst. macOS (otool, time -l); skipped elsewhere.
+//
+// cx-home/v#146: since cx-home/v#129 (18e74b3d64, DESIGN-129 (1) R1: every
+// local of a cuttable type carries its guard, an only-moved one too) find's
+// `w` carries its guard; the touched filter had left it without one, so three
+// of the round's four locals were escaped. The guard cuts w at buf's first
+// word, and clang then copies b's 32 bytes into w.buf as 8 + 16 + 8 (three
+// loads, three stores) where the uncut local took 16 + 16 (a load pair, two
+// stores): 3 instructions a round, in find alone; unwrap's code is the same.
+// dev2 arm64, five reads a build: 85.0 to 85.2 on 18e74b3d64, 82.0 to 82.4 on
+// its parent 35c504b8fb, 82.2 without escapes. The 3 are owed to the rule
+// (DESIGN-129 (1): "do not trade soundness back by a filter"; its cost bar,
+// the ten programs at parity, was met at the landing), so the bar is the 3
+// owed plus the 2 the round was always allowed. A guard that reads a local's
+// words or pins it still reads red (90.2 and 96.2 above).
 module main
 
 import os
@@ -72,6 +86,10 @@ fn frame_loads(exe string) (int, string) {
 	return n, hits.join('\n')
 }
 
+// moved_copy_owed: the instructions a round that the guard on find's
+// only-moved `w` costs (cx-home/v#129 R1; the cut copy of b, read above)
+const moved_copy_owed = 3.0
+
 fn test_a_string_held_across_calls_is_not_read_back_from_the_frame() {
 	$if !macos {
 		eprintln('skipped: the disassembly read is macOS otool')
@@ -100,7 +118,7 @@ fn test_a_string_held_across_calls_is_not_read_back_from_the_frame() {
 	i_ref := instr_a_round(exe)
 	println('vgc_shadow_stack_cost: an unwrap round retires ${i_esc:.1f} instructions, ${i_ref:.1f} without the escapes')
 	assert i_ref > 10.0, 'the reference round retires ${i_ref:.1f} instructions: the test has lost its shape'
-	assert i_esc <= i_ref + 2.0, 'an unwrap round retires ${i_esc:.1f} instructions with its four escapes and ${i_ref:.1f} without: an escape must cost nothing where the local is declared'
+	assert i_esc <= i_ref + moved_copy_owed + 2.0, 'an unwrap round retires ${i_esc:.1f} instructions with its four escapes and ${i_ref:.1f} without: over the ${moved_copy_owed:.1f} owed to the cut copy in find, an escape must cost nothing where the local is declared'
 }
 
 // An escape must also cost nothing to the passes that run before its question
