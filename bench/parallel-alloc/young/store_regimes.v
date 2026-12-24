@@ -254,15 +254,21 @@ fn s_ifacecast(mut n Node, v &Leaf) {
 	}
 }
 
+// the value is made (or taken off the chain) inside the loop: nothing else names it
 @[noinline]
-fn s_for(mut es []Expr, vs []&Leaf) {
+fn s_for(mut es []Expr, addrs []u64, pause int) u64 {
 	mut k := 0
+	mut x := u64(0)
 	for mut e in es {
 		if mut e is Par {
-			e.inner = vs[k]
+			e.inner = if addrs.len == 0 { leaf(u64(k) + 1000000) } else { take(addrs, k) }
 		}
 		k++
+		if pause > 0 {
+			x += spin(pause)
+		}
 	}
+	return x
 }
 
 struct World {
@@ -495,12 +501,7 @@ fn move_all(mut w World, shape string, addrs []u64, pause int) u64 {
 	mut x := u64(0)
 	n := addrs.len
 	if shape == 'for' {
-		mut vs := []&Leaf{cap: n}
-		for i in 0 .. n {
-			vs << take(addrs, i)
-		}
-		x += spin(pause * 64)
-		s_for(mut w.es, vs)
+		x += s_for(mut w.es, addrs, pause)
 		return x
 	}
 	// from the far end: the markers walk the chain from its head
@@ -526,11 +527,7 @@ fn main() {
 			gc_collect()
 			perm = vgc_test_in_perm_span(landing(w, shape, n / 2))
 			if shape == 'for' {
-				mut vs := []&Leaf{cap: n}
-				for i in 0 .. n {
-					vs << leaf(u64(i) + 1000000)
-				}
-				s_for(mut w.es, vs)
+				s_for(mut w.es, []u64{}, 0)
 			} else {
 				for i in 0 .. n {
 					store(mut w, shape, i, leaf(u64(i) + 1000000))
@@ -566,11 +563,7 @@ fn main() {
 			churn(2)
 			m0 := vgc_minor_cycles_count()
 			if shape == 'for' {
-				mut vs := []&Leaf{cap: n}
-				for i in 0 .. n {
-					vs << leaf(u64(i) + 1000000)
-				}
-				s_for(mut w.es, vs)
+				s_for(mut w.es, []u64{}, 0)
 			} else {
 				for i in 0 .. n {
 					store(mut w, shape, i, leaf(u64(i) + 1000000))

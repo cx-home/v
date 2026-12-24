@@ -106,3 +106,54 @@ fn test_no_concurrent_cycle_misses_an_object_moved_through_such_a_base() {
 		assert field(l, 'bad') == '0', l
 	}
 }
+
+// https://github.com/cx-home/v/issues/149 slice S4: the stores that land in a
+// sum-type variant's box (a smartcast name or field, an `as` cast) or behind an
+// interface's field pointer, in the same two regimes. On bc824551a2 (no gate on
+// the box yet) SHAPE=param loses 20,000 of 20,000 in a permanent box and 19,845
+// during a concurrent middle. SHAPE=ifacecast is the control that was always gated.
+const shapes_149 = ['ascast', 'ascast_local', 'param', 'ifis', 'nested', 'for', 'local', 'holder',
+	'iface', 'ifacelocal', 'ifacecast']
+
+fn test_an_object_stored_into_a_permanent_variant_box_or_interface_object_is_kept() {
+	exe := build('')
+	defer {
+		os.rm(exe) or {}
+	}
+	for shape in shapes_149 {
+		for young in ['0', '1'] {
+			env := 'VGC_YOUNG=${young} REGIME=perm SHAPE=${shape}'
+			l := row(exe, env)
+			println('${env}: ${l}')
+			assert field(l, 'perm') == 'true', 'the holders were not promoted: ${env}: ${l}'
+			assert field(l, 'bad') == '0', 'an object stored into a permanent box was lost: ${env}: ${l}'
+		}
+	}
+}
+
+fn test_an_object_moved_into_a_variant_box_or_interface_object_during_a_concurrent_middle_is_kept() {
+	exe := build('')
+	defer {
+		os.rm(exe) or {}
+	}
+	for shape in shapes_149 {
+		l := row(exe, '${middle_env} SHAPE=${shape}')
+		println('${middle_env} SHAPE=${shape}: ${l}')
+		assert field(l, 'cycles').int() > 0, 'no collection ran during the stores: ${l}'
+		assert field(l, 'bad') == '0', 'an object moved during a concurrent middle was lost: ${l}'
+	}
+}
+
+fn test_no_concurrent_cycle_misses_an_object_moved_into_a_variant_box_or_interface_object() {
+	exe := build('-d vgc_cm_verify')
+	defer {
+		os.rm(exe) or {}
+	}
+	for shape in shapes_149 {
+		l := row(exe, '${middle_env} SHAPE=${shape}')
+		println('verify ${middle_env} SHAPE=${shape}: ${l}')
+		assert field(l, 'cycles').int() > 0, 'no collection ran during the stores: ${l}'
+		assert field(l, 'missed') == '0', 'a concurrent cycle missed an object: ${l}'
+		assert field(l, 'bad') == '0', l
+	}
+}
