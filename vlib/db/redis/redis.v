@@ -8,6 +8,9 @@ import net.ssl
 import strings
 
 // RESP3 wrapper types
+
+// RedisBlobError is an error reply as a value: a RESP3 blob error, and any error
+// inside another reply, such as a failed command's place in an EXEC reply.
 pub struct RedisBlobError {
 pub:
 	data []u8
@@ -73,6 +76,8 @@ pub mut:
 	pipeline_mode      bool
 	pipeline_buffer    []u8
 	pipeline_cmd_count int
+mut:
+	lost string // why no more commands are sent; '' while the connection is in step
 }
 
 // Configuration options for Redis connection
@@ -162,12 +167,30 @@ pub fn (mut db DB) close() ! {
 }
 
 // Helper methods for TLS abstraction
+
+// write_data sends commands. A connection that failed is refused: part of an
+// older reply may still arrive on it, and would be read as the next one's.
 fn (mut db DB) write_data(data []u8) ! {
+	if db.lost != '' {
+		return error('the connection failed in an earlier command (${db.lost}); open a new one')
+	}
+	db.send(data) or {
+		db.lose(err)
+		return err
+	}
+}
+
+fn (mut db DB) send(data []u8) ! {
 	if db.tls {
 		db.ssl_conn.write(data)!
 	} else {
 		db.conn.write(data)!
 	}
+}
+
+// lose marks the connection as one that can no longer be used.
+fn (mut db DB) lose(why IError) {
+	db.lost = if why.msg() == '' { 'the connection was closed' } else { why.msg() }
 }
 
 fn (mut db DB) read_data(mut buf []u8) !int {
@@ -691,27 +714,6 @@ fn (mut db DB) read_response_bulk_string() !RedisValue {
 		return RedisNull{}
 	}
 
-	// If zero-length payload, read exactly the 2-byte terminator CRLF reliably
-	if data_length == 0 {
-		mut term := [2]u8{}
-		n := db.read_ptr_data(&term[0], 2)! // read remaining terminator bytes
-		match n {
-			0, 1 {
-				return error('`read_response_bulk_string()`: incomplete terminator for empty string')
-			}
-			else {
-				if n > 2 {
-					return error('`read_response_bulk_string()`: should never get here - more than 2 bytes read?!?')
-				}
-			}
-		}
-
-		if term[0] != `\r` || term[1] != `\n` {
-			return error('invalid terminator for empty string')
-		}
-		return []u8{}
-	}
-
 	// Read payload of exactly data_length bytes
 	mut data_buf := []u8{len: int(data_length)}
 	mut total_read := 0
@@ -877,8 +879,8 @@ fn (mut db DB) read_resp3_map_payload() !RedisValue {
 	}
 	mut pairs := []RedisValue{cap: int(count) * 2}
 	for _ in 0 .. count {
-		key := db.read_response()!
-		val := db.read_response()!
+		key := db.read_member()!
+		val := db.read_member()!
 		pairs << key
 		pairs << val
 	}
@@ -919,8 +921,8 @@ fn (mut db DB) read_resp3_attr_payload() !RedisValue {
 	}
 	mut kv := map[string]RedisValue{}
 	for _ in 0 .. count {
-		k := db.read_response()!
-		v := db.read_response()!
+		k := db.read_member()!
+		v := db.read_member()!
 		match k {
 			[]u8 {
 				kv[k.bytestr()] = v
@@ -947,7 +949,7 @@ fn (mut db DB) read_resp3_set_payload() !RedisSet {
 	}
 	mut elems := []RedisValue{cap: int(count)}
 	for _ in 0 .. count {
-		elems << db.read_response()!
+		elems << db.read_member()!
 	}
 	return RedisSet{
 		elements: elems
@@ -965,7 +967,7 @@ fn (mut db DB) read_resp3_push_payload() !RedisPush {
 	}
 	mut elems := []RedisValue{cap: int(count)}
 	for _ in 0 .. count {
-		elems << db.read_response()!
+		elems << db.read_member()!
 	}
 	return RedisPush{
 		elements: elems
@@ -974,55 +976,13 @@ fn (mut db DB) read_resp3_push_payload() !RedisPush {
 
 // read_response_i64 handles Redis integer responses (format: :<number>\r\n)
 fn (mut db DB) read_response_i64() !i64 {
-	db.resp_buf.clear()
-	unsafe { db.resp_buf.grow_len(resp_buf_pre_allocate_len) }
-	mut total_read := 0
-
-	for total_read < db.resp_buf.len {
-		remaining := db.resp_buf.len - total_read
-		chunk_size := if remaining > 1 { 1 } else { remaining }
-		mut chunk_ptr := unsafe { &db.resp_buf[total_read] }
-
-		bytes_read := db.read_ptr_data(chunk_ptr, chunk_size)!
-		total_read += bytes_read
-
-		if total_read > 2 {
-			if db.resp_buf[total_read - 2] == `\r` && db.resp_buf[total_read - 1] == `\n` {
-				break
-			}
-		}
-		if bytes_read == 0 {
-			return error('`read_response_i64()`: incomplete data: read ${total_read} bytes')
-		}
-	}
-	ret_val := db.resp_buf[0..total_read - 2].bytestr().i64()
-	return ret_val
+	return db.read_header()!.i64()
 }
 
-// read_response_simple_string handles Redis simple string responses (format: +<string>\r\n)
+// read_response_simple_string handles Redis simple string responses (format: +<string>\r\n).
+// The text may be empty, and has no longest length.
 fn (mut db DB) read_response_simple_string() !string {
-	db.resp_buf.clear()
-	unsafe { db.resp_buf.grow_len(resp_buf_pre_allocate_len) }
-	mut total_read := 0
-
-	for total_read < db.resp_buf.len {
-		remaining := db.resp_buf.len - total_read
-		chunk_size := if remaining > 1 { 1 } else { remaining }
-		mut chunk_ptr := unsafe { &db.resp_buf[total_read] }
-
-		bytes_read := db.read_ptr_data(chunk_ptr, chunk_size)!
-		total_read += bytes_read
-
-		if total_read > 2 {
-			if db.resp_buf[total_read - 2] == `\r` && db.resp_buf[total_read - 1] == `\n` {
-				break
-			}
-		}
-		if bytes_read == 0 {
-			return error('`read_response_simple_string()`: incomplete data: read ${total_read} bytes')
-		}
-	}
-	return db.resp_buf[0..total_read - 2].bytestr()
+	return db.read_header()!
 }
 
 // read_response_array handles Redis array responses (format: *<length>\r\n<elements>)
@@ -1063,7 +1023,7 @@ fn (mut db DB) read_response_array() !RedisValue {
 
 	mut elements := []RedisValue{cap: int(array_len)}
 	for _ in 0 .. array_len {
-		element := db.read_response() or {
+		element := db.read_member() or {
 			return error('`read_response_array()`: failed to read array element: ${err}')
 		}
 		elements << element
@@ -1071,8 +1031,33 @@ fn (mut db DB) read_response_array() !RedisValue {
 	return elements
 }
 
-// read_response handles all types of Redis responses (RESP2 + RESP3 when enabled)
+// read_response reads the whole reply to one command. An error reply is a
+// ReplyError, and the next reply can be read. After any other error the place in
+// the stream is not known, so the connection is not used again.
 fn (mut db DB) read_response() !RedisValue {
+	return db.read_reply() or {
+		if err !is ReplyError {
+			db.lose(err)
+		}
+		return err
+	}
+}
+
+// read_member reads one member of an array, set, push or map. An error there is
+// that member's value: the members after it are still to be read.
+fn (mut db DB) read_member() !RedisValue {
+	return db.read_reply() or {
+		if err is ReplyError {
+			return RedisBlobError{
+				data: err.text.bytes()
+			}
+		}
+		return err
+	}
+}
+
+// read_reply handles all types of Redis responses (RESP2 + RESP3 when enabled)
+fn (mut db DB) read_reply() !RedisValue {
 	db.resp_buf.clear()
 	unsafe { db.resp_buf.grow_len(1) }
 	// Read the first non-empty, non-CR/LF prefix byte. Some transports or
@@ -1259,7 +1244,8 @@ pub fn (mut db DB) pipeline_start() {
 	db.pipeline_buffer.clear()
 }
 
-// pipeline_execute executes the cmds in pipeline at once and retrieves all responses
+// pipeline_execute executes the cmds in pipeline at once and retrieves all responses.
+// When a command is refused, the first refusal is the error, after every reply is read.
 pub fn (mut db DB) pipeline_execute() ![]RedisValue {
 	if !db.pipeline_mode {
 		return error('`pipeline_execute()`: pipeline not started')
@@ -1274,8 +1260,20 @@ pub fn (mut db DB) pipeline_execute() ![]RedisValue {
 	db.write_data(db.pipeline_buffer)!
 
 	mut results := []RedisValue{cap: db.pipeline_cmd_count}
+	mut refused := IError(none)
 	for _ in 0 .. db.pipeline_cmd_count {
-		results << db.read_response()!
+		results << db.read_response() or {
+			if err !is ReplyError {
+				return err
+			}
+			if refused is none {
+				refused = err
+			}
+			continue
+		}
+	}
+	if refused !is none {
+		return refused
 	}
 
 	// reset to non-pipeline mode
