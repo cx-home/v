@@ -154,6 +154,8 @@ mut:
 	coverage_files                       map[u64]&CoverageInfo
 	cm_bases                             []CmBase
 	cm_mode                              CmBaseMode
+	cm_reason                            string
+	cm_second_gate                       bool
 	inside_smartcast                     bool
 	inside_ternary                       int  // ?: comma separated statements on a single line
 	inside_map_postfix                   bool // inside map++/-- postfix expr
