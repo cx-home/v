@@ -2404,7 +2404,14 @@ pub fn vgc_minor_last_walk() (u64, u64, u64) {
 // whose whole scan costs); a buffer of a size class shares its span and stays
 // noted. Buffers made by __new_array and its default forms are NOT flagged:
 // generated code fills them with direct stores (an array conversion, `.map()`,
-// the repeat of clones). A birth marked at its allocation is still read whole
+// the repeat of clones). One generated store does reach an EXISTING buffer
+// without a gate: Perceus' in-place map (gen/c/array.v, perceus_map_reuse)
+// refills the receiver's own buffer. It fires today only for a list whose
+// elements carry no pointer (https://github.com/cx-home/v/issues/147 keeps a
+// list that shares its elements out of the drops), and such a buffer is
+// no-scan and never flagged; if it is ever allowed for a scanned buffer, that
+// store needs the gate the init loop has (cx-home/v#113) — under the permanent
+// generation too. A birth marked at its allocation is still read whole
 // once from the birth list (Y5) and the in-flight birth (Y6): those lists do
 // not ask the flag. VGC_YOUNG_NOTE_BUFS=1: such buffers are noted as before.
 __global vgc_young_note_bufs = false
