@@ -113,10 +113,28 @@ fn vstable_sort_merge(source voidptr, dest voidptr, left usize, mid usize, right
 	mut left_index := left
 	mut right_index := mid
 	mut dest_index := left
+	// cx-home/v#145: concurrent-mark barrier — the merge moves elements between the array and
+	// the scratch block, either of which the mark may have scanned; both are marked again when
+	// a stop ran since (vgc_wb_store_after)
+	mut wb_e := usize(0)
+	$if vgc_concurrent ? {
+		wb_e = vgc_wb_epoch_read()
+		vgc_wb_store_into(dest)
+	}
 	for left_index < mid && right_index < right {
 		left_ptr := vsort_ptr_at(source, left_index, size)
 		right_ptr := vsort_ptr_at(source, right_index, size)
-		if sort_cb(left_ptr, right_ptr) <= 0 {
+		order := sort_cb(left_ptr, right_ptr)
+		$if vgc_concurrent ? {
+			// a stop since the last element, most often in the comparison (it may allocate):
+			// one load an element
+			e := vgc_wb_epoch_read()
+			if e != wb_e {
+				vgc_wb_store_into(dest)
+				wb_e = e
+			}
+		}
+		if order <= 0 {
 			vmemcpy(vsort_ptr_at(dest, dest_index, size), left_ptr, isize(size))
 			left_index++
 		} else {
@@ -132,6 +150,9 @@ fn vstable_sort_merge(source voidptr, dest voidptr, left usize, mid usize, right
 	if right_index < right {
 		vmemcpy(vsort_ptr_at(dest, dest_index, size), vsort_ptr_at(source, right_index, size),
 			isize((right - right_index) * size))
+	}
+	$if vgc_concurrent ? {
+		vgc_wb_store_after(dest, wb_e)
 	}
 }
 
@@ -177,6 +198,14 @@ fn vqsort(base voidptr, nmemb usize, size usize, sort_cb FnSortCB) {
 		width += width
 	}
 	if source != base {
+		mut wb_e := usize(0)
+		$if vgc_concurrent ? {
+			wb_e = vgc_wb_epoch_read()
+			vgc_wb_store_into(base)
+		}
 		vmemcpy(base, source, total_size)
+		$if vgc_concurrent ? {
+			vgc_wb_store_after(base, wb_e)
+		}
 	}
 }

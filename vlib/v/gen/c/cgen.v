@@ -1396,6 +1396,7 @@ pub fn (mut g Gen) init() {
 			g.cheaders.writeln('#if defined(_MSC_VER) && !defined(__clang__)\n#define VGC_WB_CFENCE() _ReadWriteBarrier()\n#else\n#define VGC_WB_CFENCE() __asm__ __volatile__("" ::: "memory")\n#endif')
 			g.cheaders.writeln('static inline size_t vgc_wb_epoch_now(void) { size_t e = *(volatile size_t*)&vgc_wb_epoch; VGC_WB_CFENCE(); return e; }')
 			g.cheaders.writeln('static inline int vgc_wb_epoch_moved(size_t e) { VGC_WB_CFENCE(); return VGC_WB_UNLIKELY(*(volatile size_t*)&vgc_wb_epoch != e); }')
+			g.cheaders.writeln(c_stable_sort_vgc)
 		}
 		g.cheaders.writeln(c_float_to_unsigned_conversion_functions)
 		if !g.pref.skip_unused || g.table.used_features.safe_int {

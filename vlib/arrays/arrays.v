@@ -520,8 +520,16 @@ pub fn rotate_left[T](mut array []T, mid int) {
 	assert mid <= array.len && mid >= 0
 	k := array.len - mid
 	p := unsafe { &T(array.data) }
+	mut wb_e := usize(0)
+	$if vgc_concurrent ? {
+		wb_e = vgc_wb_epoch_read()
+		vgc_wb_store(array.data) // concurrent-mark barrier: elements moved within the heap buffer (cx-home/v#145)
+	}
 	unsafe {
 		ptr_rotate[T](mid, &T(usize(voidptr(p)) + usize(sizeof(T)) * usize(mid)), k)
+	}
+	$if vgc_concurrent ? {
+		vgc_wb_store_after(array.data, wb_e)
 	}
 }
 
@@ -539,8 +547,16 @@ pub fn rotate_right[T](mut array []T, k int) {
 	assert k <= array.len && k >= 0
 	mid := array.len - k
 	p := unsafe { &T(array.data) }
+	mut wb_e := usize(0)
+	$if vgc_concurrent ? {
+		wb_e = vgc_wb_epoch_read()
+		vgc_wb_store(array.data) // concurrent-mark barrier: elements moved within the heap buffer (cx-home/v#145)
+	}
 	unsafe {
 		ptr_rotate[T](mid, &T(usize(voidptr(p)) + usize(sizeof(T)) * usize(mid)), k)
+	}
+	$if vgc_concurrent ? {
+		vgc_wb_store_after(array.data, wb_e)
 	}
 }
 

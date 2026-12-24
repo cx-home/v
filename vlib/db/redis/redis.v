@@ -8,6 +8,9 @@ import net.ssl
 import strings
 
 // RESP3 wrapper types
+
+// RedisBlobError is an error reply as a value: a RESP3 blob error, and any error
+// inside another reply, such as a failed command's place in an EXEC reply.
 pub struct RedisBlobError {
 pub:
 	data []u8
@@ -73,6 +76,8 @@ pub mut:
 	pipeline_mode      bool
 	pipeline_buffer    []u8
 	pipeline_cmd_count int
+mut:
+	lost string // why no more commands are sent; '' while the connection is in step
 }
 
 // Configuration options for Redis connection
@@ -81,16 +86,23 @@ pub struct Config {
 pub mut:
 	host     string = '127.0.0.1' // Redis server host
 	port     u16    = 6379        // Redis server port
+	user     string // Redis user name (optional; without one the login is `default`)
 	password string // Redis server password (optional)
 	tls      bool   // Enable TLS/SSL connection
 	version  int @[deprecated] // ignored - RESP version auto handled in connect
 }
 
-fn resp2_auth(password string, mut db DB) ! {
-	db.version = 2
-	if password.len > 0 {
-		db.auth(password)!
-	}
+// ReplyError is an error reply from the server. Any other error of a command is
+// the connection's: no whole reply was read.
+pub struct ReplyError {
+	Error
+pub:
+	text string
+}
+
+// msg returns the server's own words.
+pub fn (e ReplyError) msg() string {
+	return e.text
 }
 
 // connect establishes a connection to a Redis server
@@ -109,39 +121,40 @@ pub fn connect(config Config) !DB {
 		db.conn = net.dial_tcp('${config.host}:${config.port}')!
 	}
 
-	// Always attempt HELLO during connect() to negotiate RESP3 (and include AUTH
-	// subcommand when a password is provided). If HELLO fails or the server
-	// doesn't support it, fall back to RESP2 and perform AUTH via the AUTH
-	// command (if a password was given).
-
-	// default version 3
-	db.version = 3
-
-	// build HELLO 3 command; include AUTH subcommand when password present
-	db.cmd_buf.clear()
-	if config.password.len > 0 {
-		// *4\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n$<pwlen>\r\n<pw>\r\n
-		db.cmd_buf << '*4\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n$${config.password.len}\r\n${config.password}\r\n'.bytes()
-	} else {
-		// *2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n
-		db.cmd_buf << '*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n'.bytes()
+	db.login(config.user, config.password) or {
+		db.close() or {}
+		return err
 	}
-
-	// send HELLO and attempt to read response. If any step fails, fallback to RESP2 + AUTH.
-	db.write_data(db.cmd_buf) or {
-		// write failed (connection error?) — fallback to RESP2 and perform AUTH if needed
-		resp2_auth(config.password, mut db)!
-		return db
-	}
-
-	// Try to read and consume HELLO response. If HELLO fails (unknown command / error),
-	// treat as not-supported and fall back to RESP2 + AUTH.
-	db.read_response() or {
-		resp2_auth(config.password, mut db)!
-		return db
-	}
-
 	return db
+}
+
+// login sends AUTH, when there is a login, and HELLO 3 in one write, and reads
+// a reply for each. They are two commands, not `HELLO 3 AUTH <user> <password>`,
+// so that a refused login and a server too old for HELLO are told apart by which
+// reply is the error, never by its words.
+fn (mut db DB) login(user string, password string) ! {
+	// AUTH with a password alone logs in as `default`; servers before redis 6
+	// know no other form.
+	named := user != '' && user != 'default'
+	has_login := named || password != ''
+	db.cmd_buf.clear()
+	if named {
+		db.cmd_buf << '*3\r\n$4\r\nAUTH\r\n$${user.len}\r\n${user}\r\n$${password.len}\r\n${password}\r\n'.bytes()
+	} else if has_login {
+		db.cmd_buf << '*2\r\n$4\r\nAUTH\r\n$${password.len}\r\n${password}\r\n'.bytes()
+	}
+	db.cmd_buf << '*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n'.bytes()
+	db.write_data(db.cmd_buf)!
+	db.version = 3
+	if has_login {
+		db.read_response()!
+	}
+	db.read_response() or {
+		if err !is ReplyError {
+			return err
+		}
+		db.version = 2
+	}
 }
 
 // close terminates the connection to Redis server
@@ -154,12 +167,30 @@ pub fn (mut db DB) close() ! {
 }
 
 // Helper methods for TLS abstraction
+
+// write_data sends commands. A connection that failed is refused: part of an
+// older reply may still arrive on it, and would be read as the next one's.
 fn (mut db DB) write_data(data []u8) ! {
+	if db.lost != '' {
+		return error('the connection failed in an earlier command (${db.lost}); open a new one')
+	}
+	db.send(data) or {
+		db.lose(err)
+		return err
+	}
+}
+
+fn (mut db DB) send(data []u8) ! {
 	if db.tls {
 		db.ssl_conn.write(data)!
 	} else {
 		db.conn.write(data)!
 	}
+}
+
+// lose marks the connection as one that can no longer be used.
+fn (mut db DB) lose(why IError) {
+	db.lost = if why.msg() == '' { 'the connection was closed' } else { why.msg() }
 }
 
 fn (mut db DB) read_data(mut buf []u8) !int {
@@ -683,27 +714,6 @@ fn (mut db DB) read_response_bulk_string() !RedisValue {
 		return RedisNull{}
 	}
 
-	// If zero-length payload, read exactly the 2-byte terminator CRLF reliably
-	if data_length == 0 {
-		mut term := [2]u8{}
-		n := db.read_ptr_data(&term[0], 2)! // read remaining terminator bytes
-		match n {
-			0, 1 {
-				return error('`read_response_bulk_string()`: incomplete terminator for empty string')
-			}
-			else {
-				if n > 2 {
-					return error('`read_response_bulk_string()`: should never get here - more than 2 bytes read?!?')
-				}
-			}
-		}
-
-		if term[0] != `\r` || term[1] != `\n` {
-			return error('invalid terminator for empty string')
-		}
-		return []u8{}
-	}
-
 	// Read payload of exactly data_length bytes
 	mut data_buf := []u8{len: int(data_length)}
 	mut total_read := 0
@@ -869,8 +879,8 @@ fn (mut db DB) read_resp3_map_payload() !RedisValue {
 	}
 	mut pairs := []RedisValue{cap: int(count) * 2}
 	for _ in 0 .. count {
-		key := db.read_response()!
-		val := db.read_response()!
+		key := db.read_member()!
+		val := db.read_member()!
 		pairs << key
 		pairs << val
 	}
@@ -911,8 +921,8 @@ fn (mut db DB) read_resp3_attr_payload() !RedisValue {
 	}
 	mut kv := map[string]RedisValue{}
 	for _ in 0 .. count {
-		k := db.read_response()!
-		v := db.read_response()!
+		k := db.read_member()!
+		v := db.read_member()!
 		match k {
 			[]u8 {
 				kv[k.bytestr()] = v
@@ -939,7 +949,7 @@ fn (mut db DB) read_resp3_set_payload() !RedisSet {
 	}
 	mut elems := []RedisValue{cap: int(count)}
 	for _ in 0 .. count {
-		elems << db.read_response()!
+		elems << db.read_member()!
 	}
 	return RedisSet{
 		elements: elems
@@ -957,7 +967,7 @@ fn (mut db DB) read_resp3_push_payload() !RedisPush {
 	}
 	mut elems := []RedisValue{cap: int(count)}
 	for _ in 0 .. count {
-		elems << db.read_response()!
+		elems << db.read_member()!
 	}
 	return RedisPush{
 		elements: elems
@@ -966,55 +976,13 @@ fn (mut db DB) read_resp3_push_payload() !RedisPush {
 
 // read_response_i64 handles Redis integer responses (format: :<number>\r\n)
 fn (mut db DB) read_response_i64() !i64 {
-	db.resp_buf.clear()
-	unsafe { db.resp_buf.grow_len(resp_buf_pre_allocate_len) }
-	mut total_read := 0
-
-	for total_read < db.resp_buf.len {
-		remaining := db.resp_buf.len - total_read
-		chunk_size := if remaining > 1 { 1 } else { remaining }
-		mut chunk_ptr := unsafe { &db.resp_buf[total_read] }
-
-		bytes_read := db.read_ptr_data(chunk_ptr, chunk_size)!
-		total_read += bytes_read
-
-		if total_read > 2 {
-			if db.resp_buf[total_read - 2] == `\r` && db.resp_buf[total_read - 1] == `\n` {
-				break
-			}
-		}
-		if bytes_read == 0 {
-			return error('`read_response_i64()`: incomplete data: read ${total_read} bytes')
-		}
-	}
-	ret_val := db.resp_buf[0..total_read - 2].bytestr().i64()
-	return ret_val
+	return db.read_header()!.i64()
 }
 
-// read_response_simple_string handles Redis simple string responses (format: +<string>\r\n)
+// read_response_simple_string handles Redis simple string responses (format: +<string>\r\n).
+// The text may be empty, and has no longest length.
 fn (mut db DB) read_response_simple_string() !string {
-	db.resp_buf.clear()
-	unsafe { db.resp_buf.grow_len(resp_buf_pre_allocate_len) }
-	mut total_read := 0
-
-	for total_read < db.resp_buf.len {
-		remaining := db.resp_buf.len - total_read
-		chunk_size := if remaining > 1 { 1 } else { remaining }
-		mut chunk_ptr := unsafe { &db.resp_buf[total_read] }
-
-		bytes_read := db.read_ptr_data(chunk_ptr, chunk_size)!
-		total_read += bytes_read
-
-		if total_read > 2 {
-			if db.resp_buf[total_read - 2] == `\r` && db.resp_buf[total_read - 1] == `\n` {
-				break
-			}
-		}
-		if bytes_read == 0 {
-			return error('`read_response_simple_string()`: incomplete data: read ${total_read} bytes')
-		}
-	}
-	return db.resp_buf[0..total_read - 2].bytestr()
+	return db.read_header()!
 }
 
 // read_response_array handles Redis array responses (format: *<length>\r\n<elements>)
@@ -1055,7 +1023,7 @@ fn (mut db DB) read_response_array() !RedisValue {
 
 	mut elements := []RedisValue{cap: int(array_len)}
 	for _ in 0 .. array_len {
-		element := db.read_response() or {
+		element := db.read_member() or {
 			return error('`read_response_array()`: failed to read array element: ${err}')
 		}
 		elements << element
@@ -1063,15 +1031,46 @@ fn (mut db DB) read_response_array() !RedisValue {
 	return elements
 }
 
-// read_response handles all types of Redis responses (RESP2 + RESP3 when enabled)
+// read_response reads the whole reply to one command. An error reply is a
+// ReplyError, and the next reply can be read. After any other error the place in
+// the stream is not known, so the connection is not used again.
 fn (mut db DB) read_response() !RedisValue {
+	return db.read_reply() or {
+		if err !is ReplyError {
+			db.lose(err)
+		}
+		return err
+	}
+}
+
+// read_member reads one member of an array, set, push or map. An error there is
+// that member's value: the members after it are still to be read.
+fn (mut db DB) read_member() !RedisValue {
+	return db.read_reply() or {
+		if err is ReplyError {
+			return RedisBlobError{
+				data: err.text.bytes()
+			}
+		}
+		return err
+	}
+}
+
+// read_reply handles all types of Redis responses (RESP2 + RESP3 when enabled)
+fn (mut db DB) read_reply() !RedisValue {
 	db.resp_buf.clear()
 	unsafe { db.resp_buf.grow_len(1) }
 	// Read the first non-empty, non-CR/LF prefix byte. Some transports or
 	// intermediate proxies may emit stray CR/LF bytes; skip them so we parse
 	// the actual RESP prefix correctly.
 	for {
-		read_len := db.read_data(mut db.resp_buf)!
+		read_len := db.read_data(mut db.resp_buf) or {
+			// the end of the stream is an error with no text
+			if err.msg() == '' {
+				return error('`read_response()`: the server closed the connection')
+			}
+			return err
+		}
 		if read_len != 1 {
 			return error('`read_response()`: empty response from server')
 		}
@@ -1126,7 +1125,9 @@ fn (mut db DB) read_response() !RedisValue {
 		}
 		`-` { // Error message
 			msg := db.read_response_simple_string()!
-			return error(msg)
+			return ReplyError{
+				text: msg
+			}
 		}
 		`:` { // Integer
 			return db.read_response_i64()!
@@ -1243,7 +1244,8 @@ pub fn (mut db DB) pipeline_start() {
 	db.pipeline_buffer.clear()
 }
 
-// pipeline_execute executes the cmds in pipeline at once and retrieves all responses
+// pipeline_execute executes the cmds in pipeline at once and retrieves all responses.
+// When a command is refused, the first refusal is the error, after every reply is read.
 pub fn (mut db DB) pipeline_execute() ![]RedisValue {
 	if !db.pipeline_mode {
 		return error('`pipeline_execute()`: pipeline not started')
@@ -1258,8 +1260,20 @@ pub fn (mut db DB) pipeline_execute() ![]RedisValue {
 	db.write_data(db.pipeline_buffer)!
 
 	mut results := []RedisValue{cap: db.pipeline_cmd_count}
+	mut refused := IError(none)
 	for _ in 0 .. db.pipeline_cmd_count {
-		results << db.read_response()!
+		results << db.read_response() or {
+			if err !is ReplyError {
+				return err
+			}
+			if refused is none {
+				refused = err
+			}
+			continue
+		}
+	}
+	if refused !is none {
+		return refused
 	}
 
 	// reset to non-pipeline mode

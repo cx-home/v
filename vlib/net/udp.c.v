@@ -349,19 +349,27 @@ fn new_udp_socket(local_addr Addr) !&UdpSocket {
 		}
 	}
 
+	s.bind_local(local_addr) or {
+		// as in listen_tcp_with_family: nobody else holds the socket of a bind that failed
+		close(sockfd) or {}
+		return err
+	}
+	return s
+}
+
+fn (mut s UdpSocket) bind_local(local_addr Addr) ! {
 	s.set_option_bool(.reuse_addr, true)!
 
-	if family == .ip6 {
+	if local_addr.family() == .ip6 {
 		s.set_dualstack(true)!
 	}
 
 	$if net_nonblocking_sockets ? {
-		set_blocking(sockfd, false)!
+		set_blocking(s.handle, false)!
 	}
 
 	// cast to the correct type
 	socket_error(C.bind(s.handle, voidptr(&local_addr), local_addr.len()))!
-	return s
 }
 
 fn new_udp_socket_for_remote(raddr Addr) !&UdpSocket {
