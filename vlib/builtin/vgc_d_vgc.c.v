@@ -2198,6 +2198,10 @@ __global vgc_full_goal = u64(0)
 // vgc_young_minor_test.v (test_no_cycle_of_a_run_triggers_past_the_full_cycles_goal).
 __global vgc_young_run_cap = true
 __global vgc_run_close = false
+// https://github.com/cx-home/v/issues/121 S1: a minor's card walk scans the old
+// objects a set granule overlaps (true, the default); VGC_MINOR_OBJ_CARDS=0:
+// every old object of a dirty page, as before the slice.
+__global vgc_minor_obj_cards = true
 __global vgc_minor_last_spans = u64(0)
 __global vgc_minor_last_objs = u64(0)
 // https://github.com/cx-home/v/issues/121 S1: the bytes of the old objects the
@@ -5183,6 +5187,11 @@ pub fn vgc_init() {
 		yrc_env := C.getenv(c'VGC_YOUNG_RUN_CAP')
 		if yrc_env != unsafe { nil } {
 			vgc_young_run_cap = C.atoll(yrc_env) != 0
+		}
+		// https://github.com/cx-home/v/issues/121 S1: 0 = a minor's card walk by page
+		moc_env := C.getenv(c'VGC_MINOR_OBJ_CARDS')
+		if moc_env != unsafe { nil } {
+			vgc_minor_obj_cards = C.atoll(moc_env) != 0
 		}
 		// cx-home/v#56 lever 12: the live set the minors serve (0 = no bound)
 		ylive_env := C.getenv(c'VGC_YOUNG_LIVE_MB')

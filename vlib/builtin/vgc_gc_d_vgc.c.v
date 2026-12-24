@@ -2208,6 +2208,15 @@ fn vgc_minor_cards() {
 					plo += vgc_page_size
 					continue
 				}
+				// https://github.com/cx-home/v/issues/121 S1: the page's bits, read
+				// before they are cleared — bit g is the granule at pg_lo + g * 64
+				// (vgc_cards_take_sel)
+				cw := unsafe { &u64(voidptr(c)) }
+				// two words: vgc_page_card_words (16 card bytes an 8 KB page)
+				mut gbits := [2]u64{}
+				for wi in 0 .. 2 {
+					gbits[wi] = unsafe { cw[wi] }
+				}
 				vgc_page_cards_zero(c)
 				pg_lo := plo
 				plo += vgc_page_size
@@ -2246,18 +2255,64 @@ fn vgc_minor_cards() {
 				if lo > hi {
 					continue
 				}
-				for idx := lo; idx <= hi; idx++ {
-					b := idx >> 3
-					m := u8(1) << (idx & 7)
-					if unsafe { span.alloc_bits[b] & span.mark_bits[b] & m } == 0 {
-						continue
+				if !vgc_minor_obj_cards || elem >= vgc_page_size || pg_lo < span.base {
+					// the object covers the page (any bit names it), or the
+					// page-grain walk is asked for (VGC_MINOR_OBJ_CARDS=0)
+					for idx := lo; idx <= hi; idx++ {
+						b := idx >> 3
+						m := u8(1) << (idx & 7)
+						if unsafe { span.alloc_bits[b] & span.mark_bits[b] & m } == 0 {
+							continue
+						}
+						olo := span.base + usize(idx) * elem
+						vgc_scan_range(olo, olo + elem, 0)
+						objs++
+						bytes += u64(elem)
 					}
-					olo := span.base + usize(idx) * elem
-					vgc_scan_range(olo, olo + elem, 0)
-					objs++
-					bytes += u64(elem)
+					done = hi + 1
+					continue
 				}
-				done = hi + 1
+				// https://github.com/cx-home/v/issues/121 S1: the old objects a set
+				// granule overlaps, not every old object of the page. The gate is
+				// given an address inside the object stored into — its base or an
+				// interior address (vgc_cards_take_sel's premise, cx-core-code#392
+				// K1) — so the granule of that address overlaps the object, and an
+				// object no set granule overlaps took no store through a gate since
+				// the last stop. The stores no gate sees are the initialising ones
+				// of an object marked while half-built or born marked, which the age
+				// scan reads whole (https://github.com/cx-home/v/issues/114), and
+				// those of a young object, which this cycle traces whole.
+				for wi in 0 .. 2 {
+					mut bits := gbits[wi]
+					for bits != 0 {
+						g := usize(C.vgc_ctz64(bits)) + usize(wi) * 64
+						bits &= bits - 1
+						glo := pg_lo + (g << vgc_wb_gran_shift)
+						mut glo_i := u32((glo - span.base) / elem)
+						mut ghi_i := u32((glo + (usize(1) << vgc_wb_gran_shift) - 1 - span.base) / elem)
+						if glo_i < lo {
+							glo_i = lo
+						}
+						if ghi_i > hi {
+							ghi_i = hi
+						}
+						for idx := glo_i; idx <= ghi_i; idx++ {
+							if idx < done {
+								continue
+							}
+							b := idx >> 3
+							m := u8(1) << (idx & 7)
+							done = idx + 1
+							if unsafe { span.alloc_bits[b] & span.mark_bits[b] & m } == 0 {
+								continue
+							}
+							olo := span.base + usize(idx) * elem
+							vgc_scan_range(olo, olo + elem, 0)
+							objs++
+							bytes += u64(elem)
+						}
+					}
+				}
 			}
 			a = pe
 		}
