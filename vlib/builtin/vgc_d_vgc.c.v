@@ -2454,6 +2454,18 @@ pub fn vgc_fill_done(p voidptr, n usize) {
 	}
 }
 
+// vgc_fill_after: vgc_fill_done inside a fill whose loop allocates — after each
+// store, when a stop ran since e (vgc_wb_epoch_read before the buffer was
+// allocated).
+@[inline]
+pub fn vgc_fill_after(p voidptr, n usize, e usize) {
+	$if vgc_concurrent ? {
+		if C.vgc_wb_epoch_moved(e) != 0 && vgc_young_mode != 0 {
+			vgc_fill_cards(p, n)
+		}
+	}
+}
+
 // vgc_young_large_skipped_count: the large objects the age notes left out so
 // far; vgc_fill_cards_count: the fills that set cards
 // (https://github.com/cx-home/v/issues/121 S1c's tests).

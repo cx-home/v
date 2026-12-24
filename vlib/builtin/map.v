@@ -1078,9 +1078,7 @@ fn map_fill_done(p voidptr, n int) {
 @[inline]
 fn map_fill_after(p voidptr, n int, e usize) {
 	$if vgc_concurrent ? {
-		if C.vgc_wb_epoch_moved(e) != 0 {
-			vgc_fill_done(p, usize(n))
-		}
+		vgc_fill_after(p, usize(n), e)
 	}
 }
 

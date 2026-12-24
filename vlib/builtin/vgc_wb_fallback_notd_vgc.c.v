@@ -39,3 +39,9 @@ fn vgc_wb_store_after(obj voidptr, e usize) {
 @[markused]
 fn vgc_fill_done(p voidptr, n usize) {
 }
+
+// vgc_fill_after is vgc_fill_done's form inside a fill whose loop allocates
+// (the same doc): a no-op here.
+@[markused]
+fn vgc_fill_after(p voidptr, n usize, e usize) {
+}

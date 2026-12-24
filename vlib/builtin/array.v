@@ -56,8 +56,8 @@ fn array_fill_done(p voidptr, n u64, buf_bytes u64) {
 @[inline]
 fn array_fill_after(p voidptr, n u64, buf_bytes u64, e usize) {
 	$if vgc_concurrent ? {
-		if buf_bytes >= 1024 && C.vgc_wb_epoch_moved(e) != 0 {
-			vgc_fill_done(p, usize(n))
+		if buf_bytes >= 1024 {
+			vgc_fill_after(p, usize(n), e)
 		}
 	}
 }
