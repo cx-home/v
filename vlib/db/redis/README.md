@@ -133,7 +133,7 @@ An error inside a reply, such as a command that failed in an `EXEC`, is a
 `RedisBlobError` in its place among the other values. An error that is the whole
 reply is a `ReplyError`. After any other error of a command the rest of its reply
 may still arrive, so that connection refuses every later command: open a new one.
-A reply has 30 seconds to arrive.
+The time a reply may take is the default read limit of `net`, 30 seconds.
 
 ## Connection Management
 ```v ignore
