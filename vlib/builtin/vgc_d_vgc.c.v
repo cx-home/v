@@ -304,6 +304,10 @@ mut:
 	// https://github.com/cx-home/v/issues/134 V3: a born-permanent span
 	// (vgc_pborn_span); cleared by vgc_span_init
 	pborn bool
+	// https://github.com/cx-home/v/issues/121 S1: the span's one object is an
+	// array's grown buffer (vgc_array_buf_note); cleared when the span is
+	// handed out again (vgc_span_init, the large path)
+	arr_buf bool
 	// (multiple independently-allocated sub-objects share one slot; an individual
 	// free must NOT reclaim such a slot — see vgc_free / the tiny allocator).
 	// Pointer bitmap: bit N = word offset N contains a pointer.
@@ -2375,6 +2379,58 @@ pub fn vgc_minor_cycles_count() u64 {
 // it read, the spans a card was set in and the old objects it scanned.
 pub fn vgc_minor_last_walk() (u64, u64, u64) {
 	return vgc_minor_last_visited, vgc_minor_last_spans, vgc_minor_last_objs
+}
+
+// https://github.com/cx-home/v/issues/121 S1: an array's grown buffer is left
+// out of the age note (vgc_young_age_note_one's caller, the stack walk). The
+// note of https://github.com/cx-home/v/issues/114 scans whole, at every minor,
+// each old object a stack word names, because an object marked while half-built
+// takes its remaining initialising stores without a card. A document an
+// interpreter's frame holds for a whole run is such an object for the note —
+// strq.cx 3,200 children: two 819 KB arrays, 7.7 M of a minor's 7.8 M
+// instructions — though its initialisation ended long ago, and the collector
+// cannot see that it did. A buffer array.v allocates to GROW an array
+// (ensure_cap, clone_shallow_to_cap) is different in kind: the only stores it
+// takes without a gate are the copy of the old buffer's words, made by the
+// function that allocated it before it returns. Those words were in the old
+// buffer when the new one was allocated, the old buffer is live until the copy
+// ends (the array names it), and the thread makes no other store in between;
+// so at any stop inside that window every object they name is marked by that
+// stop's cycle, and none is young at the next (the rule cx-home/v#120 wrote at
+// ensure_cap's copy). Every later store — a push, an insert, an index
+// assignment, a store through a raw pointer (cx-home/v#93) — goes through a
+// gate and sets a card the minor's walk reads. So the buffer needs no note.
+// Only a span of one object can carry the flag (a large object: the buffers
+// whose whole scan costs); a buffer of a size class shares its span and stays
+// noted. Buffers made by __new_array and its default forms are NOT flagged:
+// generated code fills them with direct stores (an array conversion, `.map()`,
+// the repeat of clones). A birth marked at its allocation is still read whole
+// once from the birth list (Y5) and the in-flight birth (Y6): those lists do
+// not ask the flag. VGC_YOUNG_NOTE_BUFS=1: such buffers are noted as before.
+__global vgc_young_note_bufs = false
+__global vgc_young_bufs_skipped = u64(0)
+
+// vgc_array_buf_note (array.v, after it allocated the buffer raw to grow an
+// array, before the copy): flags raw's span when raw is its one object.
+@[markused; noinline]
+pub fn vgc_array_buf_note(raw voidptr) {
+	if vgc_young_mode == 0 || raw == unsafe { nil } {
+		return
+	}
+	span := vgc_find_span(raw)
+	if span == unsafe { nil } || !span.in_use || span.noscan || span.nelems != 1
+		|| span.base != usize(raw) {
+		return
+	}
+	unsafe {
+		(&VGC_Span(span)).arr_buf = true
+	}
+}
+
+// vgc_young_bufs_skipped_count: the flagged buffers the age notes left out so
+// far (https://github.com/cx-home/v/issues/121 S1's test).
+pub fn vgc_young_bufs_skipped_count() u64 {
+	return vgc_young_bufs_skipped
 }
 
 // vgc_minor_last_scan reports what the last minor cycle scanned outside the
@@ -5187,6 +5243,11 @@ pub fn vgc_init() {
 		yrc_env := C.getenv(c'VGC_YOUNG_RUN_CAP')
 		if yrc_env != unsafe { nil } {
 			vgc_young_run_cap = C.atoll(yrc_env) != 0
+		}
+		// https://github.com/cx-home/v/issues/121 S1: 1 = an array's grown buffer is noted too
+		ynb_env := C.getenv(c'VGC_YOUNG_NOTE_BUFS')
+		if ynb_env != unsafe { nil } {
+			vgc_young_note_bufs = C.atoll(ynb_env) != 0
 		}
 		// https://github.com/cx-home/v/issues/121 S1: 0 = a minor's card walk by page
 		moc_env := C.getenv(c'VGC_MINOR_OBJ_CARDS')
@@ -9569,6 +9630,7 @@ fn vgc_nursery_alloc(npages u32) &VGC_Span {
 // Initialize a span for a specific size class
 fn vgc_span_init(mut span VGC_Span, class_idx u8, noscan bool) {
 	span.pborn = false
+	span.arr_buf = false
 	size := C.vgc_get_class_size(int(class_idx))
 	npages := C.vgc_get_class_npages(int(class_idx))
 	nobjs := C.vgc_get_class_nobjs(int(class_idx))
@@ -11162,6 +11224,7 @@ fn vgc_alloc_large(n usize, noscan bool, zero_fill bool) voidptr {
 		span.class_idx = 0
 		span.noscan = noscan
 		span.is_tiny = false // large spans are never tiny-packed (reset in case of a recycled span)
+		span.arr_buf = false // https://github.com/cx-home/v/issues/121 S1
 		span.dirty = 0 // concurrent mark: recycled large span starts clean
 		vgc_perm_unsettle(span) // https://github.com/cx-home/v/issues/124
 		span.perm = 0 // cx-home/v#15

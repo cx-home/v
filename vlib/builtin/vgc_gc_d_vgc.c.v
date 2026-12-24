@@ -3552,7 +3552,7 @@ fn vgc_perm_exclude_stack_refs() u64 {
 @[inline]
 fn vgc_stack_ref_one(a usize, young bool) u64 {
 	if young {
-		return vgc_young_age_note_one(a)
+		return vgc_young_age_note_one(a, true)
 	}
 	return vgc_perm_stack_word(a)
 }
@@ -3571,7 +3571,9 @@ __global vgc_young_age_noted = u64(0)
 
 // vgc_young_age_note_one notes the base of the object a names, if a is a word
 // into an old (allocated and marked) object of a scanned span.
-fn vgc_young_age_note_one(a usize) u64 {
+// stack: a is a word of the stack walk — an array's grown buffer is left out
+// (the doc at vgc_young_note_bufs); false for a thread's birth in flight (Y6).
+fn vgc_young_age_note_one(a usize, stack bool) u64 {
 	if a < vgc_arena_lo || a >= vgc_arena_hi {
 		return 0
 	}
@@ -3587,6 +3589,10 @@ fn vgc_young_age_note_one(a usize) u64 {
 	b := idx >> 3
 	m := u8(1) << (idx & 7)
 	if unsafe { span.alloc_bits[b] & span.mark_bits[b] & m } == 0 {
+		return 0
+	}
+	if stack && span.arr_buf && !vgc_young_note_bufs {
+		vgc_young_bufs_skipped++
 		return 0
 	}
 	base := span.base + usize(idx) * usize(span.elem_size)
@@ -3714,7 +3720,7 @@ fn vgc_young_age_note() {
 		if !c.registered || c.finished || c.young_born_last == 0 {
 			continue
 		}
-		inflight += vgc_young_age_note_one(~c.young_born_last)
+		inflight += vgc_young_age_note_one(~c.young_born_last, false)
 	}
 	vgc_young_age_noted += inflight
 	if vgc_gctrace >= 2 {

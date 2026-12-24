@@ -32,3 +32,10 @@ fn vgc_wb_epoch_read() usize {
 @[markused]
 fn vgc_wb_store_after(obj voidptr, e usize) {
 }
+
+// vgc_array_buf_note is array.v's call for a buffer it allocated to grow an
+// array (https://github.com/cx-home/v/issues/121 S1; the doc in
+// vgc_d_vgc.c.v): a no-op here.
+@[markused]
+fn vgc_array_buf_note(raw voidptr) {
+}

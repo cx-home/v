@@ -1,7 +1,7 @@
 // vgc_young_minor_cost_test.v — https://github.com/cx-home/v/issues/121 S1:
 // a minor cycle's mark follows the stored-into cards. young/minor_cost.v
 // holds an old 800 KB pointer array in main's frame for the whole run and
-// stores one young leaf a round into one old object; the bytes of old objects
+// (grown by pushes) and stores one young leaf a round into one old object; the bytes of old objects
 // a round's minor scans outside the roots (the card walk's and the age scan's,
 // vgc_minor_last_scan) stay under 64 KB — about 0.3 M instructions at the 4.7
 // a byte strq.cx 3,200 children read — whether the store went into a 16-byte
@@ -20,25 +20,44 @@ fn num(out string, key string) u64 {
 	return out.all_after(' ${key}=').all_before(' ').trim_space().u64()
 }
 
-fn test_a_minors_scan_follows_what_was_stored_into() {
+fn build() string {
 	src := os.join_path(@DIR, 'young', 'minor_cost.v')
 	exe := os.join_path(os.vtmp_dir(), 'vgc_young_minor_cost_${os.getpid()}')
+	if os.exists(exe) {
+		return exe
+	}
 	r :=
 		os.execute('${os.quoted_path(@VEXE)} -gc e -cc cc -o ${os.quoted_path(exe)} ${os.quoted_path(src)}')
 	assert r.exit_code == 0, r.output
-	defer {
-		os.rm(exe) or {}
+	return exe
+}
+
+fn arm(name string) {
+	exe := build()
+	for cm in ['0', '1'] {
+		env := 'ARM=${name} VGC_YOUNG=1 VGC_CM=${cm}'
+		o := os.execute('${env} ${os.quoted_path(exe)}')
+		assert o.exit_code == 0, '${env}: rc=${o.exit_code} ${o.output}'
+		println(o.output.trim_space())
+		assert o.output.contains(' bad=0'), '${env}: ${o.output}'
+		assert num(o.output, 'minors') >= 12, '${env}: too few rounds ran a minor: ${o.output}'
+		assert num(o.output, 'scan_max') <= scan_bar, '${env}: a minor scanned ${num(o.output,
+			'scan_max')} bytes of old objects (bar ${scan_bar}): ${o.output}'
 	}
-	for arm in ['small', 'big'] {
-		for cm in ['0', '1'] {
-			env := 'ARM=${arm} VGC_YOUNG=1 VGC_CM=${cm}'
-			o := os.execute('${env} ${os.quoted_path(exe)}')
-			assert o.exit_code == 0, '${env}: rc=${o.exit_code} ${o.output}'
-			println(o.output.trim_space())
-			assert o.output.contains(' bad=0'), '${env}: ${o.output}'
-			assert num(o.output, 'minors') >= 12, '${env}: too few rounds ran a minor: ${o.output}'
-			assert num(o.output, 'scan_max') <= scan_bar, '${env}: a minor scanned ${num(o.output,
-				'scan_max')} bytes of old objects (bar ${scan_bar}): ${o.output}'
-		}
-	}
+}
+
+// the array is named by the frame and not stored into: the age note leaves a
+// grown buffer out (vgc_young_note_bufs)
+fn test_a_minor_does_not_scan_an_old_array_the_frame_only_names() {
+	arm('small')
+}
+
+// the store goes into one slot of the array: the card walk reads the stored-
+// into granule, not the whole buffer
+fn test_a_minor_scans_the_stored_into_part_of_an_old_array() {
+	arm('big')
+}
+
+fn testsuite_end() {
+	os.rm(os.join_path(os.vtmp_dir(), 'vgc_young_minor_cost_${os.getpid()}')) or {}
 }

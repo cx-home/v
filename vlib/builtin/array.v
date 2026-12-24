@@ -179,6 +179,10 @@ fn (mut a array) clone_shallow_to_cap(new_cap int) {
 	$if vgc_concurrent ? {
 		if !use_noscan_data {
 			vgc_wb_store_into(new_data) // concurrent-mark barrier: as ensure_cap's (cx-home/v#145)
+			if total_size >= 16384 {
+				// https://github.com/cx-home/v/issues/121 S1: as ensure_cap's
+				vgc_array_buf_note(unsafe { &u8(new_data) - array_data_header_size() })
+			}
 		}
 	}
 	if a.data != unsafe { nil } && copy_size > 0 {
@@ -480,6 +484,11 @@ pub fn (mut a array) ensure_cap(required int) {
 			// vgc_perm_exclude_stack_refs keeps a stack-named object out of a promotion;
 			// the pointers copied were reachable from the old buffer at any stop between.
 			vgc_wb_store_into(new_data) // concurrent-mark barrier: existing elements copied into the grown buffer
+			if new_size >= 16384 {
+				// https://github.com/cx-home/v/issues/121 S1: a grown buffer takes no
+				// store without a gate but the copy below (vgc_young_note_bufs)
+				vgc_array_buf_note(unsafe { &u8(new_data) - array_data_header_size() })
+			}
 		}
 	}
 	used := u64(a.len) * u64(a.element_size)

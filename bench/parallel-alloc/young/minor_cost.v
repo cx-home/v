@@ -1,7 +1,8 @@
 // minor_cost.v — https://github.com/cx-home/v/issues/121 S1: what a minor
 // cycle scans outside the roots follows what was stored into. main's frame
-// holds an old array of TABLE pointers (800 KB at the default) for the whole
-// run, as an interpreter's frame holds the document it walks. Each round
+// holds an old array of TABLE pointers (grown by pushes; 800 KB of them at
+// the default, in a 1 MB buffer) for the whole run, as an interpreter's frame
+// holds the document it walks. Each round
 // stores one young leaf into ONE old object, drives one minor cycle with
 // garbage, and reads what that minor scanned (vgc_minor_last_scan: the card
 // walk's old objects and the age scan's, in bytes).
@@ -68,7 +69,12 @@ fn main() {
 	rounds := os.getenv_opt('ROUNDS') or { '24' }.int()
 	n := os.getenv_opt('TABLE') or { '100000' }.int()
 	big := os.getenv('ARM') == 'big'
-	mut table := []&Leaf{len: n, init: leaf(u64(index))}
+	// the table grows by pushes, as a document does while it is read in: its
+	// buffer is one array.v allocated to grow it (vgc_array_buf_note)
+	mut table := []&Leaf{}
+	for i in 0 .. n {
+		table << leaf(u64(i))
+	}
 	mut holders := []&Holder{len: rounds, init: &Holder{}}
 	// the full cycle that makes the table, its leaves and the holders old
 	gc_collect()
@@ -118,5 +124,5 @@ fn main() {
 		}
 	}
 	arm := if big { 'big' } else { 'small' }
-	println('minor_cost ${arm}: rounds=${rounds} table_bytes=${u64(n) * 8} junk=${junk} minors=${minors} card_max=${card_max} age_max=${age_max} scan_max=${scan_max} bad=${bad}')
+	println('minor_cost ${arm}: rounds=${rounds} table_bytes=${u64(n) * 8} junk=${junk} minors=${minors} card_max=${card_max} age_max=${age_max} scan_max=${scan_max} bufs_skipped=${vgc_young_bufs_skipped_count()} bad=${bad}')
 }
