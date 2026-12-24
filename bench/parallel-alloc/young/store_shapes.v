@@ -114,7 +114,11 @@ fn s_paren_deref(mut n Nd, id u64) {
 
 @[noinline]
 fn s_if(mut n Nd, id u64) {
-	(if id > 1 { n.c } else { n.cs[0] }).leaf = leaf(id)
+	(if id > 1 {
+		n.c
+	} else {
+		n.cs[0]
+	}).leaf = leaf(id)
 }
 
 @[noinline]
