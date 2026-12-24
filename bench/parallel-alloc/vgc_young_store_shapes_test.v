@@ -76,3 +76,19 @@ fn test_no_cycle_misses_an_object_stored_through_such_a_base() {
 		}
 	}
 }
+
+// the holders are permanent: on V main 38b3c07766 the same shapes lose their
+// objects under VGC_YOUNG=0 too
+fn test_objects_stored_through_such_a_base_into_a_permanent_holder_survive() {
+	exe := build('')
+	defer {
+		os.rm(exe) or {}
+	}
+	for shape in shapes {
+		for env in ['PERM=1 VGC_YOUNG=0', 'PERM=1 VGC_YOUNG=1'] {
+			r := os.execute('${env} SHAPE=${shape} ${os.quoted_path(exe)}')
+			assert r.exit_code == 0, '${env} SHAPE=${shape}: ${r.output}'
+			assert r.output.contains(' bad=0'), r.output
+		}
+	}
+}
