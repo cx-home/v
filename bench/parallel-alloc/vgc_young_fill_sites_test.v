@@ -11,7 +11,7 @@ module main
 
 import os
 
-const sites = ['adefault', 'mdefault', 'repeat', 'keys', 'mclone', 'conv', 'irepeat']
+const sites = ['adefault', 'mdefault', 'repeat', 'keys', 'mclone', 'conv', 'irepeat', 'sdefault']
 
 fn exe_path() string {
 	return os.join_path(os.vtmp_dir(), 'vgc_young_fill_sites_${os.getpid()}')

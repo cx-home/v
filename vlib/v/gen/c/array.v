@@ -838,6 +838,21 @@ fn (mut g Gen) array_init_with_fields(node ast.ArrayInit, elem_type Type, is_amp
 		line := g.go_before_last_stmt().trim_space()
 		g.empty_line = true
 
+		// https://github.com/cx-home/v/issues/121 S1c: the element expression can
+		// allocate (a struct's field defaults, an init expression), so a minor can
+		// run inside this fill and mark the temporary; an element stored after that
+		// is young and named by an old object. A temporary of 2 KB or more is left
+		// out of the age scan, so the store sets its card when a stop ran since
+		// the count read before the temporary was allocated (vgc_fill_cards acts on
+		// a marked object of that size only).
+		wb_fill := if 'vgc_concurrent' in g.pref.compile_defines && g.contains_ptr(elem_type.typ) {
+			g.new_tmp_var()
+		} else {
+			''
+		}
+		if wb_fill != '' {
+			g.writeln('size_t ${wb_fill} = vgc_wb_epoch_now();')
+		}
 		g.write('${elem_styp}* ${tmp} = (${elem_styp}*) builtin___v_malloc((')
 		g.expr(node.len_expr)
 		g.writeln(') * sizeof(${elem_styp}));')
@@ -861,7 +876,11 @@ fn (mut g Gen) array_init_with_fields(node ast.ArrayInit, elem_type Type, is_amp
 				g.write(g.type_default(elem_type.typ))
 			}
 		}
-		g.writeln2(';', '}')
+		g.writeln(';')
+		if wb_fill != '' {
+			g.writeln('\tif (vgc_wb_epoch_moved(${wb_fill})) { vgc_fill_cards((voidptr)&${tmp}[${ind}], sizeof(${elem_styp})); }')
+		}
+		g.writeln('}')
 		g.write2(line, ' (voidptr)${tmp})')
 	} else if node.has_init {
 		g.write('&(${elem_styp}[]){')

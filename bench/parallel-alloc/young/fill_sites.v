@@ -9,6 +9,7 @@
 // SITE: adefault ([][]u64{len: n, init: a}), mdefault ([]map{len: n, init: m}), repeat
 // ([[..]].repeat(n)), keys (map.keys(), string keys), mclone (map.clone(), string keys),
 // conv ([]Iface from []T through an array conversion), irepeat ([]Iface.repeat(n)),
+// sdefault ([]Rec{len: n}, Rec's field defaults allocate: cgen fills a malloc'd temp in a loop),
 // small (the array default on buffers under 2 KB: the age list's part, no card).
 // VGC_FILL_CARDS=0: no card after a fill (the red arm). VGC_AGE_SCAN_LARGE=1: the age scan
 // reads large objects whole again.
@@ -73,6 +74,37 @@ fn churn(more u64) int {
 		}
 	}
 	return t
+}
+
+// a field default that allocates: the kept array, and junk so that minors run inside the fill
+@[noinline]
+fn recdef() []u64 {
+	mut t := 0
+	for k in 0 .. 6 {
+		j := mk(0xdead0000 + u64(k))
+		t += j.len
+	}
+	return [u64(11), 22, 33, u64(44 + t - t)]
+}
+
+struct Rec {
+mut:
+	a []u64 = recdef()
+	m map[string]int
+	k u64
+}
+
+@[noinline]
+fn site_sdefault(n int) int {
+	a := []Rec{len: n}
+	churn(2)
+	mut bad := 0
+	for k in 0 .. n {
+		if a[k].a.len != 4 || a[k].a[0] != 11 || a[k].a[3] != 44 || a[k].m.len != 0 {
+			bad++
+		}
+	}
+	return bad
 }
 
 @[noinline]
@@ -255,6 +287,7 @@ fn main() {
 		'mclone' { site_mclone(n) }
 		'conv' { site_conv(n) }
 		'irepeat' { site_irepeat(n) }
+		'sdefault' { site_sdefault(n / 4) }
 		'small' { site_small(n / 2) }
 		else { -1 }
 	}
