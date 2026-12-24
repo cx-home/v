@@ -84,16 +84,33 @@ fn with(f fn (mut redis.DB) !) ![]string {
 // shown is a reply as text, an error reply as `!` and its words.
 fn shown(v redis.RedisValue) string {
 	return match v {
-		redis.RedisBlobError { '!' + v.data.bytestr() }
-		[]u8 { v.bytestr() }
-		string { v }
-		i64 { v.str() }
-		[]redis.RedisValue { '[' + v.map(shown(it)).join(', ') + ']' }
-		redis.RedisSet { '~[' + v.elements.map(shown(it)).join(', ') + ']' }
-		redis.RedisPush { '>[' + v.elements.map(shown(it)).join(', ') + ']' }
-		map[string]redis.RedisValue { '{' + v.keys().map(it + ': ' +
-				shown(v[it] or { '' })).join(', ') + '}' }
-		else { v.type_name() }
+		redis.RedisBlobError {
+			'!' + v.data.bytestr()
+		}
+		[]u8 {
+			v.bytestr()
+		}
+		string {
+			v
+		}
+		i64 {
+			v.str()
+		}
+		[]redis.RedisValue {
+			'[' + v.map(shown(it)).join(', ') + ']'
+		}
+		redis.RedisSet {
+			'~[' + v.elements.map(shown(it)).join(', ') + ']'
+		}
+		redis.RedisPush {
+			'>[' + v.elements.map(shown(it)).join(', ') + ']'
+		}
+		map[string]redis.RedisValue {
+			'{' + v.keys().map(it + ': ' + shown(v[it] or { '' })).join(', ') + '}'
+		}
+		else {
+			v.type_name()
+		}
 	}
 }
 
