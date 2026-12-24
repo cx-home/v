@@ -385,7 +385,6 @@ fn vgc_gc_start() {
 	}
 	vgc_young_new_regs_n = 0
 	vgc_young_new_regs_over = false
-	vgc_young_keep_ready = false
 	vgc_ph[1] = C.vgc_now_ns()
 	vgc_phi[1] = vgc_instr_now()
 	vgc_watch_snapshot(0) // STAGE 0: post-clear (expect found+in_use+alloc, mark=0)
@@ -504,12 +503,6 @@ fn vgc_gc_start() {
 			if vgc_young_age_n != 0 || C.vgc_atomic_load_u64(&vgc_young_born_n) != 0 {
 				vgc_young_age_scan() // cx-home/v#114 (Y2 list, Y5 births)
 			}
-			// https://github.com/cx-home/v/issues/121 S1b: the set this minor's
-			// end may note, made now — the roots are read, the two lists are
-			// still whole, and -d vgc_cm_verify's re-trace reads the roots again
-			// with the marks cleared (every named object would read young)
-			vgc_young_keep_ready = vgc_young_keep_build()
-			vgc_young_new_on = false
 			vgc_phi[15] = vgc_instr_now()
 		}
 	}
@@ -3728,7 +3721,6 @@ __global vgc_young_keep = &usize(unsafe { nil })
 __global vgc_young_keep_cap = u64(0)
 __global vgc_young_keep_n = u64(0)
 __global vgc_young_keep_on = false
-__global vgc_young_keep_ready = false
 __global vgc_young_cut_last = u64(0)
 __global vgc_young_cut_total = u64(0)
 
@@ -3765,8 +3757,8 @@ fn vgc_young_new_probe(a usize) {
 	vgc_young_new_regs_n++
 }
 
-// vgc_young_keep_build (STW, a minor's mark, after its root scan and its age
-// scan, the two lists still whole): the sorted set of the objects a minor's note may keep — the list the minor
+// vgc_young_keep_build (STW, a cycle's end, before the lists are emptied):
+// the sorted set of the objects a minor's note may keep — the list the minor
 // read, the births it read, the objects its root scan found young. False (the
 // note keeps every named object) at a full cycle's end and whenever one of the
 // three is not whole.
@@ -3886,9 +3878,8 @@ pub fn vgc_young_age_cut_count() u64 {
 // the regime off (VGC_YOUNG=0, the default) vgc_young_on is 0 and nothing
 // is noted.
 fn vgc_young_age_note() {
-	// https://github.com/cx-home/v/issues/121 S1b: the set a minor's mark made
-	vgc_young_keep_on = vgc_young_keep_ready && vgc_minor_this_cycle
-	vgc_young_keep_ready = false
+	// https://github.com/cx-home/v/issues/121 S1b: before the two lists are emptied
+	vgc_young_keep_on = vgc_young_keep_build()
 	vgc_young_cut_last = 0
 	vgc_young_age_n = 0
 	// Y5: the births before this stop were traced by this cycle
