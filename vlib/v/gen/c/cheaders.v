@@ -1243,3 +1243,96 @@ static inline uint64_t wy2u0k(uint64_t r, uint64_t k){ _wymum(&r,&k); return k; 
 #endif
 #define _IN_MAP(val, m) builtin__map_exists(m, val)
 '
+
+// c_stable_sort_vgc is v_stable_sort for elements that hold pointers under the concurrent vgc
+// (https://github.com/cx-home/v/issues/145). A merge keeps some elements only in the scratch
+// block, so that block comes from the caller, allocated where the collector scans (the C
+// library's is not scanned). The barrier is one gate and one check a pass, none an element: a
+// pass never writes the buffer it reads, so a stop or a mark during the pass finds every element
+// there, complete. The next pass overwrites that buffer; before it does, the check sets the card
+// of the finished one again when a stop during the pass took it. Written after vgc_wb_gate and
+// the epoch reads (cgen).
+const c_stable_sort_vgc = 'static void v_stable_sort_vgc(void *base, size_t items, size_t item_size, qsort_callback_func cb, void *scratch) {
+	if (items < 2 || item_size == 0) {
+		return;
+	}
+	const size_t bytes = items * item_size;
+	char *base_bytes = (char*)base;
+	char *tmp = (char*)scratch;
+	size_t wb_e = vgc_wb_epoch_now();
+	char *src = base_bytes;
+	char *dst = tmp;
+	for (size_t width = 1; width < items;) {
+		vgc_wb_gate(dst);
+		for (size_t left = 0; left < items;) {
+			size_t mid = left;
+			mid += width;
+			if (mid > items) {
+				mid = items;
+			}
+			size_t right = mid;
+			right += width;
+			if (right > items || right < mid) {
+				right = items;
+			}
+			size_t i = left;
+			size_t j = mid;
+			size_t k = left;
+			while (i < mid && j < right) {
+				char *leftp = src;
+				leftp += i * item_size;
+				char *rightp = src;
+				rightp += j * item_size;
+				char *dstp = dst;
+				dstp += k * item_size;
+				if (cb(leftp, rightp) <= 0) {
+					memcpy(dstp, leftp, item_size);
+					i++;
+				} else {
+					memcpy(dstp, rightp, item_size);
+					j++;
+				}
+				k++;
+			}
+			while (i < mid) {
+				char *dstp = dst;
+				dstp += k * item_size;
+				char *srcp = src;
+				srcp += i * item_size;
+				memcpy(dstp, srcp, item_size);
+				i++;
+				k++;
+			}
+			while (j < right) {
+				char *dstp = dst;
+				dstp += k * item_size;
+				char *srcp = src;
+				srcp += j * item_size;
+				memcpy(dstp, srcp, item_size);
+				j++;
+				k++;
+			}
+			left = right;
+		}
+		if (vgc_wb_epoch_moved(wb_e)) {
+			wb_e = vgc_wb_epoch_now();
+			vgc_wb_gate_again(dst);
+		}
+		char *next_src = dst;
+		dst = src;
+		src = next_src;
+		if (width > items / 2) {
+			width = items;
+		} else {
+			width *= 2;
+		}
+	}
+	if (src != base_bytes) {
+		vgc_wb_gate(base_bytes);
+		memcpy(base_bytes, src, bytes);
+		if (vgc_wb_epoch_moved(wb_e)) {
+			vgc_wb_gate_again(base_bytes);
+		}
+	}
+}
+'

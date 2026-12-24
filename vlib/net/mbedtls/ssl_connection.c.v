@@ -168,6 +168,16 @@ pub mut:
 	kept_session &SSLSession = unsafe { nil }
 	session_hook voidptr
 	was_resumed  bool
+	// the BIO of a connection with config.renegotiation (mbedtls_helpers.h):
+	// holds every receive to the running read's deadline
+	client_bio ClientBio
+}
+
+// ClientBio is mbedtls_helpers.h's v_mbedtls_client_bio, field for field.
+struct ClientBio {
+mut:
+	net         voidptr
+	deadline_ms u64
 }
 
 // SSLIdentityGen is one rotated server-identity generation (rotate_certs).
@@ -680,6 +690,15 @@ pub:
 	keep_session  bool
 	resume        &SSLSession      = unsafe { nil }
 	session_store &SSLSessionStore = unsafe { nil }
+	// renegotiation: a client accepts a TLS 1.2 renegotiation the server starts
+	// (a HelloRequest; web servers ask for a client certificate this way). Only
+	// with a server that supports secure renegotiation (RFC 5746) and presents
+	// the certificate of the first handshake again. Off by default: the
+	// renegotiation runs inside a read and WRITES, so set it only on a
+	// connection that one thread reads and writes. Off, or refused, the server
+	// gets a no_renegotiation alert and renegotiation_refused() reports it.
+	// TLS 1.3 has no renegotiation. No effect in the server role.
+	renegotiation bool
 }
 
 fn ssl_read_timeout_ms(timeout time.Duration) u32 {
@@ -1024,11 +1043,46 @@ fn (mut s SSLConn) init() ! {
 
 	s.session_conf_init()!
 
+	if s.config.renegotiation && !s.config.is_server {
+		C.mbedtls_ssl_conf_renegotiation(&s.conf, C.MBEDTLS_SSL_RENEGOTIATION_ENABLED)
+	}
+
 	ret = C.mbedtls_ssl_setup(&s.ssl, &s.conf)
 	if ret != 0 {
 		return error_with_code('net.mbedtls SSLConn.init, mbedtls_ssl_setup failed to setup SSL connection ret: ${ret}',
 			ret)
 	}
+}
+
+// set_client_bio points mbedtls at the connection's socket (connect / dial).
+fn (mut s SSLConn) set_client_bio() {
+	if s.config.renegotiation {
+		C.v_mbedtls_client_bio_set(&s.ssl, &s.server_fd, &s.client_bio)
+		return
+	}
+	C.mbedtls_ssl_set_bio(&s.ssl, &s.server_fd, C.mbedtls_net_send, C.mbedtls_net_recv,
+		C.v_mbedtls_net_recv_timeout)
+}
+
+// arm_client_bio starts the read timeout for one read or write: every receive
+// mbedtls makes inside it is held to that one deadline.
+fn (mut s SSLConn) arm_client_bio() {
+	if s.config.renegotiation {
+		C.v_mbedtls_client_bio_deadline(&s.client_bio, ssl_read_timeout_ms(s.duration))
+	}
+}
+
+// renegotiation_refused reports that the last thing the server sent is a
+// request to renegotiate TLS 1.2 which this client refused, with nothing after
+// it: read when a read ends with no data, it tells why.
+pub fn (s &SSLConn) renegotiation_refused() bool {
+	return s.opened && C.v_mbedtls_ssl_hello_request_last(&s.ssl) == 1
+}
+
+// in_renegotiation reports that a renegotiation has begun and not ended: after
+// a failed read, that the read failed in it.
+pub fn (s &SSLConn) in_renegotiation() bool {
+	return s.opened && C.v_mbedtls_ssl_in_renegotiation(&s.ssl) == 1
 }
 
 // connect sets up an ssl connection on an existing TCP connection
@@ -1048,8 +1102,7 @@ pub fn (mut s SSLConn) connect(mut tcp_conn net.TcpConn, hostname string) ! {
 	}
 	s.session_offer()!
 	s.server_fd.fd = s.handle
-	C.mbedtls_ssl_set_bio(&s.ssl, &s.server_fd, C.mbedtls_net_send, C.mbedtls_net_recv,
-		C.v_mbedtls_net_recv_timeout)
+	s.set_client_bio()
 	ret = C.mbedtls_ssl_handshake(&s.ssl)
 	// WANT_READ/WANT_WRITE are not errors -- mbedtls's own docs require every
 	// caller to retry the handshake call on them. On this blocking BIO each
@@ -1105,8 +1158,7 @@ pub fn (mut s SSLConn) dial(hostname string, port int) ! {
 	if ret != 0 {
 		return error_with_code('net.mbedtls SSLConn.dial, failed to connect to host', ret)
 	}
-	C.mbedtls_ssl_set_bio(&s.ssl, &s.server_fd, C.mbedtls_net_send, C.mbedtls_net_recv,
-		C.v_mbedtls_net_recv_timeout)
+	s.set_client_bio()
 	s.handle = s.server_fd.fd
 	ret = C.mbedtls_ssl_handshake(&s.ssl)
 	// See the identical retry loop in SSLConn.connect() above for why
@@ -1144,6 +1196,7 @@ pub fn (mut s SSLConn) socket_read_into_ptr(buf_ptr &u8, len int) !int {
 	}
 
 	deadline := ssl_timeout_deadline(s.duration)
+	s.arm_client_bio()
 	// s.wait_for_read(deadline - time.now())!
 	for {
 		res = C.mbedtls_ssl_read(&s.ssl, buf_ptr, len)
@@ -1225,6 +1278,7 @@ pub fn (mut s SSLConn) write_ptr(bytes &u8, len int) !int {
 
 	s.last_write_sent = 0
 	deadline := ssl_timeout_deadline(s.duration)
+	s.arm_client_bio()
 	unsafe {
 		mut ptr_base := bytes
 		for total_sent < len {

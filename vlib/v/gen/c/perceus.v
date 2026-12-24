@@ -101,6 +101,33 @@ fn (c &PcsCfg) pcs_is_heap_owning(typ ast.Type) bool {
 	return false
 }
 
+// pcs_carries_heap reports whether a value of `typ` can hold a pointer to storage
+// that another value also reads: a string, an array, a pointer, or a struct or fixed
+// array with one inside. It answers an ALIASING question, where pcs_is_heap_owning
+// answers a drop question: a struct of strings has no free() of its own, yet a copy of
+// it shares every one of its strings (https://github.com/cx-home/v/issues/147).
+// Only the kinds listed here are free of pointers; any other kind counts as carrying.
+fn (c &PcsCfg) pcs_carries_heap(typ ast.Type) bool {
+	if c.table == unsafe { nil } || typ == 0 {
+		return true
+	}
+	if typ.is_ptr() || typ.has_flag(.option) || typ.has_flag(.result) {
+		return true
+	}
+	sym := c.table.final_sym(typ)
+	if sym.kind in [.i8, .i16, .i32, .int, .i64, .isize, .u8, .u16, .u32, .u64, .usize, .f32, .f64,
+		.int_literal, .float_literal, .char, .rune, .bool, .enum] {
+		return false
+	}
+	if sym.info is ast.ArrayFixed {
+		return c.pcs_carries_heap(sym.info.elem_type)
+	}
+	if sym.kind == .struct && sym.info is ast.Struct {
+		return sym.info.fields.any(c.pcs_carries_heap(it.typ))
+	}
+	return true
+}
+
 // pcs_rhs_is_fresh_string reports whether `rhs` (bound to a `string`-typed
 // target) provably yields a NEWLY allocated string buffer that shares storage
 // with none of the variables it reads. In V, string concatenation (`+`) and
@@ -250,13 +277,15 @@ fn (c &PcsCfg) pcs_deep_drop_set() map[string]bool {
 }
 
 // pcs_is_fresh_array_call reports whether a call is a fresh-array-producing builtin
-// (`map`/`filter`) whose result shares NO heap storage with its receiver — so the
-// receiver neither escapes into the callee nor is aliased by the result, and stays
-// uniquely owned (droppable at the call). This holds ONLY for PRIMITIVE element
-// types: `[]int.map(it*2)` yields a brand-new buffer of scalar copies, but
-// `[]string.filter(...)` copies string *headers* that share the receiver's element
-// buffers, so freeing the receiver would corrupt the result. The element-non-heap
-// guard is exactly that distinction. (P2 reuse precondition.)
+// (`map`/`filter`) whose result shares NO heap storage with anything — so the receiver
+// neither escapes into the callee nor is aliased by the result and stays uniquely owned
+// (droppable at the call), and the result is uniquely owned too. This holds ONLY when
+// neither the receiver's elements nor the result's can hold a pointer:
+// `[]int.map(it*2)` yields a brand-new buffer of scalar copies, but
+// `[]string.filter(...)`, `[]Act.filter(...)` and `[]Act.map(it.name)` copy string
+// *headers* that share the receiver's buffers, and `[]int.map(names[it])` copies those
+// of a list its body reads — so freeing one side would corrupt the other
+// (https://github.com/cx-home/v/issues/147). (P2 reuse precondition.)
 fn (c &PcsCfg) pcs_is_fresh_array_call(e ast.CallExpr) bool {
 	if e.kind != .map && e.kind != .filter {
 		return false
@@ -269,7 +298,15 @@ fn (c &PcsCfg) pcs_is_fresh_array_call(e ast.CallExpr) bool {
 		return false
 	}
 	if sym.info is ast.Array {
-		return !c.pcs_is_heap_owning(sym.info.elem_type)
+		if c.pcs_carries_heap(sym.info.elem_type) {
+			return false
+		}
+		// `filter` hands back the receiver's own element type
+		if e.kind == .filter {
+			return true
+		}
+		res := c.table.final_sym(e.return_type)
+		return res.info is ast.Array && !c.pcs_carries_heap(res.info.elem_type)
 	}
 	return false
 }
@@ -684,6 +721,22 @@ fn (mut c PcsCfg) pcs_emit(b int, pos int, def []string, use []string) {
 	}
 }
 
+// pcs_alias_sources returns the identifiers whose storage the value of `e` may share.
+// For a read `m[k] or { d }` that is the container and the `or` value, never the index
+// or key: it only locates the element (an overloaded `[]` is a call and may return it).
+fn pcs_alias_sources(e ast.Expr) []string {
+	mut ids := []string{}
+	if e is ast.IndexExpr && !e.is_index_operator {
+		pcs_collect(e.left, mut ids)
+		for s in e.or_expr.stmts {
+			pcs_collect_stmt(s, mut ids)
+		}
+	} else {
+		pcs_collect(e, mut ids)
+	}
+	return ids
+}
+
 fn (mut c PcsCfg) pcs_mark_shared(name string) {
 	pcs_uniq_push(mut c.shared_vars, name)
 }
@@ -845,6 +898,12 @@ fn (mut c PcsCfg) pcs_scan_share(e ast.Expr) {
 			c.pcs_scan_share(e.expr)
 		}
 		ast.IfGuardExpr {
+			// `if a := src[i] {` binds a copy that may outlive `src`'s last read
+			if c.pcs_carries_heap(e.expr_type.clear_option_and_result()) {
+				for id in pcs_alias_sources(e.expr) {
+					c.pcs_mark_shared(id)
+				}
+			}
 			c.pcs_scan_share(e.expr)
 		}
 		ast.IsRefType {
@@ -1058,6 +1117,20 @@ fn (mut c PcsCfg) pcs_scan_share_stmt(st ast.Stmt) {
 			for i, l in st.left {
 				if l is ast.Ident && i < st.left_types.len && c.pcs_is_heap_owning(st.left_types[i]) {
 					pcs_uniq_push(mut lhs_heap, l.name)
+				}
+			}
+			// `a := src[1]`: a struct copied out of a list is no drop candidate itself,
+			// but it shares its strings with the list, which must not be dropped at its
+			// own last use while `a` lives (https://github.com/cx-home/v/issues/147).
+			for i, l in st.left {
+				if l is ast.Ident && l.name != '_' && l.name !in lhs_heap
+					&& (i >= st.left_types.len || c.pcs_carries_heap(st.left_types[i])) {
+					for r in st.right {
+						for n in pcs_alias_sources(r) {
+							c.pcs_mark_shared(n)
+						}
+					}
+					break
 				}
 			}
 			// Exempt provably buffer-FRESH single assignments: a string built by
@@ -2041,7 +2114,8 @@ fn (env &PcsEscapeEnv) pcs_fn_param_escape(fnd ast.FnDecl) []bool {
 		escapes:   env.fns
 	}
 	for p in fnd.params {
-		if c.pcs_is_heap_owning(p.typ) {
+		// a struct parameter counts too: `s := a.hash; kept << s` retains its string
+		if c.pcs_carries_heap(p.typ) {
 			pcs_uniq_push(mut c.heap_vars, p.name)
 		}
 	}
