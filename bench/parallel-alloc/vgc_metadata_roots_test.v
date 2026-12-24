@@ -13,6 +13,11 @@
 //     held only by an interior pointer, it must survive.
 //   - vgc_arena_lo, the lowest arena's base. In a program whose first object
 //     is allocated in main, that object sits at vgc_arena_lo.
+//   - a cache slot's stack words. A thread's stack ends where the next
+//     mapping begins, and on Linux that mapping is the lowest arena: the slot
+//     of a thread that had exited kept stack_base = vgc_arena_lo and rooted
+//     the arena's first object (https://github.com/cx-home/v/issues/148, the
+//     region-end case below red in 30 of 80 runs on Linux arm64).
 //
 // No cx program can reach the allocator; the cx-gap note is in
 // cx-private's batch I-1 RESULTS.md.
@@ -198,4 +203,41 @@ fn test_the_collectors_own_clock_words_do_not_root_what_they_alias() {
 	retained := u64(gc_heap_usage().total_bytes)
 	println('vgc_metadata_roots: clock words hold a dropped buffer address, base=${base} retained=${retained}')
 	assert retained < base + retained_bound, '${retained - base} bytes stay marked: a collector clock word holding an arena address roots the dropped buffer'
+}
+
+// A cache slot's stack words are bounds and a thread id, not references
+// (https://github.com/cx-home/v/issues/148). The case plants the address of a
+// dropped 40 MB buffer in every one of them, in a slot no thread is registered
+// in (the slot of a thread that has exited; vgc_slot_word_plant in module
+// builtin, as no program can reach a slot), and collects twice.
+@[noinline]
+fn slot_plant(key u64) int {
+	return vgc_slot_word_plant(usize(key ^ own_mask))
+}
+
+fn test_a_free_slots_stack_words_do_not_root_what_they_alias() {
+	th := spawn fn () int {
+		return 1
+	}()
+	_ := th.wait()
+	_ := scrub_stack()
+	base := collect_and_read()
+	key := own_alloc_and_drop()
+	_ := scrub_stack()
+	mut planted := 0
+	for _ in 0 .. 2000 {
+		planted = slot_plant(key)
+		if planted > 0 {
+			break
+		}
+		C.usleep(1000)
+	}
+	assert planted > 0, 'no free cache slot to plant in: the joined thread is still registered'
+	_ := scrub_stack()
+	gc_collect()
+	gc_collect()
+	retained := u64(gc_heap_usage().total_bytes)
+	vgc_slot_word_plant(0)
+	println('vgc_metadata_roots: ${planted} free slot(s) hold a dropped buffer address in their stack words, base=${base} retained=${retained}')
+	assert retained < base + retained_bound, '${retained - base} bytes stay marked: a stack word of a free cache slot roots the dropped buffer'
 }
