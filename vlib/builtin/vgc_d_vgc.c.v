@@ -3635,11 +3635,18 @@ __global vgc_mark_pool_next = u32(0)
 __global vgc_test_pool_arrive = false
 __global vgc_test_lock = u32(0)
 // cx-home/v#69: a test hook — VGC_TEST_ARENA_HINT=<address> maps every arena
-// carved after vgc_init at that address and upward (a hint, one arena after
+// at that address and upward (a hint, one arena after
 // another), the stand-in for Linux's mmap, which hands out addresses near the
 // top of the user address space (x86-64 ~127 TB, arm64 ~256 TB) where macOS
 // hands out a few GB. Read once at vgc_init; off (0), a carve pays one load.
+// https://github.com/cx-home/v/issues/121: the hook is read at the first carve,
+// which runs before vgc_init when a module's init allocates (vgc_test_arena_hint_env),
+// so the hint places EVERY arena: with VGC_TEST_NURSERY_HINT a verifier run has no
+// managed object at the low addresses, where a count, a time in nanoseconds or a
+// (hash, 1) pair of 32-bit integers reads as an object's address (4,418,000,000 =
+// 0x1_0755_5480 named a 112-byte object of the first arena in fused_map_rec_lazy_test).
 __global vgc_test_arena_hint = usize(0)
+__global vgc_test_arena_hint_read = false
 // https://github.com/cx-home/v/issues/121: a test hook — VGC_TEST_NURSERY_HINT=<address>
 // reserves the nursery's range at that address (a hint; the kernel's own choice
 // when the range is taken). macOS hands the 16 GB range out at 0x70_0000_0000 or
@@ -5197,9 +5204,8 @@ pub fn vgc_init() {
 	if tnh_env != unsafe { nil } {
 		vgc_test_nursery_hint = unsafe { usize(C.strtoull(tnh_env, nil, 0)) }
 	}
-	tah_env := C.getenv(c'VGC_TEST_ARENA_HINT')
-	if tah_env != unsafe { nil } {
-		vgc_test_arena_hint = unsafe { usize(C.strtoull(tah_env, nil, 0)) }
+	if !vgc_test_arena_hint_read {
+		vgc_test_arena_hint_env()
 	}
 	pm_env := C.getenv(c'VGC_MARK_PAR_MIN_US')
 	if pm_env != unsafe { nil } {
@@ -9370,6 +9376,11 @@ fn vgc_span_alloc_once(npages_in u32, floor u32, may_wait bool) (&VGC_Span, bool
 		C.vgc_preheap_guard_once()
 		asize := if nbytes > vgc_arena_size { nbytes } else { vgc_arena_size }
 		mut mem := unsafe { nil }
+		if !vgc_test_arena_hint_read {
+			// https://github.com/cx-home/v/issues/121: an arena carved before
+			// vgc_init (the _vinit allocation window) takes the hook too
+			vgc_test_arena_hint_env()
+		}
 		if vgc_test_arena_hint != 0 {
 			mem = vgc_test_arena_map(asize)
 		} else {
@@ -9573,6 +9584,16 @@ fn vgc_span_alloc_once(npages_in u32, floor u32, may_wait bool) (&VGC_Span, bool
 		vgc_pool_compensate(u64(nbytes))
 	}
 	return span, false
+}
+
+// vgc_test_arena_hint_env reads VGC_TEST_ARENA_HINT once: at the first carve
+// (under the heap lock) or at vgc_init, whichever runs first.
+fn vgc_test_arena_hint_env() {
+	vgc_test_arena_hint_read = true
+	tah_env := C.getenv(c'VGC_TEST_ARENA_HINT')
+	if tah_env != unsafe { nil } {
+		vgc_test_arena_hint = unsafe { usize(C.strtoull(tah_env, nil, 0)) }
+	}
 }
 
 // vgc_test_arena_map maps an arena at the test hook's address (cx-home/v#69,
