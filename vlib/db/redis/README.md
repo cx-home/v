@@ -135,6 +135,13 @@ reply is a `ReplyError`. After any other error of a command the rest of its repl
 may still arrive, so that connection refuses every later command: open a new one.
 The time a reply may take is the default read limit of `net`, 30 seconds.
 
+## Push messages
+
+The client reads one reply for each command. A RESP3 push message, such as an
+invalidation after `CLIENT TRACKING on`, and an attribute are read past and dropped.
+The commands that answer with a stream of messages are refused before anything is
+sent: `SUBSCRIBE`, `PSUBSCRIBE`, `SSUBSCRIBE`, their `UNSUBSCRIBE` forms, and `MONITOR`.
+
 ## Connection Management
 ```v ignore
 config := redis.Config{

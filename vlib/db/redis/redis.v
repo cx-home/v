@@ -62,6 +62,11 @@ const cmd_buf_pre_allocate_len = 4096 // Initial buffer size for command buildin
 const resp_buf_pre_allocate_len = 8192 // Initial buffer size for response reading
 const max_skip = 64 // Max non-prefix bytes to skip when resynchronizing
 
+// Commands that turn a connection into a stream of messages. They have no one
+// reply, so what they send would be read as the answers of later commands.
+const stream_cmds = ['SUBSCRIBE', 'PSUBSCRIBE', 'SSUBSCRIBE', 'UNSUBSCRIBE', 'PUNSUBSCRIBE',
+	'SUNSUBSCRIBE', 'MONITOR']
+
 // DB represents a Redis database connection
 pub struct DB {
 pub mut:
@@ -907,37 +912,6 @@ fn (mut db DB) read_resp3_map_payload() !RedisValue {
 	return kv
 }
 
-// read_resp3_attr_payload handles RESP3 attributes/attrs (|) and returns a map[string]RedisValue
-// Attributes are map-like and we return a map when keys are string-like. If a non-string
-// key is encountered, this treats it as an error (attributes are expected to be string-keyed).
-fn (mut db DB) read_resp3_attr_payload() !RedisValue {
-	header := db.read_header()!
-	count := header.i64()
-	if count == -1 {
-		return RedisNull{}
-	}
-	if count == 0 {
-		return map[string]RedisValue{}
-	}
-	mut kv := map[string]RedisValue{}
-	for _ in 0 .. count {
-		k := db.read_member()!
-		v := db.read_member()!
-		match k {
-			[]u8 {
-				kv[k.bytestr()] = v
-			}
-			string {
-				kv[k] = v
-			}
-			else {
-				return error('`read_resp3_attr_payload()`: attribute key is not a string-like type')
-			}
-		}
-	}
-	return kv
-}
-
 // read_resp3_set_payload handles RESP3 set (~)
 fn (mut db DB) read_resp3_set_payload() !RedisSet {
 	header := db.read_header()!
@@ -1056,8 +1030,25 @@ fn (mut db DB) read_member() !RedisValue {
 	}
 }
 
-// read_reply handles all types of Redis responses (RESP2 + RESP3 when enabled)
+// read_reply reads one reply, or one member of a reply. A RESP3 push message can
+// come between any two replies, and an attribute before any value. Neither is the
+// answer to a command, so each is read to its end and dropped.
 fn (mut db DB) read_reply() !RedisValue {
+	for {
+		prefix := db.read_prefix()!
+		if db.version >= 3 && prefix == `>` {
+			db.read_resp3_push_payload()!
+		} else if db.version >= 3 && prefix == `|` {
+			db.read_resp3_map_payload()!
+		} else {
+			break
+		}
+	}
+	return db.read_payload()!
+}
+
+// read_prefix reads the byte that names the type of what follows, into resp_buf[0].
+fn (mut db DB) read_prefix() !u8 {
 	db.resp_buf.clear()
 	unsafe { db.resp_buf.grow_len(1) }
 	// Read the first non-empty, non-CR/LF prefix byte. Some transports or
@@ -1118,7 +1109,12 @@ fn (mut db DB) read_reply() !RedisValue {
 		attempts++
 		continue
 	}
+	return db.resp_buf[0]
+}
 
+// read_payload reads what follows the prefix in resp_buf[0], for all types of
+// Redis responses (RESP2 + RESP3 when enabled)
+fn (mut db DB) read_payload() !RedisValue {
 	match db.resp_buf[0] {
 		`+` { // Simple string
 			return db.read_response_simple_string()!
@@ -1181,19 +1177,6 @@ fn (mut db DB) read_reply() !RedisValue {
 			}
 			return RedisValue(db.read_resp3_set_payload()!)
 		}
-		`>` { // Push
-			if db.version < 3 {
-				return error('`read_response()`: unknown response prefix: ${db.resp_buf.bytestr()}')
-			}
-			return RedisValue(db.read_resp3_push_payload()!)
-		}
-		`|` { // Attr (map-like)
-			if db.version < 3 {
-				return error('`read_response()`: unknown response prefix: ${db.resp_buf.bytestr()}')
-			}
-			// Attributes are parsed like maps; reuse map parsing (attrs preserved as map[string]RedisValue)
-			return db.read_resp3_map_payload()!
-		}
 		`_` { // Null (RESP3: `_\r\n`)
 			if db.version < 3 {
 				return error('`read_response()`: unknown response prefix: ${db.resp_buf.bytestr()}')
@@ -1221,7 +1204,11 @@ fn (mut db DB) read_reply() !RedisValue {
 
 // cmd sends a custom command to Redis server
 // for example: db.cmd('SET', 'key', 'value')!
+// A command that subscribes, unsubscribes or monitors is refused, and nothing is sent.
 pub fn (mut db DB) cmd(cmd ...string) !RedisValue {
+	if cmd.len > 0 && cmd[0].to_upper() in stream_cmds {
+		return error('`${cmd[0].to_upper()}` is refused: it answers with a stream of messages, not one reply, and this client reads one reply for each command')
+	}
 	mut sb := strings.new_builder(cmd.len * 20)
 	sb.write_string('*${cmd.len}\r\n') // Command array header
 	for arg in cmd {
