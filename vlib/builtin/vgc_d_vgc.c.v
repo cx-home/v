@@ -305,6 +305,12 @@ mut:
 	// https://github.com/cx-home/v/issues/134 V3: a born-permanent span
 	// (vgc_pborn_span); cleared by vgc_span_init
 	pborn bool
+	// https://github.com/cx-home/v/issues/121 S1c as narrowed (DESIGN-121 (4)
+	// ruling 3): bit i = object i is a buffer vlib/builtin allocated for an
+	// array or a map (vgc_buf_note); cleared where a slot is claimed
+	// (vgc_alloc_black_hook) and by vgc_span_init. Objects 0..63 of a span of
+	// vgc_age_large bytes a slot and more; any other object is never flagged.
+	buf_bits [8]u8
 	// (multiple independently-allocated sub-objects share one slot; an individual
 	// free must NOT reclaim such a slot — see vgc_free / the tiny allocator).
 	// Pointer bitmap: bit N = word offset N contains a pointer.
@@ -2405,6 +2411,58 @@ pub fn vgc_minor_last_walk() (u64, u64, u64) {
 // only objects under 2 KB. VGC_AGE_SCAN_LARGE=1: the whole scan as before.
 // VGC_FILL_CARDS=0 (a test's red arm): vgc_fill_done sets nothing.
 const vgc_age_large = u32(2048)
+
+// DESIGN-121 (4) ruling 3 narrows the rule: "filled at few places" holds for
+// the buffers vlib/builtin allocates for an array or a map, not for a block a
+// program allocates itself (vcalloc) and fills with raw copies of pointer
+// words. So the age note leaves an object of vgc_age_large bytes or more out
+// ONLY when it carries the flag vgc_buf_note set at its allocation
+// (array.v's alloc_array_data*, map.v's key and value blocks); every other
+// block stays on the note and is scanned whole, as before the rule. A raw
+// write of pointer words into a flagged buffer (a vmemcpy into a.data from a
+// source that can hold a pointer newer than the buffer) is followed by
+// vgc_fill_done. VGC_AGE_SKIP_UNFLAGGED=1 (a test's red arm): the rule as it
+// was before the narrowing, any object of vgc_age_large bytes or more left out.
+__global vgc_age_skip_unflagged = false
+__global vgc_buf_noted = u64(0)
+
+// vgc_buf_note (array.v and map.v, right after they allocated raw for an
+// array's or a map's buffer): flags the object when it is a scanned object of
+// vgc_age_large bytes or more, one of its span's first 64.
+@[export: 'vgc_buf_note']
+@[markused; noinline]
+pub fn vgc_buf_note(raw voidptr) {
+	$if vgc_concurrent ? {
+		a := usize(raw)
+		if vgc_young_mode == 0 || a < vgc_arena_lo || a >= vgc_arena_hi {
+			return
+		}
+		span := vgc_find_span(raw)
+		if span == unsafe { nil } || !span.in_use || span.noscan || span.elem_size < vgc_age_large
+			|| a < span.base {
+			return
+		}
+		idx := u32((a - span.base) / usize(span.elem_size))
+		if idx >= span.nelems || idx >= 64 || span.base + usize(idx) * usize(span.elem_size) != a {
+			return
+		}
+		unsafe {
+			_ = C.vgc_atomic_fetch_or_u8(&u8(voidptr(&span.buf_bits[idx >> 3])), u8(1) << (idx & 7))
+		}
+		vgc_buf_noted++
+	}
+}
+
+// vgc_buf_flagged: object idx of span carries vgc_buf_note's flag.
+@[inline]
+fn vgc_buf_flagged(span &VGC_Span, idx u32) bool {
+	return idx < 64 && (span.buf_bits[idx >> 3] & (u8(1) << (idx & 7))) != 0
+}
+
+// vgc_buf_noted_count: the buffers vgc_buf_note flagged so far (a test's read).
+pub fn vgc_buf_noted_count() u64 {
+	return vgc_buf_noted
+}
 
 __global vgc_age_scan_large = false
 __global vgc_fill_cards_on = true
@@ -5317,6 +5375,10 @@ pub fn vgc_init() {
 			vgc_age_scan_large = C.atoll(asl_env) != 0
 		}
 		// https://github.com/cx-home/v/issues/121 S1c: 0 = no card after a fill (a test's red arm)
+		asu_env := C.getenv(c'VGC_AGE_SKIP_UNFLAGGED')
+		if asu_env != unsafe { nil } {
+			vgc_age_skip_unflagged = C.atoll(asu_env) != 0
+		}
 		fc_env := C.getenv(c'VGC_FILL_CARDS')
 		if fc_env != unsafe { nil } {
 			vgc_fill_cards_on = C.atoll(fc_env) != 0
@@ -9747,6 +9809,7 @@ fn vgc_span_init(mut span VGC_Span, class_idx u8, noscan bool) {
 	span.is_tiny = false // reset on (re)use; set true only when the tiny allocator carves a packed block
 	span.dirty = 0 // concurrent mark: a recycled span starts clean
 	span.born = 0
+	unsafe { C.memset(&span.buf_bits[0], 0, 8) } // https://github.com/cx-home/v/issues/121 S1c
 	// cx-home/v#15: a recycled span holds no permanent object (its buffer stays)
 	vgc_perm_unsettle(span) // https://github.com/cx-home/v/issues/124
 	span.perm = 0
@@ -9862,6 +9925,16 @@ fn vgc_alloc_black_hook(span &VGC_Span, obj_idx u32) {
 	// fast path), so it is zero-cost in the common case and a pure soundness floor
 	// otherwise. Independent of, and complementary to, the atomic sweep write-back
 	// and the suspend-retry fix.
+	if span.elem_size >= vgc_age_large && obj_idx < 64 {
+		// https://github.com/cx-home/v/issues/121 S1c: a claimed slot starts
+		// with no buffer flag (the doc at vgc_age_skip_unflagged)
+		bm := u8(1) << (obj_idx & 7)
+		if (span.buf_bits[obj_idx >> 3] & bm) != 0 {
+			unsafe {
+				_ = C.vgc_atomic_fetch_and_u8(&u8(voidptr(&span.buf_bits[obj_idx >> 3])), ~bm)
+			}
+		}
+	}
 	$if vgc_allocblack_off ? {
 		return
 	}

@@ -89,6 +89,23 @@ mut:
 	values      &u8 = unsafe { nil }
 }
 
+// note_bufs flags the key and the value block as buffers of a map
+// (https://github.com/cx-home/v/issues/121 S1c as narrowed: only a flagged
+// buffer of 2 KB or more is left out of a minor's age scan; the doc at
+// vgc_age_skip_unflagged in vgc_d_vgc.c.v). Called wherever the two blocks
+// are allocated: new, reserve, expand, clone.
+@[inline]
+fn (d &DenseArray) note_bufs() {
+	$if vgc_concurrent ? {
+		if u64(d.cap) * u64(d.key_bytes) >= 1024 {
+			vgc_buf_note(d.keys)
+		}
+		if u64(d.cap) * u64(d.value_bytes) >= 1024 {
+			vgc_buf_note(d.values)
+		}
+	}
+}
+
 @[inline]
 fn new_dense_array(key_bytes int, value_bytes int) DenseArray {
 	return new_dense_array_cap(key_bytes, value_bytes, 8)
@@ -96,7 +113,7 @@ fn new_dense_array(key_bytes int, value_bytes int) DenseArray {
 
 // new_dense_array_cap is new_dense_array with room for `cap` slots.
 fn new_dense_array_cap(key_bytes int, value_bytes int, cap int) DenseArray {
-	return DenseArray{
+	d := DenseArray{
 		key_bytes:   key_bytes
 		value_bytes: value_bytes
 		cap:         cap
@@ -106,6 +123,8 @@ fn new_dense_array_cap(key_bytes int, value_bytes int, cap int) DenseArray {
 		keys:        unsafe { malloc(__at_least_one(u64(cap) * u64(key_bytes))) }
 		values:      unsafe { malloc(__at_least_one(u64(cap) * u64(value_bytes))) }
 	}
+	d.note_bufs()
+	return d
 }
 
 // reserve gives the store room for `cap` slots in one reallocation (map.reserve).
@@ -123,6 +142,7 @@ fn (mut d DenseArray) reserve(cap int) {
 		}
 	}
 	d.cap = cap
+	d.note_bufs()
 }
 
 @[inline]
@@ -186,6 +206,7 @@ fn (mut d DenseArray) expand() int {
 				vmemset(voidptr(d.all_deleted + d.len), 0, d.cap - d.len)
 			}
 		}
+		d.note_bufs()
 	}
 	push_index := d.len
 	unsafe {
@@ -1102,6 +1123,7 @@ fn (d &DenseArray) clone() DenseArray {
 		res.keys = memdup(d.keys, d.cap * d.key_bytes)
 		res.values = memdup(d.values, d.cap * d.value_bytes)
 	}
+	res.note_bufs()
 	return res
 }
 

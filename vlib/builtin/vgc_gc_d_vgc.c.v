@@ -3571,8 +3571,8 @@ __global vgc_young_age_noted = u64(0)
 
 // vgc_young_age_note_one notes the base of the object a names, if a is a word
 // into an old (allocated and marked) object of a scanned span.
-// stack: a is a word of the stack walk — an object of vgc_age_large bytes or
-// more is left out (the doc at vgc_age_large); false for a thread's birth in
+// stack: a is a word of the stack walk — a flagged buffer of vgc_age_large
+// bytes or more is left out (the doc at vgc_age_large); false for a thread's birth in
 // flight (Y6).
 fn vgc_young_age_note_one(a usize, stack bool) u64 {
 	if a < vgc_arena_lo || a >= vgc_arena_hi {
@@ -3592,8 +3592,10 @@ fn vgc_young_age_note_one(a usize, stack bool) u64 {
 	if unsafe { span.alloc_bits[b] & span.mark_bits[b] & m } == 0 {
 		return 0
 	}
-	if stack && span.elem_size >= vgc_age_large && !vgc_age_scan_large {
-		// https://github.com/cx-home/v/issues/121 S1c: its cards say what was stored
+	if stack && span.elem_size >= vgc_age_large && !vgc_age_scan_large
+		&& (vgc_buf_flagged(span, idx) || vgc_age_skip_unflagged) {
+		// https://github.com/cx-home/v/issues/121 S1c: an array's or a map's
+		// buffer (vgc_buf_note) — its cards say what was stored
 		vgc_young_large_skipped++
 		return 0
 	}

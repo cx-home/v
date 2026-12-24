@@ -77,15 +77,32 @@ fn array_data_allocation_size(total_size u64) u64 {
 	return u64(array_data_header_size()) + __at_least_one(total_size)
 }
 
+// array_buf_note: raw is a buffer of n bytes just allocated for an array's
+// data (https://github.com/cx-home/v/issues/121 S1c as narrowed: only a
+// flagged buffer of 2 KB or more is left out of a minor's age scan; the doc at
+// vgc_age_skip_unflagged in vgc_d_vgc.c.v). 1 KB here as in array_fill_done.
+@[inline]
+fn array_buf_note(raw voidptr, n u64) {
+	$if vgc_concurrent ? {
+		if n >= 1024 {
+			vgc_buf_note(raw)
+		}
+	}
+}
+
 @[inline]
 fn alloc_array_data(total_size u64) voidptr {
-	raw := vcalloc(array_data_allocation_size(total_size))
+	n := array_data_allocation_size(total_size)
+	raw := vcalloc(n)
+	array_buf_note(raw, n)
 	return unsafe { &u8(raw) + array_data_header_size() }
 }
 
 @[inline]
 fn alloc_array_data_uninit(total_size u64) voidptr {
-	raw := unsafe { malloc_uninit(array_data_allocation_size(total_size)) }
+	n := array_data_allocation_size(total_size)
+	raw := unsafe { malloc_uninit(n) }
+	array_buf_note(raw, n)
 	unsafe {
 		(&ArrayDataHeader(raw)).has_slices = false
 		return &u8(raw) + array_data_header_size()
