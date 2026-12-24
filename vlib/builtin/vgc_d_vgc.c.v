@@ -1399,8 +1399,12 @@ __global vgc_headroom_floor_lo = u64(2) * 1024 * 1024
 // marks 0.7 to 2.8 MB: at 200 its goal is 3 x the marked set, 8.5 MB at the top, all of it
 // resident at the peak; at 100 it is 2 x, where GOGC=100 holds it anyway. A marked set at the
 // live floor (32 MB) or over reads the same floor at any percent of 100 or more.
+// Default 100 since design-v143b's judgment of the quiet 200 / 150 / 100 table
+// (https://github.com/cx-home/v/issues/143#issuecomment-8013276179): xap 58 at 40,000 acts
+// within 5 MB of 1,000 on both rounds at 100 only (+3.05 / +3.59 MB; 200 read +6.80 / +4.60),
+// at 1.8 x the collections and +3 % user CPU. VGC_SEVERAL_BASE_PCT=200 is the pacing as it was.
 // VGC_SEVERAL_BASE_PCT=<n> overrides (a value under 1 is ignored).
-__global vgc_several_base_pct = u64(200)
+__global vgc_several_base_pct = u64(100)
 
 // vgc_several_floor_lo answers the low clamp of the several-thread adaptive floor
 // clamp(vgc_several_base_pct % of marked, lo, live_floor) for a cycle that marked `marked` bytes with `threads`
