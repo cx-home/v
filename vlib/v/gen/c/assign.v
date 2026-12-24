@@ -594,6 +594,10 @@ fn (mut g Gen) gen_static_decl_runtime_init(node ast.AssignStmt, left ast.Expr, 
 // the codegen barrier for that store (bulk array/map mutators carry their own
 // barrier; any residual gap surfaces as corruption in the soundness gates).
 fn (g &Gen) cm_is_pure_lvalue(e ast.Expr) bool {
+	if g.cm_mode == .name && g.cm_bases.len > 0 && g.cm_base_index(e) >= 0 {
+		// the gate names the temporary that holds this base (cm_base_expr)
+		return true
+	}
 	return match e {
 		ast.Ident { true }
 		ast.IntegerLiteral { true }
@@ -602,6 +606,10 @@ fn (g &Gen) cm_is_pure_lvalue(e ast.Expr) bool {
 		ast.SelectorExpr { g.cm_is_pure_lvalue(e.expr) }
 		ast.ParExpr { g.cm_is_pure_lvalue(e.expr) }
 		ast.CastExpr { g.cm_is_pure_lvalue(e.expr) }
+		// an `as` cast written twice only repeats its type check; one whose
+		// operand cgen binds to a temporary in front of the statement (a call
+		// under it) is evaluated once: cm_impure_base
+		ast.AsCast { g.cm_is_pure_lvalue(e.expr) && !as_cast_operand_needs_tmp_eval(e.expr) }
 		ast.IndexExpr { g.cm_is_pure_lvalue(e.left) && g.cm_is_pure_lvalue(e.index) }
 		// arithmetic on pure operands is side-effect-free, so re-emitting the base to
 		// take the dirty span is safe — important for `obj[i+k].field = ptr`.
@@ -635,6 +643,7 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 	// store can create no edge the barrier must record. Those two ok-wraps are
 	// 31.5 M of template-render 5000's 43 M executed gates (73 %).
 	if g.fn_decl != unsafe { nil } && g.fn_decl.attrs.any(it.name == 'vgc_no_wb') {
+		g.cm_reason = 'no_wb'
 		return
 	}
 	// A `shared` target is stored through its heap wrapper (`x->val = v`, the
@@ -645,6 +654,18 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 		&& g.cm_is_pure_lvalue(left) {
 		wrapper := g.expr_string(left)
 		g.writeln('vgc_wb_gate((voidptr)(${wrapper}));')
+		return
+	}
+	if g.cm_in_variant_box(left) {
+		// https://github.com/cx-home/v/issues/149: the whole variant is replaced
+		// under its smartcast (`if mut h.e is Par { h.e = Par{...} }` writes
+		// `*h->e._mod__Par = v`): the store lands in the variant's box
+		if g.cm_is_pure_lvalue(left) {
+			box := g.expr_string(left)
+			g.writeln('vgc_wb_gate((voidptr)&(${box}));')
+		} else {
+			g.cm_audit('variant-box-impure', left, left.pos())
+		}
 		return
 	}
 	match left {
@@ -660,6 +681,7 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 			// allocator and the sweep were ~1.6 M of template-render 5000's
 			// remaining executed gates.
 			if g.cm_is_vgc_meta(left.expr_type) {
+				g.cm_reason = 'meta'
 				return
 			}
 			// (*base).field = v : dirty *base's span, but only when base is a pointer
@@ -668,15 +690,45 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 			// writes p's object; `a[i].f = v` the array's buffer), so the owner's
 			// own store target is dirtied; a value struct in a local is the stack,
 			// covered by the root scan.
-			if left.expr_type.is_ptr() {
+			if g.cm_in_variant_box(left.expr) {
+				// https://github.com/cx-home/v/issues/149: the owner is smartcast or
+				// `as`-cast from a sum type to a variant, so the field lives in the
+				// variant's box, a heap object of its own that cgen reaches as
+				// (*e->_mod__T): gate the box, not the holder of the sum-type value.
+				// A base that is not a pure lvalue under the cast is evaluated once
+				// (cm_impure_base) and the box is reached through its temporary.
+				if g.cm_is_pure_lvalue(left.expr) {
+					box := g.expr_string(left.expr)
+					g.writeln('vgc_wb_gate((voidptr)&(${box}));')
+				} else {
+					g.cm_audit('variant-box-owner-impure', left.expr, left.pos)
+				}
+			} else if left.expr_type != 0 && g.table.final_sym(left.expr_type).kind == .interface {
+				// https://github.com/cx-home/v/issues/149: a field of an interface is
+				// stored through the interface value's field pointer (`*(n->f) = v`),
+				// into the object behind it: gate that pointer
+				if g.cm_is_pure_lvalue(left.expr) {
+					lhs := g.expr_string(ast.Expr(left))
+					g.writeln('vgc_wb_gate((voidptr)&(${lhs}));')
+				} else {
+					g.cm_audit('interface-owner-impure', left.expr, left.pos)
+				}
+			} else if left.expr_type.is_ptr() {
 				if g.cm_is_pure_lvalue(left.expr) {
 					base := g.expr_string(left.expr)
 					g.writeln('vgc_wb_gate((voidptr)(${base}));')
+				} else {
+					g.cm_audit('sel-ptr-base-impure', left.expr, left.pos)
 				}
-			} else if left.expr in [ast.SelectorExpr, ast.IndexExpr, ast.Ident] {
+			} else if left.expr !in [ast.SelectorExpr, ast.IndexExpr, ast.Ident, ast.ParExpr,
+				ast.PrefixExpr, ast.UnsafeExpr] {
+				g.cm_audit('sel-value-owner-other', left.expr, left.pos)
+			} else {
 				// an Ident owner is a value struct whose C name is a pointer when it is
 				// a mut parameter or an auto-heap local (the Ident case below);
-				// otherwise it is the stack and the Ident case emits nothing
+				// otherwise it is the stack and the Ident case emits nothing.
+				// `(*p).f = v` writes p's object: the deref case below gates p
+				// (https://github.com/cx-home/v/issues/151)
 				g.gen_cm_write_barrier(left.expr, left.expr_type)
 			}
 		}
@@ -697,6 +749,8 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 			}
 			if g.contains_ptr(stored) && g.cm_ident_is_deref_store(left) {
 				g.writeln('vgc_wb_gate((voidptr)(${g.ident_cname(left)}));')
+			} else if g.cm_audit_on() {
+				g.cm_ident_drop_reason(left)
 			}
 		}
 		ast.PrefixExpr {
@@ -704,6 +758,8 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 			if left.op == .mul && g.cm_is_pure_lvalue(left.right) {
 				base := g.expr_string(left.right)
 				g.writeln('vgc_wb_gate((voidptr)(${base}));')
+			} else {
+				g.cm_audit('deref-impure', left.right, left.pos)
 			}
 		}
 		ast.IndexExpr {
@@ -711,12 +767,14 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 			// the pool's list heads): the same rule as the field store above
 			if left.is_farray && left.left is ast.SelectorExpr
 				&& g.cm_is_vgc_meta((left.left as ast.SelectorExpr).expr_type) {
+				g.cm_reason = 'meta'
 				return
 			}
 			// a fixed array that is a global (vgc_mark_local[w]) is in the data
 			// segment, a root the termination re-scans like the plain global store
 			// `g = p`, which has never carried a gate
 			if left.is_farray && left.left is ast.Ident && (left.left as ast.Ident).kind == .global {
+				g.cm_reason = 'global'
 				return
 			}
 			// cx-private#1924 cut 2: a fixed array that is a local of this
@@ -729,6 +787,7 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 			// (the data segment: the global rule above), not a closure's
 			// inherited variable (its context lives on the heap).
 			if left.is_farray && g.cm_is_stack_farray(left.left, left.left_type) {
+				g.cm_reason = 'stack'
 				return
 			}
 			if g.cm_is_pure_lvalue(left.left) {
@@ -774,11 +833,302 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 					if !(g.file.mod.name == 'builtin'
 						&& g.file.path.all_after_last('/').starts_with('vgc_')) {
 						g.writeln('vgc_wb_gate((voidptr)(${base}));')
+					} else {
+						g.cm_reason = 'meta'
 					}
+				} else {
+					g.cm_audit('index-other', left.left, left.pos)
 				}
+			} else {
+				g.cm_audit('index-base-impure', left.left, left.pos)
 			}
 		}
-		else {}
+		ast.ParExpr {
+			g.gen_cm_write_barrier(left.expr, left_type)
+		}
+		ast.UnsafeExpr {
+			g.gen_cm_write_barrier(left.expr, left_type)
+		}
+		ast.ComptimeSelector {
+			// https://github.com/cx-home/v/issues/151: `val.$(field.name) = v` is the
+			// field store `val.f = v` and lands where that one does
+			owner_type := g.unwrap_generic(left.left_type)
+			owner := left.left
+			if owner is ast.Ident && (owner.is_auto_deref_var() || !owner_type.is_ptr()) {
+				// a mut parameter or an auto-heap local is reached through the
+				// pointer its C name holds; a plain local is the stack
+				if g.cm_ident_is_deref_store(owner) {
+					g.writeln('vgc_wb_gate((voidptr)(${g.ident_cname(owner)}));')
+				} else if g.cm_audit_on() {
+					g.cm_ident_drop_reason(owner)
+				}
+			} else if owner_type.is_ptr() {
+				if g.cm_is_pure_lvalue(left.left) {
+					base := g.expr_string(left.left)
+					g.writeln('vgc_wb_gate((voidptr)(${base}));')
+				} else {
+					g.cm_audit('comptime-ptr-base-impure', left.left, left.pos)
+				}
+			} else if left.left in [ast.SelectorExpr, ast.IndexExpr, ast.ParExpr, ast.PrefixExpr,
+				ast.UnsafeExpr] {
+				g.gen_cm_write_barrier(left.left, owner_type)
+			} else {
+				g.cm_audit('comptime-value-owner-other', left.left, left.pos)
+			}
+		}
+		else {
+			g.cm_audit('other-lhs', left, left.pos())
+		}
+	}
+}
+
+// https://github.com/cx-home/v/issues/151: a store whose gated base is not a
+// pure lvalue (`n.cold().f = v`, `a[i()].f = v` over an array of references,
+// `(if c { p } else { q }).f = v`, `m['k'].f = v`, `n.cold().m[k] = v`) cannot
+// take its gate as a second copy of the base in front of the statement: the
+// base would be evaluated twice. Such a base is evaluated ONCE, where the
+// statement evaluates it, into a `void*` temporary declared in front of the
+// statement, and the gate runs there:
+//
+//   void* _t2 = 0; size_t _t1 = vgc_wb_epoch_now();
+//   ((T*)(_t2 = (void*)(base), vgc_wb_gate(_t2), _t2))->f = v;
+//   if (vgc_wb_epoch_moved(_t1)) { if (_t2) { vgc_wb_gate_again(_t2); } }
+//
+// No order of evaluation changes (C leaves base-against-value open and the
+// statement keeps whatever the compiler chose), nothing is evaluated twice,
+// and the gate is sequenced before the store. A stop between the gate and the
+// store is what the stop-count test after the statement is for.
+pub struct CmBase {
+mut:
+	key   voidptr // the base expression's node (cm_expr_key)
+	tmp   string  // the void* temporary that holds its value
+	styp  string  // its C type
+	deref bool    // the base is a value in a box (an `as` cast): the temporary holds its address
+	gates string  // the gates over the temporary, a C comma list
+	used  bool    // the statement did evaluate it through g.expr
+}
+
+pub enum CmBaseMode {
+	off
+	name // g.expr(base) writes the temporary: gate text is being generated
+	wrap // g.expr(base) writes the evaluation, the assignment to the temporary and the gates
+}
+
+// cm_expr_key: the identity of an expression node — the address of the
+// variant's box, which every copy of the ast.Expr value shares
+fn cm_expr_key(e ast.Expr) voidptr {
+	return unsafe { *(&voidptr(&e)) }
+}
+
+fn (g &Gen) cm_base_index(e ast.Expr) int {
+	key := cm_expr_key(e)
+	if key == unsafe { nil } {
+		return -1
+	}
+	for i, b in g.cm_bases {
+		if b.key == key {
+			return i
+		}
+	}
+	return -1
+}
+
+// cm_base_expr is g.expr's first step while an assignment with once-evaluated
+// bases is generated: true when `e` is one of them and was written here
+fn (mut g Gen) cm_base_expr(e ast.Expr) bool {
+	i := g.cm_base_index(e)
+	if i < 0 {
+		return false
+	}
+	b := g.cm_bases[i]
+	if g.cm_mode == .name {
+		if b.deref {
+			g.write('(*(${b.styp}*)${b.tmp})')
+		} else {
+			g.write('((${b.styp})${b.tmp})')
+		}
+		return true
+	}
+	// the base itself is generated as it always was: no gate of this
+	// statement lies inside it
+	g.cm_bases[i].key = unsafe { nil }
+	if b.deref {
+		g.write('(*(${b.styp}*)(${b.tmp} = (void*)&(')
+	} else {
+		g.write('((${b.styp})(${b.tmp} = (void*)(')
+	}
+	g.expr(e)
+	g.write('), ${b.gates}, ${b.tmp}))')
+	g.cm_bases[i].key = b.key
+	g.cm_bases[i].used = true
+	return true
+}
+
+// cm_impure_base: the pointer the store on `left` goes through when
+// gen_cm_write_barrier would have to write it twice and it is not a pure
+// lvalue; none when every gate of `left` names pure lvalues only. The walk is
+// gen_cm_write_barrier's own.
+fn (mut g Gen) cm_impure_base(left ast.Expr) ?(ast.Expr, ast.Type) {
+	whole := left
+	match left {
+		ast.SelectorExpr {
+			if left.expr_type.is_ptr() {
+				if !g.cm_is_pure_lvalue(left.expr) {
+					return left.expr, left.expr_type
+				}
+				return none
+			}
+			return g.cm_impure_base(left.expr)
+		}
+		ast.ParExpr {
+			return g.cm_impure_base(left.expr)
+		}
+		ast.UnsafeExpr {
+			return g.cm_impure_base(left.expr)
+		}
+		ast.AsCast {
+			// https://github.com/cx-home/v/issues/149: `(n.cold().e as Par).f = v`
+			// lands in the variant's box. cgen binds the cast's operand to a
+			// temporary of its own in front of the statement; the cast is
+			// evaluated once and the temporary here holds the box's address
+			// (the answered type is the variant, not a pointer: CmBase.deref)
+			if g.cm_in_variant_box(whole) && !g.cm_is_pure_lvalue(whole) {
+				return whole, left.typ
+			}
+			return g.cm_impure_base(left.expr)
+		}
+		ast.PrefixExpr {
+			if left.op == .mul && !g.cm_is_pure_lvalue(left.right) && left.right_type.is_ptr() {
+				return left.right, left.right_type
+			}
+			return none
+		}
+		ast.IndexExpr {
+			if g.cm_is_pure_lvalue(left.left) {
+				return none
+			}
+			if left.left_type.is_ptr() {
+				// `f()[i] = v` through a pointer f answers (to an array, a map, a
+				// fixed array or raw memory)
+				return left.left, left.left_type
+			}
+			return g.cm_impure_base(left.left)
+		}
+		ast.ComptimeSelector {
+			owner_type := g.unwrap_generic(left.left_type)
+			if owner_type.is_ptr() {
+				if !g.cm_is_pure_lvalue(left.left) {
+					return left.left, owner_type
+				}
+				return none
+			}
+			return g.cm_impure_base(left.left)
+		}
+		else {
+			return none
+		}
+	}
+}
+
+// The census of -d vgc_wb_audit (https://github.com/cx-home/v/issues/151 S2):
+// every pointer-bearing assignment is gated, or dropped for one reason of a
+// closed list — `stack` (a local held by value in the C frame, a root every
+// stop scans), `global` (the data segment, a root), `meta` (the collector's own
+// structs, never a heap object), `no_wb` (@[vgc_no_wb]) — or it is printed:
+//
+//   WBAUDIT ungated <why> <node> <file>:<line> fn=<function> :: <expression>
+//
+// A store that lands in a sum-type variant's box or behind an interface is
+// gated on that box / field pointer (https://github.com/cx-home/v/issues/149),
+// so the census reads where a store lands, not which name a gate carries.
+// 0 lines over a program = no store the emitter leaves without a gate.
+fn (mut g Gen) cm_audit(reason string, e ast.Expr, pos token.Pos) {
+	g.cm_reason = 'printed'
+	if g.cm_audit_on() && !g.cm_second_gate {
+		eprintln('WBAUDIT ungated ${reason} ${e.type_name()} ${g.file.path}:${pos.line_nr + 1} fn=${g.cur_fn_name()} :: ${e.str()}')
+	}
+}
+
+fn (g &Gen) cm_audit_on() bool {
+	return 'vgc_wb_audit' in g.pref.compile_defines
+}
+
+// cm_ident_drop_reason: why `x = v` on a name takes no gate (the census)
+fn (mut g Gen) cm_ident_drop_reason(e ast.Ident) {
+	if e.kind == .blank_ident {
+		g.cm_reason = 'stack'
+		return
+	}
+	if e.kind == .global || e.obj is ast.GlobalField {
+		g.cm_reason = 'global'
+		return
+	}
+	if e.obj is ast.Var {
+		v := e.obj as ast.Var
+		if v.is_static {
+			g.cm_reason = 'global'
+			return
+		}
+		if v.is_inherited {
+			// a closure's variable lives in its context, a heap object
+			g.cm_audit('closure-variable', ast.Expr(e), e.pos)
+			return
+		}
+		if v.typ.has_flag(.shared_f) {
+			g.cm_audit('shared-variable', ast.Expr(e), e.pos)
+			return
+		}
+		g.cm_reason = 'stack'
+		return
+	}
+	g.cm_audit('name-other', ast.Expr(e), e.pos)
+}
+
+// cm_census: one left side's first barrier pass emitted nothing
+fn (mut g Gen) cm_census(emitted bool, left ast.Expr) {
+	if !emitted && g.cm_reason == '' && g.cm_audit_on() {
+		g.cm_audit('no-reason', left, left.pos())
+	}
+	g.cm_reason = ''
+}
+
+fn (g &Gen) cur_fn_name() string {
+	return if g.fn_decl != unsafe { nil } { g.fn_decl.name } else { '' }
+}
+
+// cm_in_variant_box: the value of `e` lives in the box of a sum-type variant —
+// `e`, parentheses removed, is a name or a field the enclosing scope smartcasts
+// from a sum type to one of its variants, or an `as` cast from a sum type
+// (https://github.com/cx-home/v/issues/149, gen_cm_write_barrier)
+fn (g &Gen) cm_in_variant_box(e_ ast.Expr) bool {
+	e := e_.remove_par()
+	match e {
+		ast.Ident {
+			if e.obj is ast.Var && e.obj.smartcasts.len > 0 && e.obj.orig_type != 0 {
+				// a variant of a pointer type: the store goes through that pointer
+				return !e.obj.smartcasts.last().is_ptr()
+					&& g.table.final_sym(e.obj.orig_type).kind == .sum_type
+			}
+			return false
+		}
+		ast.SelectorExpr {
+			if e.expr_type == 0 || e.scope == unsafe { nil } {
+				return false
+			}
+			f := e.scope.find_struct_field(smartcast_selector_expr_str(e), e.expr_type,
+				e.field_name)
+			if f == unsafe { nil } || f.smartcasts.len == 0 || f.orig_type == 0 {
+				return false
+			}
+			return !f.smartcasts.last().is_ptr() && g.table.final_sym(f.orig_type).kind == .sum_type
+		}
+		ast.AsCast {
+			return e.expr_type != 0 && !e.typ.is_ptr()
+				&& g.table.final_sym(e.expr_type).kind == .sum_type
+		}
+		else {
+			return false
+		}
 	}
 }
 
@@ -872,22 +1222,69 @@ fn (mut g Gen) cm_is_vgc_meta(t ast.Type) bool {
 // pointer store of the sequence builder instead of two).
 fn (mut g Gen) assign_stmt(node_ ast.AssignStmt) {
 	cm := node_.op != .decl_assign && 'vgc_concurrent' in g.pref.compile_defines
+	if !cm {
+		g.assign_stmt_body(node_)
+		return
+	}
+	// the once-evaluated bases belong to one statement: an assignment nested in
+	// this one's right side (an if expression's branch, a closure) has its own
+	old_bases := g.cm_bases
+	old_mode := g.cm_mode
+	g.cm_bases = []CmBase{}
+	g.cm_mode = .name
 	mut epoch := ''
-	if cm {
-		pos := g.out.len
-		for i, lx in node_.left {
-			lt := if i < node_.left_types.len { node_.left_types[i] } else { ast.void_type }
-			g.gen_cm_write_barrier(lx, lt)
+	// which base of the list, if any, each left side stores through
+	mut base_of := []int{len: node_.left.len, init: -1}
+	pos := g.out.len
+	for i, lx in node_.left {
+		lt := if i < node_.left_types.len { node_.left_types[i] } else { ast.void_type }
+		if lt == 0 || !g.contains_ptr(lt) {
+			continue
 		}
-		if g.out.len > pos {
-			// a gate was emitted: the stop count is read before it
-			gates := g.out.cut_to(pos)
-			epoch = g.new_tmp_var()
-			g.writeln('size_t ${epoch} = vgc_wb_epoch_now();')
-			g.write(gates)
+		if base, base_type := g.cm_impure_base(lx) {
+			// https://github.com/cx-home/v/issues/151: the gates of this left
+			// side are written over the temporary and run where the statement
+			// evaluates the base (cm_base_expr)
+			g.cm_bases << CmBase{
+				key:   cm_expr_key(base)
+				tmp:   g.new_tmp_var()
+				styp:  g.styp(base_type)
+				deref: !base_type.is_ptr()
+			}
+			at := g.out.len
+			g.cm_reason = ''
+			g.gen_cm_write_barrier(lx, lt)
+			gates := g.out.cut_to(at).trim_space()
+			g.cm_census(gates != '', lx)
+			if gates == '' {
+				// no gate is owed (the collector's own structs, @[vgc_no_wb])
+				g.cm_bases.delete_last()
+				continue
+			}
+			g.cm_bases[g.cm_bases.len - 1].gates =
+				gates.split_into_lines().map(it.trim_space().trim_right(';')).join(', ')
+			base_of[i] = g.cm_bases.len - 1
+		} else {
+			at := g.out.len
+			g.cm_reason = ''
+			g.gen_cm_write_barrier(lx, lt)
+			g.cm_census(g.out.len > at, lx)
 		}
 	}
+	if g.out.len > pos || g.cm_bases.len > 0 {
+		// a gate was emitted: the stop count is read before it
+		gates := g.out.cut_to(pos)
+		epoch = g.new_tmp_var()
+		g.writeln('size_t ${epoch} = vgc_wb_epoch_now();')
+		for b in g.cm_bases {
+			g.writeln('void* ${b.tmp} = 0;')
+		}
+		g.write(gates)
+	}
+	g.cm_mode = if g.cm_bases.len > 0 { CmBaseMode.wrap } else { CmBaseMode.off }
 	g.assign_stmt_body(node_)
+	g.cm_mode = .name
+	g.cm_second_gate = true
 	if epoch != '' {
 		g.writeln('if (vgc_wb_epoch_moved(${epoch})) {')
 		g.indent++
@@ -896,7 +1293,15 @@ fn (mut g Gen) assign_stmt(node_ ast.AssignStmt) {
 		pos2 := g.out.len
 		for i, lx in node_.left {
 			lt := if i < node_.left_types.len { node_.left_types[i] } else { ast.void_type }
-			g.gen_cm_write_barrier(lx, lt)
+			if base_of[i] >= 0 {
+				// a base the statement did not reach left its temporary 0
+				at := g.out.len
+				g.gen_cm_write_barrier(lx, lt)
+				over_tmp := g.out.cut_to(at).split_into_lines().map(it.trim_space()).join(' ')
+				g.writeln('if (${g.cm_bases[base_of[i]].tmp}) { ${over_tmp} }')
+			} else {
+				g.gen_cm_write_barrier(lx, lt)
+			}
 		}
 		again := g.out.cut_to(pos2)
 		g.write(again.replace('vgc_wb_gate((voidptr)', 'vgc_wb_gate_again((voidptr)'))
@@ -904,6 +1309,18 @@ fn (mut g Gen) assign_stmt(node_ ast.AssignStmt) {
 		g.indent--
 		g.writeln('}')
 	}
+	for i, b in g.cm_bases {
+		if !b.used && i in base_of {
+			// the statement was generated without g.expr on the base: its gate
+			// never ran. The census must not read this store as gated.
+			g.cm_second_gate = false
+			g.cm_audit('base-not-evaluated-through-expr', node_.left[base_of.index(i)], node_.pos)
+		}
+	}
+	g.cm_second_gate = false
+	g.cm_reason = ''
+	g.cm_bases = old_bases
+	g.cm_mode = old_mode
 }
 
 fn (mut g Gen) assign_stmt_body(node_ ast.AssignStmt) {

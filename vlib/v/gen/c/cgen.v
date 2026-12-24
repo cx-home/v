@@ -152,6 +152,10 @@ mut:
 	cur_indexexpr                        []int          // list of nested indexexpr which generates array_set/map_set
 	shareds                              map[int]string // types with hidden mutex for which decl has been emitted
 	coverage_files                       map[u64]&CoverageInfo
+	cm_bases                             []CmBase
+	cm_mode                              CmBaseMode
+	cm_reason                            string
+	cm_second_gate                       bool
 	inside_smartcast                     bool
 	inside_ternary                       int  // ?: comma separated statements on a single line
 	inside_map_postfix                   bool // inside map++/-- postfix expr
@@ -7099,6 +7103,9 @@ fn (mut g Gen) write_windows_tcc_atomic_postfix_expr(node ast.PostfixExpr, atomi
 }
 
 fn (mut g Gen) expr(node_ ast.Expr) {
+	if g.cm_mode != .off && g.cm_bases.len > 0 && g.cm_base_expr(node_) {
+		return
+	}
 	old_discard_or_result := g.discard_or_result
 	old_is_void_expr_stmt := g.is_void_expr_stmt
 	if g.is_void_expr_stmt {
