@@ -11,7 +11,7 @@
 // and sliced through (`ensure_cap`, `clone_to_depth`, `push_many`, ...) keep
 // that policy via `alloc_array_data_like*`, so the methods below forward. The
 // vgc conservative-retention contract (cx #657) holds here too: a zero-cap
-// array keeps a real buffer.
+// array keeps a real buffer, the one every empty array shares (cx-home/v#126).
 
 module builtin
 
@@ -42,9 +42,12 @@ fn __new_array_noscan(mylen int, cap int, elm_size int) array {
 		panic_on_negative_cap(cap)
 		cap_ := if cap < mylen { mylen } else { cap }
 		total_size := u64(cap_) * u64(elm_size)
-		// cx #657: a real buffer even at cap 0 (see __new_array)
+		// cx #657: a real buffer even at cap 0, the one every empty array
+		// shares (cx-home/v#126, see __new_array)
 		mut data := unsafe { nil }
-		if mylen == 0 {
+		if cap_ == 0 {
+			data = vgc_empty_array_data()
+		} else if mylen == 0 {
 			data = alloc_array_data_noscan_uninit(total_size)
 		} else {
 			data = alloc_array_data_noscan(total_size)
@@ -72,8 +75,11 @@ fn __new_array_with_default_noscan(mylen int, cap int, elm_size int, val voidptr
 			cap:          cap_
 			flags:        .managed | .noscan_data
 		}
-		// cx #657: a real buffer even at cap 0 (see __new_array)
-		if mylen == 0 {
+		// cx #657: a real buffer even at cap 0, the one every empty array
+		// shares (cx-home/v#126, see __new_array)
+		if cap_ == 0 {
+			arr.data = vgc_empty_array_data()
+		} else if mylen == 0 {
 			arr.data = alloc_array_data_noscan_uninit(total_size)
 		} else {
 			arr.data = alloc_array_data_noscan(total_size)
@@ -104,9 +110,14 @@ fn __new_array_with_multi_default_noscan(mylen int, cap int, elm_size int, val v
 		panic_on_negative_len(mylen)
 		panic_on_negative_cap(cap)
 		cap_ := if cap < mylen { mylen } else { cap }
+		// zero capacity: the buffer every empty array shares (cx-home/v#126, see __new_array)
+		mut data := vgc_empty_array_data()
+		if cap_ > 0 {
+			data = alloc_array_data_noscan(u64(cap_) * u64(elm_size))
+		}
 		mut arr := array{
 			element_size: elm_size
-			data:         alloc_array_data_noscan(u64(cap_) * u64(elm_size))
+			data:         data
 			len:          mylen
 			cap:          cap_
 			flags:        .managed | .noscan_data
@@ -136,9 +147,14 @@ fn new_array_from_c_array_noscan(len int, cap int, elm_size int, c_array voidptr
 		panic_on_negative_len(len)
 		panic_on_negative_cap(cap)
 		cap_ := if cap < len { len } else { cap }
+		// zero capacity: the buffer every empty array shares (cx-home/v#126, see __new_array)
+		mut data := vgc_empty_array_data()
+		if cap_ > 0 {
+			data = alloc_array_data_noscan(u64(cap_) * u64(elm_size))
+		}
 		arr := array{
 			element_size: elm_size
-			data:         alloc_array_data_noscan(u64(cap_) * u64(elm_size))
+			data:         data
 			len:          len
 			cap:          cap_
 			flags:        .managed | .noscan_data
