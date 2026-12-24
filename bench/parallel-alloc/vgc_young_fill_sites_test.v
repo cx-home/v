@@ -39,7 +39,12 @@ fn test_a_fill_without_its_cards_loses_elements() {
 	exe := build()
 	mut not_red := []string{}
 	for site in sites {
-		o := os.execute('SITE=${site} VGC_YOUNG=1 VGC_FILL_CARDS=0 ${os.quoted_path(exe)}')
+		// sdefault fills a temporary cgen allocates with malloc: not a flagged buffer
+		// (DESIGN-121 (4) ruling 3), so the age note keeps it and it loses nothing
+		// without cards; its red arm is the rule before the narrowing
+		wide := if site == 'sdefault' { 'VGC_AGE_SKIP_UNFLAGGED=1 ' } else { '' }
+		o :=
+			os.execute('SITE=${site} VGC_YOUNG=1 VGC_FILL_CARDS=0 ${wide}${os.quoted_path(exe)}')
 		println('red   ${o.output.trim_space()}')
 		if o.exit_code == 0 || num(o.output, 'bad') == 0 {
 			not_red << '${site}: rc=${o.exit_code} ${o.output.trim_space()}'
