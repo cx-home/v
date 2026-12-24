@@ -14,21 +14,6 @@ const r_k_map = 'r:k:map'
 const r_k_set = 'r:k:set'
 const r_k_pubch = 'r:k:pubch'
 
-// Helper publisher used by the pub/sub test. This helper swallows errors and logs
-// them locally so it can be spawned safely without propagating results.
-fn publish_after_delay() {
-	// small delay to ensure subscriber is ready
-	time.sleep(50 * time.millisecond)
-	mut conn := redis.connect() or {
-		eprintln('publish_after_delay: connect failed: ${err}')
-		return
-	}
-	defer { conn.close() or { eprintln('publish_after_delay: close failed: ${err}') } }
-	conn.cmd('PUBLISH', r_k_pubch, 'hello') or {
-		eprintln('publish_after_delay: publish failed: ${err}')
-	}
-}
-
 // -------------------- FAST / BASIC TESTS --------------------
 
 // Basic functionality smoke test (fast)
@@ -276,17 +261,34 @@ fn test_resp3_smembers_fast() {
 	db.cmd('DEL', r_k_set) or { eprintln('cleanup DEL r_k_set failed: ${err}') }
 }
 
-// Very small pub/sub smoke test (fast)
-fn test_resp3_pubsub_fast() {
-	mut sub := redis.connect(password: redis_password)!
-	defer { sub.close() or {} }
-	if sub.version != 3 {
+// A subscription is refused, and the connection stays usable. (fast)
+fn test_subscribe_is_refused() {
+	mut db := redis.connect(password: redis_password)!
+	defer { db.close() or {} }
+	if _ := db.cmd('SUBSCRIBE', r_k_pubch) {
+		assert false, 'SUBSCRIBE was sent'
+	}
+	assert db.ping()! == 'PONG'
+	assert db.cmd('PUBLISH', r_k_pubch, 'hello')! as i64 == 0
+}
+
+// The messages of CLIENT TRACKING are read past. (fast)
+fn test_resp3_a_push_is_not_an_answer() {
+	mut db := redis.connect(password: redis_password)!
+	defer { db.close() or {} }
+	if db.version != 3 {
 		return
 	}
-	spawn publish_after_delay()
-	sub.cmd('SUBSCRIBE', r_k_pubch) or { eprintln('SUBSCRIBE failed: ${err}') }
-	time.sleep(200 * time.millisecond)
-	sub.cmd('PING') or { eprintln('PING (pubsub) failed: ${err}') }
+	mut other := redis.connect(password: redis_password)!
+	defer { other.close() or {} }
+	other.set('k:push', 'one')!
+	db.cmd('CLIENT', 'TRACKING', 'on')!
+	assert db.get[string]('k:push')! == 'one'
+	other.set('k:push', 'two')!
+	assert db.get[string]('k:push')! == 'two'
+	assert db.ping()! == 'PONG'
+	db.del('k:push')!
+	assert db.ping()! == 'PONG'
 }
 
 // -------------------- SLOW / HEAVY TESTS --------------------
