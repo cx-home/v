@@ -672,7 +672,11 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 				if g.cm_is_pure_lvalue(left.expr) {
 					base := g.expr_string(left.expr)
 					g.writeln('vgc_wb_gate((voidptr)(${base}));')
+				} else {
+					g.cm_audit('sel-ptr-base-impure', left.expr, left.pos)
 				}
+			} else if left.expr !in [ast.SelectorExpr, ast.IndexExpr, ast.Ident] {
+				g.cm_audit('sel-value-owner-other', left.expr, left.pos)
 			} else if left.expr in [ast.SelectorExpr, ast.IndexExpr, ast.Ident] {
 				// an Ident owner is a value struct whose C name is a pointer when it is
 				// a mut parameter or an auto-heap local (the Ident case below);
@@ -704,6 +708,8 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 			if left.op == .mul && g.cm_is_pure_lvalue(left.right) {
 				base := g.expr_string(left.right)
 				g.writeln('vgc_wb_gate((voidptr)(${base}));')
+			} else {
+				g.cm_audit('deref-impure', left.right, left.pos)
 			}
 		}
 		ast.IndexExpr {
@@ -775,11 +781,27 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 						&& g.file.path.all_after_last('/').starts_with('vgc_')) {
 						g.writeln('vgc_wb_gate((voidptr)(${base}));')
 					}
+				} else {
+					g.cm_audit('index-other', left.left, left.pos)
 				}
+			} else {
+				g.cm_audit('index-base-impure', left.left, left.pos)
 			}
 		}
-		else {}
+		else {
+			g.cm_audit('other-lhs', left, left.pos())
+		}
 	}
+}
+
+fn (mut g Gen) cm_audit(reason string, e ast.Expr, pos token.Pos) {
+	if 'vgc_wb_audit' in g.pref.compile_defines {
+		eprintln('WBAUDIT ${reason} ${e.type_name()} ${g.file.path}:${pos.line_nr + 1} fn=${g.cur_fn_name()} :: ${e.str()}')
+	}
+}
+
+fn (g &Gen) cur_fn_name() string {
+	return if g.fn_decl != unsafe { nil } { g.fn_decl.name } else { '' }
 }
 
 // cm_ident_is_deref_store: an assignment to identifier `e` is a store through
