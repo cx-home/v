@@ -47,6 +47,12 @@ fn vgc_memory_use() usize {
 	return 0
 }
 
+// vgc_empty_array_data is read only inside `$if vgc ? {}` arms of array.v
+// (cx-home/v#126): without vgc an empty array's data is nil.
+fn vgc_empty_array_data() voidptr {
+	return unsafe { nil }
+}
+
 fn vgc_safe_region_enter() {
 }
 

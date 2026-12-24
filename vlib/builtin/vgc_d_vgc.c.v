@@ -2269,6 +2269,31 @@ fn vgc_wb_set(mode u32) {
 	}
 }
 
+// vgc_empty_array_buf is the one buffer every zero-capacity array names
+// (cx-home/v#126). A managed array under vgc always names a real buffer, never
+// nil (cx #657, the doc at __new_array), and until this issue each empty array
+// took a 16-byte block of its own for that: three or four blocks beside every
+// parsed element, up to nine beside every compiled tree node. The buffer has
+// the shape of an array allocation, the header word and then the data, and
+// vgc_empty_array_data answers its data address.
+//
+// It is the program image's, not the heap's, and that is what makes it last:
+//   - no collection can sweep it and free() cannot release it (vgc_free finds
+//     no span for the address and returns), so a path that frees an array's
+//     buffer without asking whose it is does no harm;
+//   - it needs no first use to make it, so no two threads can race to make it
+//     and no array made before vgc_init can miss it;
+//   - nothing writes it: a zero-capacity array has no slot to store into, and
+//     array.v keeps the slice mark off it (mark_buffer_has_slices), so it
+//     reads zero for the life of the process and no thread dirties the line
+//     another thread's empty arrays name.
+__global vgc_empty_array_buf = [2]u64{}
+
+@[inline]
+fn vgc_empty_array_data() voidptr {
+	return unsafe { voidptr(&u8(&vgc_empty_array_buf[0]) + sizeof(voidptr)) }
+}
+
 // vgc_wb_store_into is the bulk mutators' barrier call — array.v's element
 // stores and the grow copy, vgc_memdup's fresh object — the young range first
 // (cx-home/v#56 lever 7), as the generated C's gate tests it: a store into an
