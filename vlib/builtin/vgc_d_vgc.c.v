@@ -1398,9 +1398,23 @@ __global vgc_headroom_thread_live_x = u64(8)
 // with the 25 % small-heap lift base, vgc_one_lift_base_pct; was 4).
 __global vgc_headroom_adaptive_floor = true
 __global vgc_headroom_floor_lo = u64(2) * 1024 * 1024
+// The several-thread adaptive floor's scale, in percent of the marked set
+// (https://github.com/cx-home/v/issues/143 S3, DESIGN-143 part 2): clamp(pct x marked,
+// vgc_several_floor_lo, vgc_headroom_live_floor). It is the headroom a program with several
+// allocating threads rests at while its collections are cheap, and the base the per-thread
+// scaling multiplies. cx-platform-xap 58's program (two threads, 58 % and 42 % of the bytes)
+// marks 0.7 to 2.8 MB: at 200 its goal is 3 x the marked set, 8.5 MB at the top, all of it
+// resident at the peak; at 100 it is 2 x, where GOGC=100 holds it anyway. A marked set at the
+// live floor (32 MB) or over reads the same floor at any percent of 100 or more.
+// Default 100 since design-v143b's judgment of the quiet 200 / 150 / 100 table
+// (https://github.com/cx-home/v/issues/143#issuecomment-8013276179): xap 58 at 40,000 acts
+// within 5 MB of 1,000 on both rounds at 100 only (+3.05 / +3.59 MB; 200 read +6.80 / +4.60),
+// at 1.8 x the collections and +3 % user CPU. VGC_SEVERAL_BASE_PCT=200 is the pacing as it was.
+// VGC_SEVERAL_BASE_PCT=<n> overrides (a value under 1 is ignored).
+__global vgc_several_base_pct = u64(100)
 
 // vgc_several_floor_lo answers the low clamp of the several-thread adaptive floor
-// clamp(2 x marked, lo, live_floor) for a cycle that marked `marked` bytes with `threads`
+// clamp(vgc_several_base_pct % of marked, lo, live_floor) for a cycle that marked `marked` bytes with `threads`
 // allocating threads: up to vgc_small_live_threads over a live set under the small-live
 // bound (vgc_small_live) take half of vgc_headroom_floor_lo, never under the one-thread
 // clamp lo1 (https://github.com/cx-home/cx-examples/issues/249); more threads keep the
@@ -2269,6 +2283,31 @@ fn vgc_wb_set(mode u32) {
 		vgc_young_lo = bump
 		vgc_young_len = vgc_nursery_end - bump
 	}
+}
+
+// vgc_empty_array_buf is the one buffer every zero-capacity array names
+// (cx-home/v#126). A managed array under vgc always names a real buffer, never
+// nil (cx #657, the doc at __new_array), and until this issue each empty array
+// took a 16-byte block of its own for that: three or four blocks beside every
+// parsed element, up to nine beside every compiled tree node. The buffer has
+// the shape of an array allocation, the header word and then the data, and
+// vgc_empty_array_data answers its data address.
+//
+// It is the program image's, not the heap's, and that is what makes it last:
+//   - no collection can sweep it and free() cannot release it (vgc_free finds
+//     no span for the address and returns), so a path that frees an array's
+//     buffer without asking whose it is does no harm;
+//   - it needs no first use to make it, so no two threads can race to make it
+//     and no array made before vgc_init can miss it;
+//   - nothing writes it: a zero-capacity array has no slot to store into, and
+//     array.v keeps the slice mark off it (mark_buffer_has_slices), so it
+//     reads zero for the life of the process and no thread dirties the line
+//     another thread's empty arrays name.
+__global vgc_empty_array_buf = [2]u64{}
+
+@[inline]
+fn vgc_empty_array_data() voidptr {
+	return unsafe { voidptr(&u8(&vgc_empty_array_buf[0]) + sizeof(voidptr)) }
 }
 
 // vgc_wb_store_into is the bulk mutators' barrier call — array.v's element
@@ -5236,6 +5275,14 @@ pub fn vgc_init() {
 	if asd_env != unsafe { nil } {
 		asd := C.atoll(asd_env)
 		vgc_acct_share_div = if asd > 0 { u64(asd) } else { u64(0) }
+	}
+	// https://github.com/cx-home/v/issues/143 S3: the several-thread floor's percent of marked
+	sbp_env := C.getenv(c'VGC_SEVERAL_BASE_PCT')
+	if sbp_env != unsafe { nil } {
+		sbp := C.atoll(sbp_env)
+		if sbp > 0 {
+			vgc_several_base_pct = u64(sbp)
+		}
 	}
 	pt_env := C.getenv(c'VGC_HEADROOM_PER_THREAD')
 	if pt_env != unsafe { nil } {

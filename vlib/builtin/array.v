@@ -148,9 +148,25 @@ fn (a array) alloc_array_data_like_uninit(total_size u64) voidptr {
 	return alloc_array_data_uninit(total_size)
 }
 
+// names_shared_empty_buffer reports whether `a` names the buffer every
+// zero-capacity array shares under vgc (cx-home/v#126; the doc at
+// vgc_empty_array_buf). That buffer is no array's own: growth and free() leave
+// it where it is, and it carries no slice mark. The capacity is read first, so
+// an array that holds anything pays one compare of a field it has loaded.
+@[inline]
+fn (a array) names_shared_empty_buffer() bool {
+	$if vgc ? {
+		return a.cap == 0 && a.data == vgc_empty_array_data()
+	}
+	return false
+}
+
 @[inline; unsafe]
 fn (a array) data_header() &ArrayDataHeader {
 	if !a.flags.has(.managed) || a.data == unsafe { nil } {
+		return unsafe { nil }
+	}
+	if a.names_shared_empty_buffer() {
 		return unsafe { nil }
 	}
 	base_data := unsafe { &u8(a.data) - u64(a.offset) }
@@ -172,6 +188,13 @@ fn (a array) buffer_has_slices() bool {
 @[inline]
 fn (mut a array) mark_buffer_has_slices() {
 	if !a.flags.has(.managed) || a.data == unsafe { nil } {
+		return
+	}
+	if a.names_shared_empty_buffer() {
+		// cx-home/v#126: a mark here would be read by every other empty array
+		// (clear() would drop its buffer for it), and nothing needs it: a slice
+		// of an empty array carries `.is_slice` itself and has no capacity to
+		// write into
 		return
 	}
 	// Compute the data-header pointer inline. `data_header()` would redundantly
@@ -265,13 +288,15 @@ fn __new_array(mylen int, cap int, elm_size int) array {
 		data = alloc_array_data(total_size)
 	}
 	// vgc conservative-retention contract (cx #657): zero-cap arrays keep a real
-	// (1-byte + header) allocation instead of nil data. Fork paths and the
-	// conservative scan assume `.managed` arrays carry a live managed buffer;
-	// the nil-data variant proved deadly in combination with multi-mutator
-	// churn (see array.delete). Cost: one 16-byte block per empty literal.
+	// buffer instead of nil data. Fork paths and the conservative scan assume
+	// `.managed` arrays carry a live managed buffer; the nil-data variant proved
+	// deadly in combination with multi-mutator churn (see array.delete). They
+	// all name ONE buffer that lasts as long as the process (cx-home/v#126, the
+	// doc at vgc_empty_array_buf), so an empty array allocates nothing; before
+	// that each took a 16-byte block of its own.
 	$if vgc ? {
 		if data == unsafe { nil } {
-			data = alloc_array_data(total_size)
+			data = vgc_empty_array_data()
 		}
 	}
 	arr := array{
@@ -305,7 +330,7 @@ fn __new_array_with_default(mylen int, cap int, elm_size int, val voidptr) array
 	// vgc conservative-retention contract (cx #657) — see __new_array.
 	$if vgc ? {
 		if arr.data == unsafe { nil } {
-			arr.data = alloc_array_data(total_size)
+			arr.data = vgc_empty_array_data()
 		}
 	}
 	if val != 0 {
@@ -351,7 +376,7 @@ fn __new_array_with_multi_default(mylen int, cap int, elm_size int, val voidptr)
 	// vgc conservative-retention contract (cx #657) — see __new_array.
 	$if vgc ? {
 		if arr.data == unsafe { nil } {
-			arr.data = alloc_array_data(total_size)
+			arr.data = vgc_empty_array_data()
 		}
 	}
 	if val != 0 {
@@ -389,7 +414,7 @@ fn __new_array_with_array_default(mylen int, cap int, elm_size int, val array, d
 	// vgc conservative-retention contract (cx #657) — see __new_array.
 	$if vgc ? {
 		if arr.data == unsafe { nil } {
-			arr.data = alloc_array_data(u64(cap_) * u64(elm_size))
+			arr.data = vgc_empty_array_data()
 		}
 	}
 	mut eptr := &u8(arr.data)
@@ -427,7 +452,7 @@ fn __new_array_with_map_default(mylen int, cap int, elm_size int, val map) array
 	// vgc conservative-retention contract (cx #657) — see __new_array.
 	$if vgc ? {
 		if arr.data == unsafe { nil } {
-			arr.data = alloc_array_data(u64(cap_) * u64(elm_size))
+			arr.data = vgc_empty_array_data()
 		}
 	}
 	mut eptr := &u8(arr.data)
@@ -453,9 +478,18 @@ fn new_array_from_c_array(len int, cap int, elm_size int, c_array voidptr) array
 	if cap < len {
 		cap_ = len
 	}
+	mut data := unsafe { nil }
+	$if vgc ? {
+		if cap_ == 0 {
+			data = vgc_empty_array_data() // cx-home/v#126, see __new_array
+		}
+	}
+	if data == unsafe { nil } {
+		data = alloc_array_data(u64(cap_) * u64(elm_size))
+	}
 	arr := array{
 		element_size: elm_size
-		data:         alloc_array_data(u64(cap_) * u64(elm_size))
+		data:         data
 		len:          len
 		cap:          cap_
 		flags:        .managed
@@ -562,7 +596,10 @@ pub fn (mut a array) ensure_cap(required int) {
 			array_fill_done(new_data, used, new_size)
 		}
 		// TODO: the old data may be leaked when no GC is used (ref-counting?)
-		if a.flags.has(.noslices) && !a.flags.has(.is_slice) && !a.buffer_has_slices() {
+		// The buffer every empty array shares is never this array's to free
+		// (cx-home/v#126).
+		if a.flags.has(.noslices) && !a.flags.has(.is_slice) && !a.buffer_has_slices()
+			&& !a.names_shared_empty_buffer() {
 			unsafe {
 				if a.flags.has(.managed) {
 					free(&u8(a.data) - u64(array_data_header_size()))
@@ -612,10 +649,17 @@ pub fn (a array) repeat_to_depth(count int, depth int) array {
 	}
 	use_noscan_data := depth == 0 && a.uses_noscan_data()
 	mut data := unsafe { nil }
-	if use_noscan_data {
-		data = a.alloc_array_data_like(size)
-	} else {
-		data = alloc_array_data(size)
+	$if vgc ? {
+		if count == 0 || a.len == 0 {
+			data = vgc_empty_array_data() // zero capacity: cx-home/v#126, see __new_array
+		}
+	}
+	if data == unsafe { nil } {
+		if use_noscan_data {
+			data = a.alloc_array_data_like(size)
+		} else {
+			data = alloc_array_data(size)
+		}
 	}
 	arr := array{
 		element_size: a.element_size
@@ -1626,7 +1670,9 @@ pub fn (a &array) free() {
 		return
 	}
 	mblock_ptr := &u8(u64(a.data) - u64(a.offset))
-	if mblock_ptr != unsafe { nil } {
+	// The buffer every empty array shares is never this array's to free
+	// (cx-home/v#126); the array itself is emptied as any freed array is.
+	if mblock_ptr != unsafe { nil } && !a.names_shared_empty_buffer() {
 		unsafe {
 			if a.flags.has(.managed) {
 				free(mblock_ptr - array_data_header_size())
