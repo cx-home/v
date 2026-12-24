@@ -606,6 +606,10 @@ fn (g &Gen) cm_is_pure_lvalue(e ast.Expr) bool {
 		ast.SelectorExpr { g.cm_is_pure_lvalue(e.expr) }
 		ast.ParExpr { g.cm_is_pure_lvalue(e.expr) }
 		ast.CastExpr { g.cm_is_pure_lvalue(e.expr) }
+		// an `as` cast written twice only repeats its type check; one whose
+		// operand cgen binds to a temporary in front of the statement (a call
+		// under it) is evaluated once: cm_impure_base
+		ast.AsCast { g.cm_is_pure_lvalue(e.expr) && !as_cast_operand_needs_tmp_eval(e.expr) }
 		ast.IndexExpr { g.cm_is_pure_lvalue(e.left) && g.cm_is_pure_lvalue(e.index) }
 		// arithmetic on pure operands is side-effect-free, so re-emitting the base to
 		// take the dirty span is safe — important for `obj[i+k].field = ptr`.
@@ -651,6 +655,18 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 		g.writeln('vgc_wb_gate((voidptr)(${wrapper}));')
 		return
 	}
+	if g.cm_in_variant_box(left) {
+		// https://github.com/cx-home/v/issues/149: the whole variant is replaced
+		// under its smartcast (`if mut h.e is Par { h.e = Par{...} }` writes
+		// `*h->e._mod__Par = v`): the store lands in the variant's box
+		if g.cm_is_pure_lvalue(left) {
+			box := g.expr_string(left)
+			g.writeln('vgc_wb_gate((voidptr)&(${box}));')
+		} else {
+			g.cm_audit('variant-box-impure', left, left.pos())
+		}
+		return
+	}
 	match left {
 		ast.SelectorExpr {
 			// cx-private#1924 cut 3: a field of the collector's own metadata — a
@@ -672,7 +688,30 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 			// writes p's object; `a[i].f = v` the array's buffer), so the owner's
 			// own store target is dirtied; a value struct in a local is the stack,
 			// covered by the root scan.
-			if left.expr_type.is_ptr() {
+			if g.cm_in_variant_box(left.expr) {
+				// https://github.com/cx-home/v/issues/149: the owner is smartcast or
+				// `as`-cast from a sum type to a variant, so the field lives in the
+				// variant's box, a heap object of its own that cgen reaches as
+				// (*e->_mod__T): gate the box, not the holder of the sum-type value.
+				// A base that is not a pure lvalue under the cast is evaluated once
+				// (cm_impure_base) and the box is reached through its temporary.
+				if g.cm_is_pure_lvalue(left.expr) {
+					box := g.expr_string(left.expr)
+					g.writeln('vgc_wb_gate((voidptr)&(${box}));')
+				} else {
+					g.cm_audit('variant-box-owner-impure', left.expr, left.pos)
+				}
+			} else if left.expr_type != 0 && g.table.final_sym(left.expr_type).kind == .interface {
+				// https://github.com/cx-home/v/issues/149: a field of an interface is
+				// stored through the interface value's field pointer (`*(n->f) = v`),
+				// into the object behind it: gate that pointer
+				if g.cm_is_pure_lvalue(left.expr) {
+					lhs := g.expr_string(ast.Expr(left))
+					g.writeln('vgc_wb_gate((voidptr)&(${lhs}));')
+				} else {
+					g.cm_audit('interface-owner-impure', left.expr, left.pos)
+				}
+			} else if left.expr_type.is_ptr() {
 				if g.cm_is_pure_lvalue(left.expr) {
 					base := g.expr_string(left.expr)
 					g.writeln('vgc_wb_gate((voidptr)(${base}));')
@@ -853,6 +892,7 @@ mut:
 	key   voidptr // the base expression's node (cm_expr_key)
 	tmp   string  // the void* temporary that holds its value
 	styp  string  // its C type
+	deref bool    // the base is a value in a box (an `as` cast): the temporary holds its address
 	gates string  // the gates over the temporary, a C comma list
 	used  bool    // the statement did evaluate it through g.expr
 }
@@ -891,13 +931,21 @@ fn (mut g Gen) cm_base_expr(e ast.Expr) bool {
 	}
 	b := g.cm_bases[i]
 	if g.cm_mode == .name {
-		g.write('((${b.styp})${b.tmp})')
+		if b.deref {
+			g.write('(*(${b.styp}*)${b.tmp})')
+		} else {
+			g.write('((${b.styp})${b.tmp})')
+		}
 		return true
 	}
 	// the base itself is generated as it always was: no gate of this
 	// statement lies inside it
 	g.cm_bases[i].key = unsafe { nil }
-	g.write('((${b.styp})(${b.tmp} = (void*)(')
+	if b.deref {
+		g.write('(*(${b.styp}*)(${b.tmp} = (void*)&(')
+	} else {
+		g.write('((${b.styp})(${b.tmp} = (void*)(')
+	}
 	g.expr(e)
 	g.write('), ${b.gates}, ${b.tmp}))')
 	g.cm_bases[i].key = b.key
@@ -910,6 +958,7 @@ fn (mut g Gen) cm_base_expr(e ast.Expr) bool {
 // lvalue; none when every gate of `left` names pure lvalues only. The walk is
 // gen_cm_write_barrier's own.
 fn (mut g Gen) cm_impure_base(left ast.Expr) ?(ast.Expr, ast.Type) {
+	whole := left
 	match left {
 		ast.SelectorExpr {
 			if left.expr_type.is_ptr() {
@@ -924,6 +973,17 @@ fn (mut g Gen) cm_impure_base(left ast.Expr) ?(ast.Expr, ast.Type) {
 			return g.cm_impure_base(left.expr)
 		}
 		ast.UnsafeExpr {
+			return g.cm_impure_base(left.expr)
+		}
+		ast.AsCast {
+			// https://github.com/cx-home/v/issues/149: `(n.cold().e as Par).f = v`
+			// lands in the variant's box. cgen binds the cast's operand to a
+			// temporary of its own in front of the statement; the cast is
+			// evaluated once and the temporary here holds the box's address
+			// (the answered type is the variant, not a pointer: CmBase.deref)
+			if g.cm_in_variant_box(whole) && !g.cm_is_pure_lvalue(whole) {
+				return whole, left.typ
+			}
 			return g.cm_impure_base(left.expr)
 		}
 		ast.PrefixExpr {
@@ -967,6 +1027,42 @@ fn (mut g Gen) cm_audit(reason string, e ast.Expr, pos token.Pos) {
 
 fn (g &Gen) cur_fn_name() string {
 	return if g.fn_decl != unsafe { nil } { g.fn_decl.name } else { '' }
+}
+
+// cm_in_variant_box: the value of `e` lives in the box of a sum-type variant —
+// `e`, parentheses removed, is a name or a field the enclosing scope smartcasts
+// from a sum type to one of its variants, or an `as` cast from a sum type
+// (https://github.com/cx-home/v/issues/149, gen_cm_write_barrier)
+fn (g &Gen) cm_in_variant_box(e_ ast.Expr) bool {
+	e := e_.remove_par()
+	match e {
+		ast.Ident {
+			if e.obj is ast.Var && e.obj.smartcasts.len > 0 && e.obj.orig_type != 0 {
+				// a variant of a pointer type: the store goes through that pointer
+				return !e.obj.smartcasts.last().is_ptr()
+					&& g.table.final_sym(e.obj.orig_type).kind == .sum_type
+			}
+			return false
+		}
+		ast.SelectorExpr {
+			if e.expr_type == 0 || e.scope == unsafe { nil } {
+				return false
+			}
+			f := e.scope.find_struct_field(smartcast_selector_expr_str(e), e.expr_type,
+				e.field_name)
+			if f == unsafe { nil } || f.smartcasts.len == 0 || f.orig_type == 0 {
+				return false
+			}
+			return !f.smartcasts.last().is_ptr() && g.table.final_sym(f.orig_type).kind == .sum_type
+		}
+		ast.AsCast {
+			return e.expr_type != 0 && !e.typ.is_ptr()
+				&& g.table.final_sym(e.expr_type).kind == .sum_type
+		}
+		else {
+			return false
+		}
+	}
 }
 
 // cm_ident_is_deref_store: an assignment to identifier `e` is a store through
@@ -1083,9 +1179,10 @@ fn (mut g Gen) assign_stmt(node_ ast.AssignStmt) {
 			// side are written over the temporary and run where the statement
 			// evaluates the base (cm_base_expr)
 			g.cm_bases << CmBase{
-				key:  cm_expr_key(base)
-				tmp:  g.new_tmp_var()
-				styp: g.styp(base_type)
+				key:   cm_expr_key(base)
+				tmp:   g.new_tmp_var()
+				styp:  g.styp(base_type)
+				deref: !base_type.is_ptr()
 			}
 			at := g.out.len
 			g.gen_cm_write_barrier(lx, lt)
