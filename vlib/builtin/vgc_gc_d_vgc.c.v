@@ -4271,7 +4271,7 @@ fn vgc_bl_run(self_idx int, side &u8, nsp int) {
 			}
 			n := if left < vgc_cache_chunk_slots { left } else { vgc_cache_chunk_slots }
 			base := usize(C.vgc_cache_chunk(ci))
-			vgc_scan_range(base, base + usize(n) * usize(sizeof(VGC_Cache)), 0)
+			vgc_scan_cache_slots(base, n, false)
 			left -= n
 		}
 		vgc_bl_kind = 5
@@ -5691,7 +5691,7 @@ fn vgc_mark_roots() {
 		}
 		n := if left < vgc_cache_chunk_slots { left } else { vgc_cache_chunk_slots }
 		base := usize(C.vgc_cache_chunk(ci))
-		vgc_scan_data_words(base, base + usize(n) * usize(sizeof(VGC_Cache)), 0)
+		vgc_scan_cache_slots(base, n, true)
 		left -= n
 	}
 	// The suspend records are NOT scanned as a range (cx-home/cx-platform-store#74):
@@ -5951,6 +5951,34 @@ fn vgc_scan_touched(lo usize, hi usize, w int) {
 	for k in 0 .. n {
 		vgc_scan_data_words(los[k], his[k], w)
 		C.vgc_dsc_add(u64(his[k] - los[k]))
+	}
+}
+
+// vgc_scan_cache_slots scans `n` cache records at `base` as roots, without the
+// stack words of each record: stack_base, stack_lo, stack_hi, spill_hi, the two
+// stack limits and thread_id (https://github.com/cx-home/v/issues/148). They are
+// bounds and an OS thread id, never references, and a stack's end is the address
+// of whatever is mapped above it. On Linux the kernel lays a thread's stack
+// directly below the lowest arena, so the slot of a thread that had exited kept
+// `stack_base` = vgc_arena_lo (unregistering clears stack_lo, stack_hi and
+// spill_hi only) and rooted the arena's first object for the life of the
+// process: vgc_metadata_roots_test's dropped 245 MB list stayed marked in 30 of
+// 80 runs on Linux arm64 with 4 KB pages. The tiny cursor, the span ids and
+// safe_regs stay scanned (the load-bearing roots, vgc_mark_roots). `words` =
+// vgc_scan_data_words (the root scan), else vgc_scan_range (the blame pass).
+fn vgc_scan_cache_slots(base usize, n int, words bool) {
+	rec := usize(sizeof(VGC_Cache))
+	skip_lo := usize(__offsetof(VGC_Cache, stack_base))
+	skip_hi := usize(__offsetof(VGC_Cache, stopped))
+	for i in 0 .. n {
+		r := base + usize(i) * rec
+		if words {
+			vgc_scan_data_words(r, r + skip_lo, 0)
+			vgc_scan_data_words(r + skip_hi, r + rec, 0)
+		} else {
+			vgc_scan_range(r, r + skip_lo, 0)
+			vgc_scan_range(r + skip_hi, r + rec, 0)
+		}
 	}
 }
 
