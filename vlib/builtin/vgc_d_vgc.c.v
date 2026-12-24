@@ -51,6 +51,7 @@ fn C.vgc_os_reserve(size usize) voidptr // cx-home/v#56 lever 7: the nursery's r
 fn C.vgc_os_alloc_aligned(size usize, align usize) voidptr
 fn C.vgc_os_reserve_aligned(size usize, align usize) voidptr
 fn C.vgc_os_alloc_at_aligned(size usize, at usize, align usize) voidptr
+fn C.vgc_os_reserve_at_aligned(size usize, at usize, align usize) voidptr // VGC_TEST_NURSERY_HINT
 fn C.vgc_os_commit(ptr voidptr, size usize) int
 fn C.vgc_os_decommit(ptr voidptr, size usize)
 fn C.vgc_os_page() usize
@@ -3639,6 +3640,18 @@ __global vgc_test_lock = u32(0)
 // top of the user address space (x86-64 ~127 TB, arm64 ~256 TB) where macOS
 // hands out a few GB. Read once at vgc_init; off (0), a carve pays one load.
 __global vgc_test_arena_hint = usize(0)
+// https://github.com/cx-home/v/issues/121: a test hook — VGC_TEST_NURSERY_HINT=<address>
+// reserves the nursery's range at that address (a hint; the kernel's own choice
+// when the range is taken). macOS hands the 16 GB range out at 0x70_0000_0000 or
+// 0x74_0000_0000, where a word made of two small 32-bit integers (n, 112) reads
+// as the address of a young object: the verify build's re-mark (-d vgc_cm_verify)
+// then follows such a word of an old object that no minor owes a scan and counts
+// the object missed (fused_join_records_keep_test: the (li, ri) pairs of a 1 MB
+// []SimilarJoinPair buffer, 6 to 9 objects a run). A verifier run sets the hint
+// high (0x6000_0000_0000) so that an integer pair cannot name the nursery; a
+// pointer a store left without a card is found wherever the nursery sits.
+// Read once at vgc_init; off (0), nothing changes.
+__global vgc_test_nursery_hint = usize(0)
 __global vgc_mark_spawn_gen = u32(0)
 // the generation a starting pool thread has already seen: vgc_mark_go as it
 // stood when the collector created it, before this cycle's advance. A thread
@@ -5180,6 +5193,10 @@ pub fn vgc_init() {
 		vgc_pool_cold_merge_recur = C.atoll(pcmr_env) != 0
 	}
 	vgc_test_pool_arrive = C.getenv(c'VGC_TEST_POOL_ARRIVE') != unsafe { nil }
+	tnh_env := C.getenv(c'VGC_TEST_NURSERY_HINT')
+	if tnh_env != unsafe { nil } {
+		vgc_test_nursery_hint = unsafe { usize(C.strtoull(tnh_env, nil, 0)) }
+	}
 	tah_env := C.getenv(c'VGC_TEST_ARENA_HINT')
 	if tah_env != unsafe { nil } {
 		vgc_test_arena_hint = unsafe { usize(C.strtoull(tah_env, nil, 0)) }
@@ -9572,7 +9589,13 @@ fn vgc_test_arena_map(asize usize) voidptr {
 // until the bump reaches it. A failed reservation leaves the nursery off.
 fn vgc_nursery_reserve_range() {
 	C.vgc_preheap_guard_once() // cx-home/v#90, as the carve's mapping
-	mem := C.vgc_os_reserve_aligned(vgc_nursery_reserve, vgc_page_size)
+	mut mem := unsafe { nil }
+	if vgc_test_nursery_hint != 0 {
+		mem = C.vgc_os_reserve_at_aligned(vgc_nursery_reserve, vgc_test_nursery_hint, vgc_page_size)
+	}
+	if mem == unsafe { nil } {
+		mem = C.vgc_os_reserve_aligned(vgc_nursery_reserve, vgc_page_size)
+	}
 	if mem == unsafe { nil } {
 		return
 	}
