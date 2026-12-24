@@ -1,6 +1,7 @@
 // Every store shape gen_cm_write_barrier leaves without a gate on V main (DESIGN-151), one arm each:
 // 20,000 old holders take a fresh &Leaf through the shape, three minors run, every leaf is read back.
 // SHAPE=<name>; prints bad=<lost>, exits 1 on bad > 0. SHAPE=direct is the gated control.
+// PERM=1 puts the holders in the permanent generation before the stores.
 module main
 
 import os
@@ -199,6 +200,12 @@ fn main() {
 		ns << nd
 	}
 	gc_collect()
+	if os.getenv('PERM') == '1' {
+		// the holders are permanent from here: a store the gate does not see
+		// is never re-read, with or without the young regime
+		vgc_set_permanent()
+		gc_collect()
+	}
 	churn(2)
 	m0 := vgc_minor_cycles_count()
 	for i in 0 .. n {
@@ -222,6 +229,11 @@ fn main() {
 		}
 	}
 	churn(3)
+	if os.getenv('PERM') == '1' {
+		gc_collect()
+		gc_collect()
+		churn(1)
+	}
 	mut bad := 0
 	for i in 0 .. n {
 		id := u64(i) + 1000000

@@ -643,6 +643,7 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 	// store can create no edge the barrier must record. Those two ok-wraps are
 	// 31.5 M of template-render 5000's 43 M executed gates (73 %).
 	if g.fn_decl != unsafe { nil } && g.fn_decl.attrs.any(it.name == 'vgc_no_wb') {
+		g.cm_reason = 'no_wb'
 		return
 	}
 	// A `shared` target is stored through its heap wrapper (`x->val = v`, the
@@ -680,6 +681,7 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 			// allocator and the sweep were ~1.6 M of template-render 5000's
 			// remaining executed gates.
 			if g.cm_is_vgc_meta(left.expr_type) {
+				g.cm_reason = 'meta'
 				return
 			}
 			// (*base).field = v : dirty *base's span, but only when base is a pointer
@@ -747,6 +749,8 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 			}
 			if g.contains_ptr(stored) && g.cm_ident_is_deref_store(left) {
 				g.writeln('vgc_wb_gate((voidptr)(${g.ident_cname(left)}));')
+			} else if g.cm_audit_on() {
+				g.cm_ident_drop_reason(left)
 			}
 		}
 		ast.PrefixExpr {
@@ -763,12 +767,14 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 			// the pool's list heads): the same rule as the field store above
 			if left.is_farray && left.left is ast.SelectorExpr
 				&& g.cm_is_vgc_meta((left.left as ast.SelectorExpr).expr_type) {
+				g.cm_reason = 'meta'
 				return
 			}
 			// a fixed array that is a global (vgc_mark_local[w]) is in the data
 			// segment, a root the termination re-scans like the plain global store
 			// `g = p`, which has never carried a gate
 			if left.is_farray && left.left is ast.Ident && (left.left as ast.Ident).kind == .global {
+				g.cm_reason = 'global'
 				return
 			}
 			// cx-private#1924 cut 2: a fixed array that is a local of this
@@ -781,6 +787,7 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 			// (the data segment: the global rule above), not a closure's
 			// inherited variable (its context lives on the heap).
 			if left.is_farray && g.cm_is_stack_farray(left.left, left.left_type) {
+				g.cm_reason = 'stack'
 				return
 			}
 			if g.cm_is_pure_lvalue(left.left) {
@@ -826,6 +833,8 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 					if !(g.file.mod.name == 'builtin'
 						&& g.file.path.all_after_last('/').starts_with('vgc_')) {
 						g.writeln('vgc_wb_gate((voidptr)(${base}));')
+					} else {
+						g.cm_reason = 'meta'
 					}
 				} else {
 					g.cm_audit('index-other', left.left, left.pos)
@@ -850,6 +859,8 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 				// pointer its C name holds; a plain local is the stack
 				if g.cm_ident_is_deref_store(owner) {
 					g.writeln('vgc_wb_gate((voidptr)(${g.ident_cname(owner)}));')
+				} else if g.cm_audit_on() {
+					g.cm_ident_drop_reason(owner)
 				}
 			} else if owner_type.is_ptr() {
 				if g.cm_is_pure_lvalue(left.left) {
@@ -1019,10 +1030,66 @@ fn (mut g Gen) cm_impure_base(left ast.Expr) ?(ast.Expr, ast.Type) {
 	}
 }
 
+// The census of -d vgc_wb_audit (https://github.com/cx-home/v/issues/151 S2):
+// every pointer-bearing assignment is gated, or dropped for one reason of a
+// closed list — `stack` (a local held by value in the C frame, a root every
+// stop scans), `global` (the data segment, a root), `meta` (the collector's own
+// structs, never a heap object), `no_wb` (@[vgc_no_wb]) — or it is printed:
+//
+//   WBAUDIT ungated <why> <node> <file>:<line> fn=<function> :: <expression>
+//
+// A store that lands in a sum-type variant's box or behind an interface is
+// gated on that box / field pointer (https://github.com/cx-home/v/issues/149),
+// so the census reads where a store lands, not which name a gate carries.
+// 0 lines over a program = no store the emitter leaves without a gate.
 fn (mut g Gen) cm_audit(reason string, e ast.Expr, pos token.Pos) {
-	if 'vgc_wb_audit' in g.pref.compile_defines {
-		eprintln('WBAUDIT ${reason} ${e.type_name()} ${g.file.path}:${pos.line_nr + 1} fn=${g.cur_fn_name()} :: ${e.str()}')
+	g.cm_reason = 'printed'
+	if g.cm_audit_on() && !g.cm_second_gate {
+		eprintln('WBAUDIT ungated ${reason} ${e.type_name()} ${g.file.path}:${pos.line_nr + 1} fn=${g.cur_fn_name()} :: ${e.str()}')
 	}
+}
+
+fn (g &Gen) cm_audit_on() bool {
+	return 'vgc_wb_audit' in g.pref.compile_defines
+}
+
+// cm_ident_drop_reason: why `x = v` on a name takes no gate (the census)
+fn (mut g Gen) cm_ident_drop_reason(e ast.Ident) {
+	if e.kind == .blank_ident {
+		g.cm_reason = 'stack'
+		return
+	}
+	if e.kind == .global || e.obj is ast.GlobalField {
+		g.cm_reason = 'global'
+		return
+	}
+	if e.obj is ast.Var {
+		v := e.obj as ast.Var
+		if v.is_static {
+			g.cm_reason = 'global'
+			return
+		}
+		if v.is_inherited {
+			// a closure's variable lives in its context, a heap object
+			g.cm_audit('closure-variable', ast.Expr(e), e.pos)
+			return
+		}
+		if v.typ.has_flag(.shared_f) {
+			g.cm_audit('shared-variable', ast.Expr(e), e.pos)
+			return
+		}
+		g.cm_reason = 'stack'
+		return
+	}
+	g.cm_audit('name-other', ast.Expr(e), e.pos)
+}
+
+// cm_census: one left side's first barrier pass emitted nothing
+fn (mut g Gen) cm_census(emitted bool, left ast.Expr) {
+	if !emitted && g.cm_reason == '' && g.cm_audit_on() {
+		g.cm_audit('no-reason', left, left.pos())
+	}
+	g.cm_reason = ''
 }
 
 fn (g &Gen) cur_fn_name() string {
@@ -1185,8 +1252,10 @@ fn (mut g Gen) assign_stmt(node_ ast.AssignStmt) {
 				deref: !base_type.is_ptr()
 			}
 			at := g.out.len
+			g.cm_reason = ''
 			g.gen_cm_write_barrier(lx, lt)
 			gates := g.out.cut_to(at).trim_space()
+			g.cm_census(gates != '', lx)
 			if gates == '' {
 				// no gate is owed (the collector's own structs, @[vgc_no_wb])
 				g.cm_bases.delete_last()
@@ -1196,7 +1265,10 @@ fn (mut g Gen) assign_stmt(node_ ast.AssignStmt) {
 				gates.split_into_lines().map(it.trim_space().trim_right(';')).join(', ')
 			base_of[i] = g.cm_bases.len - 1
 		} else {
+			at := g.out.len
+			g.cm_reason = ''
 			g.gen_cm_write_barrier(lx, lt)
+			g.cm_census(g.out.len > at, lx)
 		}
 	}
 	if g.out.len > pos || g.cm_bases.len > 0 {
@@ -1212,6 +1284,7 @@ fn (mut g Gen) assign_stmt(node_ ast.AssignStmt) {
 	g.cm_mode = if g.cm_bases.len > 0 { CmBaseMode.wrap } else { CmBaseMode.off }
 	g.assign_stmt_body(node_)
 	g.cm_mode = .name
+	g.cm_second_gate = true
 	if epoch != '' {
 		g.writeln('if (vgc_wb_epoch_moved(${epoch})) {')
 		g.indent++
@@ -1240,9 +1313,12 @@ fn (mut g Gen) assign_stmt(node_ ast.AssignStmt) {
 		if !b.used && i in base_of {
 			// the statement was generated without g.expr on the base: its gate
 			// never ran. The census must not read this store as gated.
+			g.cm_second_gate = false
 			g.cm_audit('base-not-evaluated-through-expr', node_.left[base_of.index(i)], node_.pos)
 		}
 	}
+	g.cm_second_gate = false
+	g.cm_reason = ''
 	g.cm_bases = old_bases
 	g.cm_mode = old_mode
 }

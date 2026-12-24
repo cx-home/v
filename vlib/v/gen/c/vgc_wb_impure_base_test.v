@@ -110,3 +110,23 @@ fn test_the_gate_moves_no_evaluation() {
 		assert r.output == want, '${env}: the order moved:\n${r.output}'
 	}
 }
+
+// the census (-d vgc_wb_audit, assign.v cm_audit): a pointer-bearing assignment
+// the emitter leaves without a gate for a reason outside its closed list
+// (stack, global, meta, no_wb) prints a `WBAUDIT ungated` line. None over the
+// shapes of https://github.com/cx-home/v/issues/151 and the modes of
+// https://github.com/cx-home/v/issues/149 (V main 38b3c07766 printed 13 lines
+// over the first and saw none of the second: it read the name a gate carried,
+// not the object the store lands in).
+fn test_the_census_prints_no_ungated_store_over_the_shapes_and_the_modes() {
+	for name in ['store_shapes.v', 'smartcast_store.v'] {
+		src := os.join_path(@VEXEROOT, 'bench', 'parallel-alloc', 'young', name)
+		out := os.join_path(os.vtmp_dir(), 'vgc_wb_census_${os.getpid()}.c')
+		res :=
+			os.execute('${os.quoted_path(vexe)} -gc e -d vgc_wb_audit -o ${os.quoted_path(out)} ${os.quoted_path(src)} 2>&1')
+		os.rm(out) or {}
+		assert res.exit_code == 0, res.output
+		lines := res.output.split_into_lines().filter(it.starts_with('WBAUDIT'))
+		assert lines.len == 0, '${name}: ${lines.len} ungated\n${lines.join('\n')}'
+	}
+}
