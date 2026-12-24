@@ -25,6 +25,7 @@ mut:
 	arr  []&Leaf
 	m    map[string]&Leaf
 	inn  Inner
+	e    Expr = Lit{}
 }
 
 @[heap]
@@ -126,6 +127,12 @@ fn s_ascast(mut n Nd, id u64) {
 	(n.e as Par).inner = leaf(id)
 }
 
+// the box is reached through a base that is evaluated once
+@[noinline]
+fn s_ascast_call(mut n Nd, id u64) {
+	(n.cold().e as Par).inner = leaf(id)
+}
+
 @[noinline]
 fn s_smart(mut e Expr, id u64) {
 	match mut e {
@@ -169,6 +176,7 @@ fn got(n &Nd, shape string) &Leaf {
 		'call_index' { n.c.arr[0] }
 		'call_map' { unsafe { n.c.m['k'] } }
 		'ascast', 'smart' { (n.e as Par).inner }
+		'ascast_call' { (n.c.e as Par).inner }
 		else { n.c.leaf }
 	}
 }
@@ -183,6 +191,7 @@ fn main() {
 			e:   Par{}
 		}
 		nd.cold().pad = u64(i)
+		nd.c.e = Par{}
 		nd.c.arr << leaf(0)
 		nd.c.m['k'] = leaf(0)
 		nd.cs << nd.c
@@ -205,6 +214,7 @@ fn main() {
 			'paren_deref' { s_paren_deref(mut ns[i], id) }
 			'if' { s_if(mut ns[i], id) }
 			'ascast' { s_ascast(mut ns[i], id) }
+			'ascast_call' { s_ascast_call(mut ns[i], id) }
 			'smart' { s_smart(mut ns[i].e, id) }
 			'comptime' { s_comptime(mut ns[i].c, id) }
 			'direct' { s_direct(mut ns[i], id) }

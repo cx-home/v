@@ -17,8 +17,11 @@ module main
 
 import os
 
+// ascast, ascast_call and smart land in a sum-type variant's box
+// (https://github.com/cx-home/v/issues/149); ascast_call reaches it through a
+// base that is evaluated once
 const shapes = ['call', 'call_inner', 'call_index', 'call_map', 'index_call', 'map_str', 'last',
-	'paren_deref', 'if', 'comptime', 'direct']
+	'paren_deref', 'if', 'comptime', 'ascast', 'ascast_call', 'smart', 'direct']
 
 fn build(defs string) string {
 	src := os.join_path(@DIR, 'young', 'store_shapes.v')
