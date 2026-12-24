@@ -9267,7 +9267,7 @@ fn vgc_span_alloc_once(npages_in u32, floor u32, may_wait bool) (&VGC_Span, bool
 			mem = vgc_test_arena_map(asize)
 		} else {
 			// page-aligned: the cards index absolute addresses (cx-home/cx-core-code#282)
-			mem = C.vgc_os_alloc_aligned(asize, vgc_page_size)
+			mem = vgc_arena_map(asize)
 		}
 		if mem == unsafe { nil } {
 			C.vgc_mutex_unlock(&vgc_heap.lock)
@@ -9466,6 +9466,73 @@ fn vgc_span_alloc_once(npages_in u32, floor u32, may_wait bool) (&VGC_Span, bool
 		vgc_pool_compensate(u64(nbytes))
 	}
 	return span, false
+}
+
+// No arena holds an address whose low 32 bits are below vgc_low_guard
+// (https://github.com/cx-home/v/issues/148). A 4-byte count beside 4 bytes the
+// compiler never wrote (struct padding, a slot of a frame) reads as the word
+// `X_0000_0nnn` when the stale half is the upper half of a heap address, and
+// the conservative scan takes it for a reference to whatever object covers the
+// 4 GB boundary `X_0000_0000` + nnn: vgc_metadata_roots_test's dropped 245 MB
+// list stayed marked in 82 of 1,080 runs on Linux arm64, the share of runs in
+// which the kernel laid the arenas across a boundary. With no object in the
+// first vgc_low_guard bytes after a boundary, such a word names no object for
+// any count under 4,194,304.
+const vgc_low_guard = usize(4 * 1024 * 1024)
+
+__global vgc_low_guard_refused = u64(0)
+
+// vgc_in_low_guard: does [base, base + size) hold an address whose low 32 bits
+// are below vgc_low_guard?
+fn vgc_in_low_guard(base usize, size usize) bool {
+	low := base & usize(0xffff_ffff)
+	return low < vgc_low_guard || low + size > (usize(1) << 32)
+}
+
+// vgc_arena_map maps an arena clear of the low guard. A refused range stays
+// mapped and untouched (address space only: unmapped, the kernel would hand the
+// same range out again); after four refusals the range is taken as it is (a
+// request of 4 GB or more cannot avoid a boundary). Under the heap lock.
+fn vgc_arena_map(asize usize) voidptr {
+	mut mem := C.vgc_os_alloc_aligned(asize, vgc_page_size)
+	for _ in 0 .. 4 {
+		if mem == unsafe { nil } || !vgc_in_low_guard(usize(mem), asize) {
+			break
+		}
+		vgc_low_guard_refused++
+		mem = C.vgc_os_alloc_aligned(asize, vgc_page_size)
+	}
+	return mem
+}
+
+// vgc_low_guard_refused_count: arena mappings refused for the low guard so far.
+pub fn vgc_low_guard_refused_count() u64 {
+	return vgc_low_guard_refused
+}
+
+// vgc_low_guard_selftest: the rule on fixed ranges (no mapping): 0 = as designed.
+pub fn vgc_low_guard_selftest() u32 {
+	g := usize(1) << 32
+	a := vgc_arena_size
+	if !vgc_in_low_guard(5 * g, a) {
+		return 1 // starts on a boundary
+	}
+	if !vgc_in_low_guard(5 * g + vgc_low_guard - 4096, a) {
+		return 2 // starts inside the guard
+	}
+	if vgc_in_low_guard(5 * g + vgc_low_guard, a) {
+		return 3 // starts at the guard's end
+	}
+	if !vgc_in_low_guard(6 * g - a / 2, a) {
+		return 4 // lies across a boundary
+	}
+	if vgc_in_low_guard(6 * g - a, a) {
+		return 5 // ends on a boundary
+	}
+	if !vgc_in_low_guard(6 * g - a, a + 4096) {
+		return 6 // one page past a boundary
+	}
+	return 0
 }
 
 // vgc_test_arena_map maps an arena at the test hook's address (cx-home/v#69,
