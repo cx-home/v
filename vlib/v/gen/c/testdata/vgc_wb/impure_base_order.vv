@@ -1,0 +1,91 @@
+// the order a store evaluates its base, its index and its value in
+// (vgc_wb_impure_base_test.v): the gate of https://github.com/cx-home/v/issues/151
+// evaluates the base where the statement does and moves nothing
+module main
+
+@[heap]
+struct Leaf {
+	id u64
+}
+
+struct Big {
+mut:
+	a &Leaf = unsafe { nil }
+	b u64
+	c u64
+	d u64
+}
+
+@[heap]
+struct Cold {
+mut:
+	leaf &Leaf = unsafe { nil }
+	val  Big
+	m    map[string]&Leaf
+	arr  []&Leaf
+	cs   []&Cold
+}
+
+@[noinline]
+fn base(mut c Cold) &Cold {
+	println('base')
+	return c
+}
+
+@[noinline]
+fn value() &Leaf {
+	println('value')
+	return &Leaf{}
+}
+
+@[noinline]
+fn bigvalue() Big {
+	println('value')
+	return Big{}
+}
+
+@[noinline]
+fn key() string {
+	println('key')
+	return 'k'
+}
+
+@[noinline]
+fn idx() int {
+	println('index')
+	return 0
+}
+
+// the value's evaluation moves the owner's buffer
+@[noinline]
+fn grow(mut c Cold) &Leaf {
+	println('value grows')
+	for _ in 0 .. 64 {
+		c.cs << &Cold{}
+	}
+	return &Leaf{
+		id: 7
+	}
+}
+
+fn main() {
+	mut c := &Cold{}
+	c.arr << &Leaf{}
+	c.cs << &Cold{}
+	println('scalar store:')
+	base(mut c).leaf = value()
+	println('struct store:')
+	base(mut c).val = bigvalue()
+	println('map store:')
+	base(mut c).m[key()] = value()
+	println('array store:')
+	base(mut c).arr[idx()] = value()
+	println('element field store:')
+	c.cs[idx()].leaf = value()
+	println('element field store, the value moves the buffer:')
+	first := c.cs[0]
+	c.cs[idx()].leaf = grow(mut c)
+	println(first.leaf.id)
+	println(c.cs[0].leaf.id)
+	println(c.cs.len)
+}

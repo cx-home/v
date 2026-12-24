@@ -1,0 +1,156 @@
+// the store shapes of https://github.com/cx-home/v/issues/151 (vgc_wb_impure_base_test.v);
+// the same functions as bench/parallel-alloc/young/store_shapes.v
+module main
+
+@[heap]
+struct Leaf {
+	id  u64
+	sum u64
+}
+
+struct Inner {
+mut:
+	leaf &Leaf = unsafe { nil }
+	pad  u64
+}
+
+@[heap]
+struct Cold {
+mut:
+	leaf &Leaf = unsafe { nil }
+	pad  u64
+	arr  []&Leaf
+	m    map[string]&Leaf
+	inn  Inner
+}
+
+@[heap]
+struct Nd {
+mut:
+	c   &Cold = unsafe { nil }
+	pad u64
+	cs  []&Cold
+	mc  map[string]&Cold
+	e   Expr
+}
+
+type Expr = Lit | Par
+
+struct Par {
+mut:
+	inner &Leaf = unsafe { nil }
+}
+
+struct Lit {}
+
+@[noinline]
+fn (mut n Nd) cold() &Cold {
+	if n.c == unsafe { nil } {
+		n.c = &Cold{}
+	}
+	return n.c
+}
+
+@[noinline]
+fn leaf(id u64) &Leaf {
+	return &Leaf{
+		id:  id
+		sum: id * 7 + 3
+	}
+}
+
+@[noinline]
+fn zero() int {
+	return 0
+}
+
+@[noinline]
+fn s_call(mut n Nd, id u64) {
+	n.cold().leaf = leaf(id)
+}
+
+@[noinline]
+fn s_call_inner(mut n Nd, id u64) {
+	n.cold().inn.leaf = leaf(id)
+}
+
+@[noinline]
+fn s_call_index(mut n Nd, id u64) {
+	n.cold().arr[0] = leaf(id)
+}
+
+@[noinline]
+fn s_call_map(mut n Nd, id u64) {
+	n.cold().m['k'] = leaf(id)
+}
+
+@[noinline]
+fn s_index_call(mut n Nd, id u64) {
+	n.cs[zero()].leaf = leaf(id)
+}
+
+@[noinline]
+fn s_map_str(mut n Nd, id u64) {
+	unsafe {
+		n.mc['k'].leaf = leaf(id)
+	}
+}
+
+@[noinline]
+fn s_last(mut n Nd, id u64) {
+	n.cs.last().leaf = leaf(id)
+}
+
+@[noinline]
+fn s_paren_deref(mut n Nd, id u64) {
+	p := n.c
+	unsafe {
+		(*p).leaf = leaf(id)
+	}
+}
+
+@[noinline]
+fn s_if(mut n Nd, id u64) {
+	(if id > 1 {
+		n.c
+	} else {
+		n.cs[0]
+	}).leaf = leaf(id)
+}
+
+@[noinline]
+fn s_comptime[T](mut val T, id u64) {
+	$for field in T.fields {
+		$if field.name == 'leaf' {
+			val.$(field.name) = leaf(id)
+		}
+	}
+}
+
+@[noinline]
+fn s_direct(mut n Nd, id u64) {
+	mut c := n.cold()
+	c.leaf = leaf(id)
+}
+
+fn main() {
+	mut n := &Nd{
+		e: Par{}
+	}
+	n.cold().arr << leaf(0)
+	n.cold().m['k'] = leaf(0)
+	n.cs << n.c
+	n.mc['k'] = n.c
+	s_call(mut n, 1)
+	s_call_inner(mut n, 2)
+	s_call_index(mut n, 3)
+	s_call_map(mut n, 4)
+	s_index_call(mut n, 5)
+	s_map_str(mut n, 6)
+	s_last(mut n, 7)
+	s_paren_deref(mut n, 8)
+	s_if(mut n, 9)
+	s_comptime(mut n.c, 10)
+	s_direct(mut n, 11)
+	println(n.c.leaf.id)
+}
