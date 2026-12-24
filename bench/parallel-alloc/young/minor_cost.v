@@ -69,8 +69,7 @@ fn main() {
 	rounds := os.getenv_opt('ROUNDS') or { '24' }.int()
 	n := os.getenv_opt('TABLE') or { '100000' }.int()
 	big := os.getenv('ARM') == 'big'
-	// the table grows by pushes, as a document does while it is read in: its
-	// buffer is one array.v allocated to grow it (vgc_array_buf_note)
+	// the table grows by pushes, as a document does while it is read in
 	mut table := []&Leaf{}
 	for i in 0 .. n {
 		table << leaf(u64(i))
@@ -124,5 +123,5 @@ fn main() {
 		}
 	}
 	arm := if big { 'big' } else { 'small' }
-	println('minor_cost ${arm}: rounds=${rounds} table_bytes=${u64(n) * 8} junk=${junk} minors=${minors} card_max=${card_max} age_max=${age_max} scan_max=${scan_max} bufs_skipped=${vgc_young_bufs_skipped_count()} bad=${bad}')
+	println('minor_cost ${arm}: rounds=${rounds} table_bytes=${u64(n) * 8} junk=${junk} minors=${minors} card_max=${card_max} age_max=${age_max} scan_max=${scan_max} large_skipped=${vgc_young_large_skipped_count()} bad=${bad}')
 }

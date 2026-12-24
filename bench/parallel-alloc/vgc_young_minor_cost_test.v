@@ -46,8 +46,8 @@ fn arm(name string) {
 	}
 }
 
-// the array is named by the frame and not stored into: the age note leaves a
-// grown buffer out (vgc_young_note_bufs)
+// the array is named by the frame and not stored into: the age note leaves an
+// object of 2 KB or more out (the size rule, vgc_age_large)
 fn test_a_minor_does_not_scan_an_old_array_the_frame_only_names() {
 	arm('small')
 }

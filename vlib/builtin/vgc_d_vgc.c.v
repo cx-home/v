@@ -304,10 +304,6 @@ mut:
 	// https://github.com/cx-home/v/issues/134 V3: a born-permanent span
 	// (vgc_pborn_span); cleared by vgc_span_init
 	pborn bool
-	// https://github.com/cx-home/v/issues/121 S1: the span's one object is an
-	// array's grown buffer (vgc_array_buf_note); cleared when the span is
-	// handed out again (vgc_span_init, the large path)
-	arr_buf bool
 	// (multiple independently-allocated sub-objects share one slot; an individual
 	// free must NOT reclaim such a slot — see vgc_free / the tiny allocator).
 	// Pointer bitmap: bit N = word offset N contains a pointer.
@@ -2381,63 +2377,92 @@ pub fn vgc_minor_last_walk() (u64, u64, u64) {
 	return vgc_minor_last_visited, vgc_minor_last_spans, vgc_minor_last_objs
 }
 
-// https://github.com/cx-home/v/issues/121 S1: an array's grown buffer is left
-// out of the age note (vgc_young_age_note_one's caller, the stack walk). The
-// note of https://github.com/cx-home/v/issues/114 scans whole, at every minor,
-// each old object a stack word names, because an object marked while half-built
-// takes its remaining initialising stores without a card. A document an
-// interpreter's frame holds for a whole run is such an object for the note —
-// strq.cx 3,200 children: two 819 KB arrays, 7.7 M of a minor's 7.8 M
-// instructions — though its initialisation ended long ago, and the collector
-// cannot see that it did. A buffer array.v allocates to GROW an array
-// (ensure_cap, clone_shallow_to_cap) is different in kind: the only stores it
-// takes without a gate are the copy of the old buffer's words, made by the
-// function that allocated it before it returns. Those words were in the old
-// buffer when the new one was allocated, the old buffer is live until the copy
-// ends (the array names it), and the thread makes no other store in between;
-// so at any stop inside that window every object they name is marked by that
-// stop's cycle, and none is young at the next (the rule cx-home/v#120 wrote at
-// ensure_cap's copy). Every later store — a push, an insert, an index
-// assignment, a store through a raw pointer (cx-home/v#93) — goes through a
-// gate and sets a card the minor's walk reads. So the buffer needs no note.
-// Only a span of one object can carry the flag (a large object: the buffers
-// whose whole scan costs); a buffer of a size class shares its span and stays
-// noted. Buffers made by __new_array and its default forms are NOT flagged:
-// generated code fills them with direct stores (an array conversion, `.map()`,
-// the repeat of clones). One generated store does reach an EXISTING buffer
-// without a gate: Perceus' in-place map (gen/c/array.v, perceus_map_reuse)
-// refills the receiver's own buffer. It fires today only for a list whose
-// elements carry no pointer (https://github.com/cx-home/v/issues/147 keeps a
-// list that shares its elements out of the drops), and such a buffer is
-// no-scan and never flagged; if it is ever allowed for a scanned buffer, that
-// store needs the gate the init loop has (cx-home/v#113) — under the permanent
-// generation too. A birth marked at its allocation is still read whole
-// once from the birth list (Y5) and the in-flight birth (Y6): those lists do
-// not ask the flag. VGC_YOUNG_NOTE_BUFS=1: such buffers are noted as before.
-__global vgc_young_note_bufs = false
-__global vgc_young_bufs_skipped = u64(0)
+// https://github.com/cx-home/v/issues/121 S1c (DESIGN-121 (3)), the size
+// rule: an object of vgc_age_large bytes or more never takes a pointer store
+// without a card. The note of https://github.com/cx-home/v/issues/114 scans
+// whole, at every minor, each old object a stack word names, because an object
+// marked while half-built takes its remaining initialising stores without a
+// card; a document an interpreter's frame holds for a whole run is such an
+// object for the note (strq.cx 3,200 children: two 819 KB arrays, 7.7 M of a
+// minor's 7.8 M instructions), though its initialisation ended long ago. A
+// large pointer-bearing object is filled at few places — an array's or a map's
+// buffer (the default fill, the copy from a C array, clone, repeat, growth,
+// the copies inside a buffer, the map's expand and rehash, the collector's own
+// realloc), a struct's copy to the heap (vgc_memdup) — and each of them calls
+// vgc_fill_done after its last store: when the object is old by then (a stop
+// ran inside the fill and marked it), the cards of the filled bytes are set
+// and the next minor reads them. A fill whose loop allocates (a fresh clone an
+// element) gates each store instead, as the generated init loop does
+// (cx-home/v#113): between two stops only the buffer names such an element.
+// A fill that copies words another live object holds needs the one call: at a
+// stop inside it every word is still reachable from the source. So the stack
+// walk's note leaves an object of vgc_age_large bytes and more out
+// (vgc_young_age_note_one); a birth marked at its allocation is still read
+// whole once from the birth list (Y5) and the in-flight birth (Y6).
+// S = 2 KB (2,048 B): the card is found from the address, not from the span,
+// so nothing asks for a span of the object's own, and the age scan then reads
+// only objects under 2 KB. VGC_AGE_SCAN_LARGE=1: the whole scan as before.
+// VGC_FILL_CARDS=0 (a test's red arm): vgc_fill_done sets nothing.
+const vgc_age_large = u32(2048)
 
-// vgc_array_buf_note (array.v, after it allocated the buffer raw to grow an
-// array, before the copy): flags raw's span when raw is its one object.
+__global vgc_age_scan_large = false
+__global vgc_fill_cards_on = true
+__global vgc_young_large_skipped = u64(0)
+__global vgc_fill_cards_set = u64(0)
+
+// vgc_fill_cards (vgc_fill_done's slow part; the generated C's call after a
+// fill it makes itself): p..p+n was written without a gate. Sets the cards of
+// those bytes when they lie in an old object of vgc_age_large bytes or more.
+@[export: 'vgc_fill_cards']
 @[markused; noinline]
-pub fn vgc_array_buf_note(raw voidptr) {
-	if vgc_young_mode == 0 || raw == unsafe { nil } {
-		return
-	}
-	span := vgc_find_span(raw)
-	if span == unsafe { nil } || !span.in_use || span.noscan || span.nelems != 1
-		|| span.base != usize(raw) {
-		return
-	}
-	unsafe {
-		(&VGC_Span(span)).arr_buf = true
+pub fn vgc_fill_cards(p voidptr, n usize) {
+	$if vgc_concurrent ? {
+		a := usize(p)
+		if n == 0 || !vgc_fill_cards_on || vgc_young_mode == 0 || a < vgc_arena_lo
+			|| a >= vgc_arena_hi {
+			return
+		}
+		span := vgc_find_span(p)
+		if span == unsafe { nil } || !span.in_use || span.noscan || span.elem_size < vgc_age_large
+			|| span.alloc_bits == unsafe { nil } || span.mark_bits == unsafe { nil } || a < span.base {
+			return
+		}
+		idx := u32((a - span.base) / usize(span.elem_size))
+		if idx >= span.nelems {
+			return
+		}
+		if unsafe { span.alloc_bits[idx >> 3] & span.mark_bits[idx >> 3] & (u8(1) << (idx & 7)) } == 0 {
+			return // young: the cycle that marks it reads it whole
+		}
+		vgc_fill_cards_set++
+		mut g := a & ~((usize(1) << vgc_wb_gran_shift) - 1)
+		for g < a + n {
+			vgc_card_mark(g)
+			g += usize(1) << vgc_wb_gran_shift
+		}
 	}
 }
 
-// vgc_young_bufs_skipped_count: the flagged buffers the age notes left out so
-// far (https://github.com/cx-home/v/issues/121 S1's test).
-pub fn vgc_young_bufs_skipped_count() u64 {
-	return vgc_young_bufs_skipped
+// vgc_fill_done: the call after a fill of n bytes at p made without a gate
+// (the doc at vgc_age_large). One load when the young regime is off.
+@[inline]
+pub fn vgc_fill_done(p voidptr, n usize) {
+	$if vgc_concurrent ? {
+		if vgc_young_mode != 0 {
+			vgc_fill_cards(p, n)
+		}
+	}
+}
+
+// vgc_young_large_skipped_count: the large objects the age notes left out so
+// far; vgc_fill_cards_count: the fills that set cards
+// (https://github.com/cx-home/v/issues/121 S1c's tests).
+pub fn vgc_young_large_skipped_count() u64 {
+	return vgc_young_large_skipped
+}
+
+pub fn vgc_fill_cards_count() u64 {
+	return vgc_fill_cards_set
 }
 
 // vgc_minor_last_scan reports what the last minor cycle scanned outside the
@@ -5251,10 +5276,15 @@ pub fn vgc_init() {
 		if yrc_env != unsafe { nil } {
 			vgc_young_run_cap = C.atoll(yrc_env) != 0
 		}
-		// https://github.com/cx-home/v/issues/121 S1: 1 = an array's grown buffer is noted too
-		ynb_env := C.getenv(c'VGC_YOUNG_NOTE_BUFS')
-		if ynb_env != unsafe { nil } {
-			vgc_young_note_bufs = C.atoll(ynb_env) != 0
+		// https://github.com/cx-home/v/issues/121 S1c: 1 = the age scan reads large objects too
+		asl_env := C.getenv(c'VGC_AGE_SCAN_LARGE')
+		if asl_env != unsafe { nil } {
+			vgc_age_scan_large = C.atoll(asl_env) != 0
+		}
+		// https://github.com/cx-home/v/issues/121 S1c: 0 = no card after a fill (a test's red arm)
+		fc_env := C.getenv(c'VGC_FILL_CARDS')
+		if fc_env != unsafe { nil } {
+			vgc_fill_cards_on = C.atoll(fc_env) != 0
 		}
 		// https://github.com/cx-home/v/issues/121 S1: 0 = a minor's card walk by page
 		moc_env := C.getenv(c'VGC_MINOR_OBJ_CARDS')
@@ -9637,7 +9667,6 @@ fn vgc_nursery_alloc(npages u32) &VGC_Span {
 // Initialize a span for a specific size class
 fn vgc_span_init(mut span VGC_Span, class_idx u8, noscan bool) {
 	span.pborn = false
-	span.arr_buf = false
 	size := C.vgc_get_class_size(int(class_idx))
 	npages := C.vgc_get_class_npages(int(class_idx))
 	nobjs := C.vgc_get_class_nobjs(int(class_idx))
@@ -11231,7 +11260,6 @@ fn vgc_alloc_large(n usize, noscan bool, zero_fill bool) voidptr {
 		span.class_idx = 0
 		span.noscan = noscan
 		span.is_tiny = false // large spans are never tiny-packed (reset in case of a recycled span)
-		span.arr_buf = false // https://github.com/cx-home/v/issues/121 S1
 		span.dirty = 0 // concurrent mark: recycled large span starts clean
 		vgc_perm_unsettle(span) // https://github.com/cx-home/v/issues/124
 		span.perm = 0 // cx-home/v#15
@@ -11349,6 +11377,11 @@ fn vgc_realloc(old_ptr voidptr, new_size usize) voidptr {
 			vgc_wb_store(new_ptr)
 		}
 		unsafe { C.memcpy(new_ptr, old_ptr, copy_size) }
+		if !old_span.noscan && copy_size >= usize(vgc_age_large) / 2 {
+			// https://github.com/cx-home/v/issues/121 S1c: the caller names the old
+			// block until this returns
+			vgc_fill_done(new_ptr, copy_size)
+		}
 		// #1605: a grown SCAN object must not expose the recycled slot's stale
 		// words between what was copied and what was asked for (the tail past
 		// `new_size` is already cleared by the allocation above).
@@ -12012,6 +12045,9 @@ fn vgc_memdup_typed(src voidptr, n isize, ptrmap u64, ptr_words u8) voidptr {
 			vgc_wb_store_into(mem) // concurrent-mark barrier: dup'd bytes may hold pointers
 		}
 		unsafe { C.memcpy(mem, src, n) }
+		if n >= isize(vgc_age_large) {
+			vgc_fill_done(mem, usize(n)) // https://github.com/cx-home/v/issues/121 S1c
+		}
 	}
 	return mem
 }
@@ -12028,6 +12064,9 @@ fn vgc_memdup(src voidptr, n isize) voidptr {
 			vgc_wb_store_into(mem) // concurrent-mark barrier: dup'd bytes may hold pointers
 		}
 		unsafe { C.memcpy(mem, src, n) }
+		if n >= isize(vgc_age_large) {
+			vgc_fill_done(mem, usize(n)) // https://github.com/cx-home/v/issues/121 S1c
+		}
 	}
 	return mem
 }

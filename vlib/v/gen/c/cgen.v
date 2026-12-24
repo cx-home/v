@@ -1338,6 +1338,9 @@ pub fn (mut g Gen) init() {
 			// cx-home/v#22: with the linkage V's @[export] gives it (dllexport on
 			// Windows), or msvc refuses the definition (C2375).
 			g.cheaders.writeln('#if defined(_WIN32) || defined(__CYGWIN__)\n__declspec(dllexport) void vgc_wb_store(void* obj);\n#else\nvoid vgc_wb_store(void* obj);\n#endif')
+			// https://github.com/cx-home/v/issues/121 S1c: the call after a fill the
+			// generated C makes without a gate (the array conversion, the repeat of clones)
+			g.cheaders.writeln('#if defined(_WIN32) || defined(__CYGWIN__)\n__declspec(dllexport) void vgc_fill_cards(void* p, size_t n);\n#else\nvoid vgc_fill_cards(void* p, size_t n);\n#endif')
 			// cx-home/v#15: the gate the stores call instead — one range test on
 			// two globals of builtin's (extern for -usecache units): the call is
 			// made only for a store into [vgc_wb_lo, +vgc_wb_len), which is the

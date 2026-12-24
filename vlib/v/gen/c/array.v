@@ -352,12 +352,24 @@ fn (mut g Gen) register_array_interface_cast_fn(got_type ast.Type, expected_type
 	g.definitions.writeln('${g.static_non_parallel}${expected_styp} ${fn_name}(${g.styp(got)} a);')
 	mut fn_builder := strings.new_builder(512)
 	fn_builder.writeln('${g.static_non_parallel}inline ${expected_styp} ${fn_name}(${g.styp(got)} a) {')
+	// https://github.com/cx-home/v/issues/121 S1c: the conversion can allocate
+	// (a value boxed into an interface), so a stop can run inside the fill and
+	// age the buffer; a store after it sets the slot's cards (vgc_fill_cards:
+	// the size rule, the doc at vgc_age_large in vlib/builtin/vgc_d_vgc.c.v). The stop count is
+	// read before the buffer is allocated: a stop inside that allocation ages it
+	wb_gate := 'vgc_concurrent' in g.pref.compile_defines && noscan == ''
+	if wb_gate {
+		fn_builder.writeln('\tsize_t wb_e = vgc_wb_epoch_now();')
+	}
 	fn_builder.writeln('\t${expected_styp} res = builtin____new_array_with_default${noscan}(a.len, a.cap, sizeof(${expected_elem_styp}), 0);')
 	fn_builder.writeln('\tfor (${ast.int_type_name} i = 0; i < a.len; ++i) {')
 	src_elem_expr := '((${g.styp(got_info.elem_type)}*)a.data)[i]'
 	converted_expr := g.array_interface_cast_expr(src_elem_expr, got_info.elem_type,
 		expected_info.elem_type)
 	fn_builder.writeln('\t\t((${expected_elem_styp}*)res.data)[i] = ${converted_expr};')
+	if wb_gate {
+		fn_builder.writeln('\t\tif (vgc_wb_epoch_moved(wb_e)) { vgc_fill_cards((voidptr)&((${expected_elem_styp}*)res.data)[i], sizeof(${expected_elem_styp})); }')
+	}
 	fn_builder.writeln('\t}')
 	fn_builder.writeln('\treturn res;')
 	fn_builder.writeln('}')
@@ -433,10 +445,19 @@ fn (mut g Gen) register_array_interface_repeat_fn(array_type ast.Type) string {
 	g.definitions.writeln('${g.static_non_parallel}${array_styp} ${fn_name}(${array_styp} a, ${ast.int_type_name} count);')
 	mut fn_builder := strings.new_builder(512)
 	fn_builder.writeln('${g.static_non_parallel}inline ${array_styp} ${fn_name}(${array_styp} a, ${ast.int_type_name} count) {')
+	// https://github.com/cx-home/v/issues/121 S1c: the clone allocates — as the
+	// array conversion's fill above
+	wb_gate := 'vgc_concurrent' in g.pref.compile_defines
+	if wb_gate {
+		fn_builder.writeln('\tsize_t wb_e = vgc_wb_epoch_now();')
+	}
 	fn_builder.writeln('\t${array_styp} res = builtin__array_repeat_to_depth(*(array*)&a, count, 0);')
 	fn_builder.writeln('\tif (a.len > 0) {')
 	fn_builder.writeln('\t\tfor (${ast.int_type_name} i = 0; i < res.len; ++i) {')
 	fn_builder.writeln('\t\t\t((${elem_styp}*)res.data)[i] = ${clone_fn_name}(((${elem_styp}*)a.data)[i % a.len]);')
+	if wb_gate {
+		fn_builder.writeln('\t\t\tif (vgc_wb_epoch_moved(wb_e)) { vgc_fill_cards((voidptr)&((${elem_styp}*)res.data)[i], sizeof(${elem_styp})); }')
+	}
 	fn_builder.writeln('\t\t}')
 	fn_builder.writeln('\t}')
 	fn_builder.writeln('\treturn res;')
