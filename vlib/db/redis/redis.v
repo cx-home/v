@@ -81,16 +81,23 @@ pub struct Config {
 pub mut:
 	host     string = '127.0.0.1' // Redis server host
 	port     u16    = 6379        // Redis server port
+	user     string // Redis user name (optional; without one the login is `default`)
 	password string // Redis server password (optional)
 	tls      bool   // Enable TLS/SSL connection
 	version  int @[deprecated] // ignored - RESP version auto handled in connect
 }
 
-fn resp2_auth(password string, mut db DB) ! {
-	db.version = 2
-	if password.len > 0 {
-		db.auth(password)!
-	}
+// ReplyError is an error reply from the server. Any other error of a command is
+// the connection's: no whole reply was read.
+pub struct ReplyError {
+	Error
+pub:
+	text string
+}
+
+// msg returns the server's own words.
+pub fn (e ReplyError) msg() string {
+	return e.text
 }
 
 // connect establishes a connection to a Redis server
@@ -109,39 +116,40 @@ pub fn connect(config Config) !DB {
 		db.conn = net.dial_tcp('${config.host}:${config.port}')!
 	}
 
-	// Always attempt HELLO during connect() to negotiate RESP3 (and include AUTH
-	// subcommand when a password is provided). If HELLO fails or the server
-	// doesn't support it, fall back to RESP2 and perform AUTH via the AUTH
-	// command (if a password was given).
-
-	// default version 3
-	db.version = 3
-
-	// build HELLO 3 command; include AUTH subcommand when password present
-	db.cmd_buf.clear()
-	if config.password.len > 0 {
-		// *4\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n$<pwlen>\r\n<pw>\r\n
-		db.cmd_buf << '*4\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n$${config.password.len}\r\n${config.password}\r\n'.bytes()
-	} else {
-		// *2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n
-		db.cmd_buf << '*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n'.bytes()
+	db.login(config.user, config.password) or {
+		db.close() or {}
+		return err
 	}
-
-	// send HELLO and attempt to read response. If any step fails, fallback to RESP2 + AUTH.
-	db.write_data(db.cmd_buf) or {
-		// write failed (connection error?) — fallback to RESP2 and perform AUTH if needed
-		resp2_auth(config.password, mut db)!
-		return db
-	}
-
-	// Try to read and consume HELLO response. If HELLO fails (unknown command / error),
-	// treat as not-supported and fall back to RESP2 + AUTH.
-	db.read_response() or {
-		resp2_auth(config.password, mut db)!
-		return db
-	}
-
 	return db
+}
+
+// login sends AUTH, when there is a login, and HELLO 3 in one write, and reads
+// a reply for each. They are two commands, not `HELLO 3 AUTH <user> <password>`,
+// so that a refused login and a server too old for HELLO are told apart by which
+// reply is the error, never by its words.
+fn (mut db DB) login(user string, password string) ! {
+	// AUTH with a password alone logs in as `default`; servers before redis 6
+	// know no other form.
+	named := user != '' && user != 'default'
+	has_login := named || password != ''
+	db.cmd_buf.clear()
+	if named {
+		db.cmd_buf << '*3\r\n$4\r\nAUTH\r\n$${user.len}\r\n${user}\r\n$${password.len}\r\n${password}\r\n'.bytes()
+	} else if has_login {
+		db.cmd_buf << '*2\r\n$4\r\nAUTH\r\n$${password.len}\r\n${password}\r\n'.bytes()
+	}
+	db.cmd_buf << '*2\r\n$5\r\nHELLO\r\n$1\r\n3\r\n'.bytes()
+	db.write_data(db.cmd_buf)!
+	db.version = 3
+	if has_login {
+		db.read_response()!
+	}
+	db.read_response() or {
+		if err !is ReplyError {
+			return err
+		}
+		db.version = 2
+	}
 }
 
 // close terminates the connection to Redis server
@@ -1071,7 +1079,13 @@ fn (mut db DB) read_response() !RedisValue {
 	// intermediate proxies may emit stray CR/LF bytes; skip them so we parse
 	// the actual RESP prefix correctly.
 	for {
-		read_len := db.read_data(mut db.resp_buf)!
+		read_len := db.read_data(mut db.resp_buf) or {
+			// the end of the stream is an error with no text
+			if err.msg() == '' {
+				return error('`read_response()`: the server closed the connection')
+			}
+			return err
+		}
 		if read_len != 1 {
 			return error('`read_response()`: empty response from server')
 		}
@@ -1126,7 +1140,9 @@ fn (mut db DB) read_response() !RedisValue {
 		}
 		`-` { // Error message
 			msg := db.read_response_simple_string()!
-			return error(msg)
+			return ReplyError{
+				text: msg
+			}
 		}
 		`:` { // Integer
 			return db.read_response_i64()!

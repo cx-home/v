@@ -24,6 +24,7 @@ fn main() {
 	mut db := redis.connect(redis.Config{
 		// Available Config options (none of which need to be specified if you want the defauilts):
 		// host: 'localhost' - default
+		// user: 'your_user' - default is redis's own `default` user
 		// password: 'your_password' - no default, you need to supply password if your redis server
 		//                             is set up to need one
 		// port: 6379 - default
