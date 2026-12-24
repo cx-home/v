@@ -82,6 +82,9 @@ mut:
 	cap     int
 	len     int
 	deletes u32 // count
+	// The four bytes between `deletes` and `all_deleted`, as a named field so that
+	// every header is written whole (see `map.gap_shift`).
+	gap_deletes u32
 	// array allocated (with `cap` bytes) on first deletion
 	// has non-zero element when key deleted
 	all_deleted &u8 = unsafe { nil }
@@ -218,6 +221,15 @@ mut:
 	cached_hashbits u8
 	// Used for right-shifting out used hashbits
 	shift u8
+	// The header's gaps are named fields (https://github.com/cx-home/v/issues/148).
+	// A struct literal writes named fields only, so as compiler padding these bytes
+	// kept whatever the stack held where the header was built (gcc on Linux arm64),
+	// and they share a machine word with a small number: `len` with stale bytes
+	// above it reads as an address `X_0000_0nnn`. Under vgc that word, in a global
+	// or a heap struct, rooted the object carved at a 4 GB boundary of the arenas
+	// (vgc_metadata_roots_test's dropped 245 MB list, 6 red of 80 runs). As fields
+	// they are zero in every header; sizeof(map) stays 120.
+	gap_shift u16
 	// Array storing key-values (ordered)
 	key_values DenseArray
 	// Pointer to meta-data:
@@ -228,6 +240,8 @@ mut:
 	// index in the hashmap
 	extra_metas     u32
 	has_string_keys bool
+	gap_keys_a      u8
+	gap_keys_b      u16
 	hash_fn         MapHashFn
 	key_eq_fn       MapEqFn
 	clone_fn        MapCloneFn
@@ -235,6 +249,8 @@ mut:
 pub mut:
 	// Number of key-values currently in the hashmap
 	len int
+	// Not for use: the four bytes after `len` (see `gap_shift`).
+	gap_len u32
 }
 
 @[inline]
