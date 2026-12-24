@@ -14,7 +14,14 @@
 // stay private). The gate is five live threads.
 //
 // Shape: vgc_cold_class_pack_test's with five workers (six live threads with
-// the main thread), all started before any allocates. Each allocates
+// the main thread), all started before any allocates: each worker counts
+// itself in on entry, and the main thread closes `start` only at five. A
+// thread registers at its own entry, so without the count a worker that
+// enters after `start` is closed allocates while the others have not entered:
+// below five live threads the gate keeps it private by rule
+// (cx-core-code#295), and on Linux arm64 at 4 CPUs the first two or three
+// workers then held 21 private spans each, 10x to 16x in 25 runs of 400
+// (https://github.com/cx-home/v/issues/148). Each allocates
 // one object in each of twenty size classes (16 B .. 2 KB), keeps them live,
 // and then spins until every worker has allocated. The spin is not a GC-safe
 // region, so no worker flushes its cached spans (cx-home/v#36) before the
@@ -42,7 +49,8 @@ mut:
 	bufs [][]u8
 }
 
-fn worker(start chan int, done &u64, ready chan int, release chan int, mut held Held) {
+fn worker(entered &u64, start chan int, done &u64, ready chan int, release chan int, mut held Held) {
+	stdatomic.add_u64(entered, 1)
 	_ := <-start
 	mut keep := [][]u8{cap: sizes.len}
 	for sz in sizes {
@@ -61,13 +69,17 @@ fn test_five_concurrent_threads_share_cold_spans() {
 	start := chan int{}
 	ready := chan int{}
 	release := chan int{}
+	mut entered := u64(0)
 	mut done := u64(0)
 	mut helds := []&Held{cap: nthreads}
 	mut threads := []thread{cap: nthreads}
 	for _ in 0 .. nthreads {
 		mut h := &Held{}
 		helds << h
-		threads << spawn worker(start, &done, ready, release, mut h)
+		threads << spawn worker(&entered, start, &done, ready, release, mut h)
+	}
+	// every worker is a live thread before any of them allocates
+	for stdatomic.load_u64(&entered) < u64(nthreads) {
 	}
 	gc_collect()
 	before := gc_memory_use()
