@@ -668,7 +668,22 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 			// writes p's object; `a[i].f = v` the array's buffer), so the owner's
 			// own store target is dirtied; a value struct in a local is the stack,
 			// covered by the root scan.
-			if left.expr_type.is_ptr() {
+			if g.cm_is_sumtype_smartcast(left.expr) {
+				// https://github.com/cx-home/v/issues/149: the owner is smartcast to a
+				// sum-type variant, so the field lives in the variant's box, a heap
+				// object of its own that cgen reaches as (*e->_mod__T): gate the box
+				if g.cm_is_pure_lvalue(left.expr) {
+					base := g.expr_string(left.expr)
+					g.writeln('vgc_wb_gate((voidptr)&(${base}));')
+				}
+			} else if g.table.final_sym(left.expr_type).kind == .interface {
+				// a field of an interface is stored through the interface value's
+				// field pointer, into the object behind it: gate that pointer
+				if g.cm_is_pure_lvalue(left.expr) {
+					lhs := g.expr_string(ast.Expr(left))
+					g.writeln('vgc_wb_gate((voidptr)&(${lhs}));')
+				}
+			} else if left.expr_type.is_ptr() {
 				if g.cm_is_pure_lvalue(left.expr) {
 					base := g.expr_string(left.expr)
 					g.writeln('vgc_wb_gate((voidptr)(${base}));')
@@ -779,6 +794,33 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 			}
 		}
 		else {}
+	}
+}
+
+// cm_is_sumtype_smartcast: `e` is a name or a field the enclosing scope
+// smartcasts from a sum type to one of its variants (gen_cm_write_barrier)
+fn (g &Gen) cm_is_sumtype_smartcast(e ast.Expr) bool {
+	match e {
+		ast.Ident {
+			if e.obj is ast.Var && e.obj.smartcasts.len > 0 && e.obj.orig_type != 0 {
+				return g.table.final_sym(e.obj.orig_type).kind == .sum_type
+			}
+			return false
+		}
+		ast.SelectorExpr {
+			if e.expr_type == 0 {
+				return false
+			}
+			f := e.scope.find_struct_field(smartcast_selector_expr_str(e), e.expr_type,
+				e.field_name)
+			if f == unsafe { nil } || f.smartcasts.len == 0 || f.orig_type == 0 {
+				return false
+			}
+			return g.table.final_sym(f.orig_type).kind == .sum_type
+		}
+		else {
+			return false
+		}
 	}
 }
 
