@@ -85,6 +85,26 @@ fn test_the_whole_age_scan_keeps_every_element_without_cards() {
 	assert red.len == 0, red.join('\n')
 }
 
+// a buffer under 2 KB has no card after its fill's stores: the age list keeps it
+// while it is half-built, with the list's cut on (S1b) as without it
+fn test_a_small_fill_keeps_every_element_under_the_age_cut() {
+	exe := build()
+	mut red := []string{}
+	for run in 0 .. 10 {
+		cm := if run % 2 == 0 { '0' } else { '1' }
+		cut := if run >= 8 { '0' } else { '1' }
+		o :=
+			os.execute('SITE=small VGC_YOUNG=1 VGC_CM=${cm} VGC_YOUNG_AGE_CUT=${cut} ${os.quoted_path(exe)}')
+		if o.exit_code != 0 || !o.output.contains(' bad=0') || num(o.output, 'minors') < 20 {
+			red << 'run ${run} cm=${cm} cut=${cut}: rc=${o.exit_code} ${o.output.trim_space()}'
+		}
+		if run == 0 || run == 8 {
+			println('small ${o.output.trim_space()}')
+		}
+	}
+	assert red.len == 0, red.join('\n')
+}
+
 fn testsuite_end() {
 	os.rm(exe_path()) or {}
 }

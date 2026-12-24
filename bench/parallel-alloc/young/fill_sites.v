@@ -8,7 +8,8 @@
 // by the junk allocated after the fill. Prints `site=.. bad=..`, exits 1 on bad > 0.
 // SITE: adefault ([][]u64{len: n, init: a}), mdefault ([]map{len: n, init: m}), repeat
 // ([[..]].repeat(n)), keys (map.keys(), string keys), mclone (map.clone(), string keys),
-// conv ([]Iface from []T through an array conversion), irepeat ([]Iface.repeat(n)).
+// conv ([]Iface from []T through an array conversion), irepeat ([]Iface.repeat(n)),
+// small (the array default on buffers under 2 KB: the age list's part, no card).
 // VGC_FILL_CARDS=0: no card after a fill (the red arm). VGC_AGE_SCAN_LARGE=1: the age scan
 // reads large objects whole again.
 module main
@@ -201,6 +202,44 @@ fn site_irepeat(n int) int {
 	return bad
 }
 
+// SITE=small: the array default's fill on a buffer UNDER 2 KB (40 elements of
+// 32 bytes), many times, a ring of 256 of them kept and checked when one leaves
+// it: such a buffer has no card after its stores — the age list keeps it while
+// it is half-built (young at a minor's start, or on the list that minor read),
+// and the list's cut (S1b) must not drop it then.
+@[noinline]
+fn small_one(proto []u64) [][]u64 {
+	return [][]u64{len: 40, init: proto}
+}
+
+@[noinline]
+fn small_bad(a [][]u64) int {
+	mut bad := 0
+	for k in 0 .. a.len {
+		if a[k].len != 4 || a[k][0] != 11 || a[k][3] != 44 {
+			bad++
+		}
+	}
+	return bad
+}
+
+@[noinline]
+fn site_small(n int) int {
+	proto := [u64(11), 22, 33, 44]
+	mut ring := [][][]u64{len: 256}
+	mut bad := 0
+	for i in 0 .. n {
+		at := i & 255
+		bad += small_bad(ring[at])
+		ring[at] = small_one(proto)
+	}
+	churn(2)
+	for at in 0 .. 256 {
+		bad += small_bad(ring[at])
+	}
+	return bad
+}
+
 fn main() {
 	site := os.getenv_opt('SITE') or { 'adefault' }
 	n := os.getenv_opt('N') or { '200000' }.int()
@@ -216,10 +255,11 @@ fn main() {
 		'mclone' { site_mclone(n) }
 		'conv' { site_conv(n) }
 		'irepeat' { site_irepeat(n) }
+		'small' { site_small(n / 2) }
 		else { -1 }
 	}
 
-	println('site=${site} n=${n} minors=${vgc_minor_cycles_count() - m0} fill_cards=${vgc_fill_cards_count() - c0} large_skipped=${vgc_young_large_skipped_count()} bad=${bad}')
+	println('site=${site} n=${n} minors=${vgc_minor_cycles_count() - m0} fill_cards=${vgc_fill_cards_count() - c0} large_skipped=${vgc_young_large_skipped_count()} cut=${vgc_young_age_cut_count()} bad=${bad}')
 	if bad != 0 {
 		exit(1)
 	}
