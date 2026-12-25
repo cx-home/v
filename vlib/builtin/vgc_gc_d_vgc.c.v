@@ -6457,11 +6457,14 @@ fn vgc_scan_stack_words(lo usize, hi usize, w int) {
 		if val == 0 {
 			continue
 		}
-		// (the closure range may lie in a gap: a closure word goes on)
-		if (val - glo < glen || val - g2lo < g2len) && val - clo >= clen {
-			continue
-		}
 		if val - alo < alen {
+			// a gap lies inside the arenas' bounds: a word outside them pays
+			// nothing for this test (the regime off: stacks 137 K -> 172 K
+			// instructions a cycle with the test in front of the bounds).
+			// The closure range may lie in a gap: a closure word goes on.
+			if (val - glo < glen || val - g2lo < g2len) && val - clo >= clen {
+				continue
+			}
 			if l.tab == unsafe { nil } && !l.over {
 				vgc_srl_slot_init(w)
 			}
