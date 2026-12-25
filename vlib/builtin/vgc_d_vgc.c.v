@@ -2066,11 +2066,6 @@ __global vgc_perm_cand_retired = usize(0)
 // start-up set
 __global vgc_perm_lo = usize(0)
 __global vgc_perm_hi = usize(0)
-// one bit per page of [vgc_perm_lo, vgc_perm_hi): the pages of the permanent
-// spans (vgc_perm_promote), so a store into a page no permanent span covers
-// returns from the barrier after two loads, without the span lookup
-__global vgc_perm_pages = &u64(unsafe { nil })
-__global vgc_perm_pages_n = usize(0)
 // what the generated C's inline gate tests before calling vgc_wb_store (cgen
 // cheaders, vgc_wb_gate): the range [vgc_wb_lo, +vgc_wb_len) a store must land
 // in to need the barrier — empty before the promotion, the permanent range
@@ -2702,10 +2697,11 @@ pub fn vgc_last_full_probe() (u64, u64, u64) {
 	return vgc_mark_last_ns, vgc_full_marked, vgc_perm_bytes
 }
 
-// vgc_perm_pages_bytes reports the permanent range's page bitmap (bytes); a
-// promotion that widens the range replaces it (cx-home/v#107 L3).
+// vgc_perm_pages_bytes reports what the permanent range keeps beside its two
+// bounds (bytes): nothing — the page bitmap over the range is gone
+// (https://github.com/cx-home/v/issues/121 S5a, vgc_perm_range_set's doc).
 pub fn vgc_perm_pages_bytes() u64 {
-	return u64(vgc_perm_pages_n) * 8
+	return 0
 }
 
 // vgc_cm_verify_missed_count reports the objects -d vgc_cm_verify found

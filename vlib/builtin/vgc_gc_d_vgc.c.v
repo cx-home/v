@@ -2956,47 +2956,21 @@ fn vgc_perm_promote_scan(epoch bool) {
 }
 
 // vgc_perm_range_set (STW): the permanent range [lo, hi) — the barrier gate's
-// length in the permanent regime alone, and the page bitmap over the range.
-// The promotion and the deferred promotion (cx-home/v#115) both widen it.
+// length in the permanent regime alone. The promotion and the deferred
+// promotion (cx-home/v#115) both widen it. The range keeps its two bounds and
+// nothing sized by its span (https://github.com/cx-home/v/issues/121 S5a): it
+// kept a page bitmap, one bit a page of [lo, hi), that no code had read since
+// the barrier's gate moved to the chunk cards (lever 10), and under VGC_YOUNG=1
+// the range runs from a general arena to the nursery's reservation — 494 GB
+// apart in cx's string-of-page loop, a bitmap of 7,534,800 bytes allocated and
+// zeroed whole inside the first full cycle's stop (7 MB of the peak, 400 us of
+// that stop). vgc_young_range_bitmap_test.v.
 fn vgc_perm_range_set(lo usize, hi usize) {
 	vgc_perm_lo = lo
 	vgc_perm_hi = hi
 	// the gate's range in the permanent regime alone (vgc_wb_set, at this
 	// stop's end); the cards are the chunk tables' (vgc_chunk_cards, lever 10)
 	vgc_perm_len = hi - lo
-	// the page bitmap over the range (a promotion that widened the range
-	// takes a fresh one and frees the old: nothing reads the bitmap outside
-	// this stop since the barrier's gate moved to the chunk cards (lever 10),
-	// so no mutator holds it — cx-home/v#107 L3, a later epoch per load)
-	if hi > lo {
-		npg := (hi - lo + vgc_page_size - 1) / vgc_page_size
-		nwords := (npg + 63) / 64
-		if nwords > vgc_perm_pages_n || vgc_perm_pages == unsafe { nil } {
-			if vgc_perm_pages != unsafe { nil } {
-				C.vgc_os_free(voidptr(vgc_perm_pages), vgc_perm_pages_n * 8)
-			}
-			vgc_perm_pages = unsafe { &u64(C.vgc_os_alloc(nwords * 8)) }
-			vgc_perm_pages_n = if vgc_perm_pages != unsafe { nil } { nwords } else { 0 }
-		}
-		if vgc_perm_pages != unsafe { nil } {
-			unsafe { C.memset(vgc_perm_pages, 0, nwords * 8) }
-			for i in 0 .. vgc_heap.nspans {
-				span := unsafe { vgc_heap.allspans[i] }
-				if span == unsafe { nil } || !span.in_use || span.perm == 0 {
-					continue
-				}
-				p0 := (span.base - lo) / vgc_page_size
-				for k in 0 .. usize(span.npages) {
-					pg := p0 + k
-					if pg < npg {
-						unsafe {
-							vgc_perm_pages[pg / 64] |= u64(1) << (pg % 64)
-						}
-					}
-				}
-			}
-		}
-	}
 }
 
 // https://github.com/cx-home/v/issues/113: the number of objects the last
