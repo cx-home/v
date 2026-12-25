@@ -12491,6 +12491,12 @@ fn vgc_find_span(ptr voidptr) &VGC_Span {
 @[noinline]
 fn vgc_find_span_far(ptr voidptr) &VGC_Span {
 	addr := usize(ptr)
+	// https://github.com/cx-home/v/issues/121 S5b: an address between the
+	// general arenas and the nursery's reserve is in no arena (vgc_gap_lo)
+	glo := vgc_gap_lo
+	if addr - glo < vgc_arena_gap_len(glo) || addr - vgc_nursery_end < vgc_arena_gap2_len(vgc_gap_hi) {
+		return unsafe { nil }
+	}
 	arena_idx := vgc_find_arena(addr)
 	if arena_idx < 0 {
 		return unsafe { nil }
