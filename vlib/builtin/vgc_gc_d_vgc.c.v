@@ -8160,7 +8160,7 @@ fn vgc_mark_scan_obj(obj_addr usize, w int, mut cur VGC_ScanCur) {
 			// the arena before the last: the two change places
 			tb := abase
 			tc := acover
-			tm := amap
+			mut tm := unsafe { amap }
 			abase = bbase
 			acover = bcover
 			amap = bmap
