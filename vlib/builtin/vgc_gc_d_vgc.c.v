@@ -4942,7 +4942,7 @@ fn vgc_gctrace_emit() {
 	// cx-home/v#62: at VGC_GCTRACE=2, the cycle's pacing answer and its inputs — the threads the
 	// ~1 MB stamp counted, the threads over 64 KB at this stop and the stop before, the live
 	// mutators, the process's CPU since the stop before in percent of a core and the threads the
-	// headroom is paced by (vgc_take_turns), one thread or several (level 1 keeps one line per
+	// headroom is paced by (vgc_apart_next), one thread or several (level 1 keeps one line per
 	// collection)
 	if vgc_gctrace >= 2 {
 		// under the stop: the collector's own writer, never fprintf (a stopped mutator may hold
@@ -9712,28 +9712,56 @@ fn vgc_acct_stop_max() u64 {
 	return top
 }
 
-// vgc_take_turns says whether the allocating threads ran one at a time since the last stop
-// (https://github.com/cx-home/cx-platform-agent/issues/117): the time they were not parked, summed
-// (vgc_run_pct), is under pct percent of the interval. Threads that hand work to each other over a
-// channel both pass the 64 KB count, but one runs while the other waits, and the garbage grows at
-// one thread's pace. Counted as two, cx's agent loop and its helper took 12 MB of headroom over a
-// 3 MB live set, for 2. A thread that waits for a core is not parked, so two that run side by side
-// read 200 on a busy box too, where their CPU time reads as little as one core's. A thread that
-// blocks outside a GC-safe region, or spins on a channel, reads as running, and its program paces
-// by the number of its threads as before.
+// vgc_apart_stop and vgc_apart_next say whether the allocating threads do work of their own or take
+// turns (https://github.com/cx-home/cx-platform-agent/issues/117). Threads that hand work to each
+// other over a channel both pass the 64 KB count, but one runs while the other waits, and the
+// garbage grows at one thread's pace. Counted as two, cx's agent loop and its helper took 12 MB of
+// headroom over a 3 MB live set, for 2.
 //
-// What the answer changes: the headroom's thread counts (vgc_pace_threads, nt and nts in
-// vgc_update_trigger), the flush of the threads that take turns (vgc_acct_flush_cur) and how the
-// blocked rule reads them. The slow threads' flush, the stashes, the shared spans and the lifts go
-// by vgc_acct_threads. A smaller headroom costs collections: such a program pays CPU for memory.
+// A stop shows work of their own in two ways. Either the threads ran at the same time: the time
+// they were not parked, summed (vgc_run_pct), is pct percent of the interval or more. A thread
+// that waits for a core is not parked, so two side by side read 200 on a busy box too; the process
+// must have used half a core, for a thread that blocks outside a GC-safe region reads as running.
+// Or they mostly waited, for time or IO and not for each other: under a quarter of a core each,
+// and under nine tenths of one in all. Without a process clock every stop reads so.
+//
+// One stop is a sample, and the several-thread headroom lasts at least vgc_pace_exit_stops stops, so
+// the answer is a score: up by one for such a stop, down by two for another, and from
+// vgc_apart_line on the threads pace by their number, as before. In 155 runs of cx's agent program
+// (28 cores, load 13 to 40) such stops came at most three or six in a row, by the two ways; in
+// programs that run in parallel, 75 and more.
+//
+// Below the line the threads pace as one. What that changes: the headroom's thread counts
+// (vgc_pace_threads, nt and nts in vgc_update_trigger), the flush of the counted threads
+// (vgc_acct_flush_cur) and how the blocked rule reads them. The slow threads' flush, the stashes,
+// the shared spans and the lifts go by vgc_acct_threads. A smaller headroom costs collections: such
+// a program pays CPU for memory, near what one thread doing the work alone pays (a ring of eight
+// over 1 MB: 14 to 28 percent more instructions than one thread, 1.5 times those of the
+// several-thread headroom).
+const vgc_apart_line = 8
+const vgc_apart_start = 6 // two such stops from the start are enough
+
 @[inline]
-fn vgc_take_turns(run_pct u64, pct u64) bool {
-	return pct > 0 && run_pct < pct
+fn vgc_apart_stop(run_pct u64, cores_pct u64, counted int, pct u64) bool {
+	if run_pct >= pct && cores_pct >= 50 {
+		return true
+	}
+	return cores_pct < 90 && cores_pct < 25 * u64(counted)
+}
+
+@[inline]
+fn vgc_apart_next(score int, apart bool) int {
+	if apart {
+		return if score < 2 * vgc_apart_line { score + 1 } else { score }
+	}
+	return if score > 2 { score - 2 } else { 0 }
 }
 
 // vgc_run_pct is the time the allocating threads (vgc_acct_threads' rule) were not parked in a
-// GC-safe wait over the interval from vgc_gc_last_end to vgc_gc_t0, summed and in percent of the interval.
-// World stopped.
+// GC-safe wait over the interval from vgc_gc_last_end to vgc_gc_t0, summed and in percent of the
+// interval; 0 without an interval. World stopped. It is a pacing input and may be off: a thread
+// parked for more than 35 minutes reads as running, and the waits during a concurrent cycle's
+// middle, which lie past vgc_gc_t0, count as waits of the interval.
 fn vgc_run_pct(floor u64) u64 {
 	if vgc_gc_t0 <= vgc_gc_last_end {
 		return 0
@@ -9770,48 +9798,38 @@ fn vgc_run_reset(now u64) {
 	}
 }
 
-// vgc_turns_wait_next is the score, after one more stop, of stops that found the allocating
-// threads blocked and running under half the time between them all: up by one for such a stop, down by
-// three for another, within 0 and twice vgc_turns_wait_line. From the line on the threads mostly
-// wait, for time or for IO and not for each other, and pace by their number as before. Such
-// threads read so at stop after stop; a program that takes turns and waits on a server now and
-// then, a few times in a row.
-const vgc_turns_wait_pct = u64(50)
-const vgc_turns_wait_line = 12
-
-@[inline]
-fn vgc_turns_wait_next(score int, waits bool) int {
-	if waits {
-		return if score < 2 * vgc_turns_wait_line { score + 1 } else { score }
-	}
-	return if score > 3 { score - 3 } else { 0 }
-}
-
-// vgc_take_turns_selftest checks the rules above (bench/parallel-alloc/vgc_pace_turns_test.v):
-// 0 = ok, else the number of the first failed case.
-pub fn vgc_take_turns_selftest() u32 {
-	if !vgc_take_turns(103, 120) || !vgc_take_turns(5, 120) {
+// vgc_apart_selftest checks the rules above (bench/parallel-alloc/vgc_pace_turns_test.v): 0 = ok,
+// else the number of the first failed case.
+pub fn vgc_apart_selftest() u32 {
+	// two that take turns; with a spin now and then
+	if vgc_apart_stop(100, 97, 2, 150) || vgc_apart_stop(137, 122, 2, 150) {
 		return 1
 	}
-	if vgc_take_turns(200, 120) || vgc_take_turns(120, 120) {
+	// two side by side, on a busy box too
+	if !vgc_apart_stop(200, 185, 2, 150) || !vgc_apart_stop(200, 98, 2, 150) {
 		return 2
 	}
-	// off, no process clock, no interval
-	if vgc_take_turns(100, 0) {
+	// two blocked outside a region read as running but use no core: they wait
+	if !vgc_apart_stop(212, 4, 2, 150) {
 		return 3
 	}
-	// one stop in ten busy: over the line and staying there; six waits between two busy stops: never
-	mut score := 0
+	// four that sleep between steps; eight that pass a token
+	if !vgc_apart_stop(92, 82, 4, 150) || vgc_apart_stop(95, 97, 8, 150) {
+		return 4
+	}
+	// one stop in ten the other way does not end it
+	mut score := vgc_apart_start
 	for i in 0 .. 100 {
-		score = vgc_turns_wait_next(score, i % 10 != 9)
-		if i > 20 && score < vgc_turns_wait_line {
+		score = vgc_apart_next(score, i % 10 != 9)
+		if i > 4 && score < vgc_apart_line {
 			return 5
 		}
 	}
+	// six in a row between two turns never reach the line
 	score = 0
 	for i in 0 .. 100 {
-		score = vgc_turns_wait_next(score, i % 8 < 6)
-		if score >= vgc_turns_wait_line {
+		score = vgc_apart_next(score, i % 9 < 6)
+		if score >= vgc_apart_line {
 			return 6
 		}
 	}
@@ -10835,14 +10853,13 @@ fn vgc_update_trigger() {
 		turns_wall = vgc_gc_t0 - vgc_gc_last_end
 	}
 	run_pct := vgc_run_pct(vgc_acct_flush_min)
+	cores_pct := if turns_wall > 0 { turns_cpu * 100 / turns_wall } else { u64(0) }
 	nt_all := nt
-	if nt_all > 1 || vgc_acct_threads > 1 {
-		all := if vgc_acct_threads > nt_all { vgc_acct_threads } else { nt_all }
-		vgc_turns_wait = vgc_turns_wait_next(vgc_turns_wait, vgc_mutators_blocked(turns_cpu,
-			turns_wall, all, true) && run_pct < vgc_turns_wait_pct)
+	counted := if vgc_acct_threads > nt_all { vgc_acct_threads } else { nt_all }
+	if counted > 1 && vgc_heap.gc_cycle > 0 && turns_wall > 0 {
+		vgc_apart = vgc_apart_next(vgc_apart, vgc_apart_stop(run_pct, cores_pct, counted, vgc_turns_pct))
 	}
-	turns := vgc_heap.gc_cycle > 0 && vgc_turns_wait < vgc_turns_wait_line
-		&& vgc_take_turns(run_pct, vgc_turns_pct)
+	turns := vgc_turns_pct > 0 && vgc_heap.gc_cycle > 0 && counted > 1 && vgc_apart < vgc_apart_line
 	vgc_pace_threads_prev = vgc_pace_threads
 	vgc_pace_threads = vgc_acct_threads
 	if turns {
@@ -10878,7 +10895,7 @@ fn vgc_update_trigger() {
 	one := vgc_heap.gc_cycle == 0 || vgc_pace_exit(counts_one, vgc_paced_one, vgc_pace_quiet, vgc_pace_exit_stops)
 	vgc_paced_one = one
 	vgc_trace_pace_nt = nt
-	vgc_trace_cores = if turns_wall > 0 { turns_cpu * 100 / turns_wall } else { u64(0) }
+	vgc_trace_cores = cores_pct
 	vgc_trace_run = run_pct
 	vgc_trace_pace_one = one
 	if vgc_headroom_adaptive_floor && !vgc_headroom_pinned && vgc_headroom_live_pct > 0 {

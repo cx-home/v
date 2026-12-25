@@ -458,7 +458,8 @@ mut:
 	// https://github.com/cx-home/cx-platform-agent/issues/117: the microseconds this thread has
 	// spent in GC-safe waits since the last stop, modulo 2^32 (vgc_run_pct). While `parked_open`
 	// (inside a region) the entry's time is subtracted and the exit's not yet added. The owner writes
-	// both; the collector reads and resets them with the world stopped. In the padding: the slot
+	// both; the collector reads and resets them with the world stopped. A thread the stop catches
+	// between the two writes misreads until the next stop's reset. In the padding: the slot
 	// is held to nine lines (vgc_thread_slot_size_test)
 	parked_open bool
 	parked_us   u32
@@ -11033,13 +11034,13 @@ __global vgc_acct_fast_idx = int(-1)
 __global vgc_acct_share_div = u64(10)
 __global vgc_acct_stop_top = u64(0)
 // https://github.com/cx-home/cx-platform-agent/issues/117: allocating threads whose time out of
-// GC-safe waits since the last stop adds up to under this percent of it take turns, and pace as
-// one (vgc_take_turns doc); 0 = they pace by their number alone, as before (VGC_TURNS_PCT)
-__global vgc_turns_pct = u64(120)
+// GC-safe waits adds up to this percent of the interval or more ran together (vgc_apart_stop doc);
+// 0 = the threads pace by their number alone, as before (VGC_TURNS_PCT)
+__global vgc_turns_pct = u64(150)
+// the score of the stops that found the allocating threads at work of their own
+__global vgc_apart = int(vgc_apart_start)
 // vgc_acct_threads as the headroom is paced by it, at the last stop and the one before
 __global vgc_pace_threads = int(0)
-// the score of the stops that found the allocating threads mostly waiting (vgc_turns_wait_next)
-__global vgc_turns_wait = int(0)
 __global vgc_pace_threads_prev = int(0)
 // cx-examples#249: the bytes the stop's fold found allocated and not flushed (all threads, and
 // the most one thread held) — the allocation the trigger did not see in the interval the stop

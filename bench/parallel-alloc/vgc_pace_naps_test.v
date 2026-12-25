@@ -1,7 +1,7 @@
 // vgc_pace_naps_test.v — threads that sleep between their steps go on reading as blocked
 // (https://github.com/cx-home/cx-platform-agent/issues/117).
 //
-// The pacer takes threads that run one at a time for one thread (vgc_take_turns). The
+// The pacer takes threads that run one at a time for one thread (vgc_apart_next). The
 // blocked rule (vgc_mutators_blocked) must go on counting them all: threads that allocate and
 // mostly wait, beside which a dear collection says nothing about the program's own pace, so it
 // must not raise the headroom. Counted as one it was off, and four such threads over 8 MB took

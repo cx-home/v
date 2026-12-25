@@ -16,7 +16,7 @@
 //   - the same two threads running side by side still read as several (one=0) on nine pace lines
 //     in ten over the middle of their run, and their time out of waits adds up to at least 180
 //     percent of the interval (run=) on nine in ten, on a loaded box too.
-// The pure rule is graded by vgc_take_turns_selftest.
+// The pure rule is graded by vgc_apart_selftest.
 //
 // Run: ./v test bench/parallel-alloc/vgc_pace_turns_test.v
 module main
@@ -192,8 +192,8 @@ fn test_the_rule() {
 	if os.getenv('VGC_PT_CHILD') != '' {
 		return
 	}
-	rc := vgc_take_turns_selftest()
-	assert rc == 0, 'vgc_take_turns_selftest check ${rc}'
+	rc := vgc_apart_selftest()
+	assert rc == 0, 'vgc_apart_selftest check ${rc}'
 }
 
 fn test_threads_that_take_turns_pace_as_one() {
