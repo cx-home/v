@@ -4948,6 +4948,15 @@ fn vgc_gctrace_emit() {
 		C.vgc_gctrace_pace(u64(vgc_heap.gc_cycle), u64(vgc_trace_pace_nt), u64(vgc_acct_threads),
 			u64(vgc_acct_threads_prev), u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads)),
 			u64(if vgc_trace_pace_one { 1 } else { 0 }))
+		// the process's CPU since the stop before, in percent of a core, and the threads the headroom
+		// is paced by (vgc_take_turns)
+		C.vgc__ws(c'[gc ')
+		C.vgc__wdec(u64(vgc_heap.gc_cycle))
+		C.vgc__ws(c'] turns cores=')
+		C.vgc__wdec(vgc_trace_cores)
+		C.vgc__ws(c' paced=')
+		C.vgc__wdec(u64(vgc_pace_threads))
+		C.vgc__ws(c'\n')
 	}
 	if vgc_gctrace >= 2 {
 		// cx-examples#249: what the trigger did not see in the interval this stop ended
@@ -9710,6 +9719,82 @@ fn vgc_acct_stop_max() u64 {
 	return top
 }
 
+// vgc_take_turns says whether the program's threads ran one at a time since the last stop
+// (https://github.com/cx-home/cx-platform-agent/issues/117): cpu_ns, the process's CPU time over
+// the mutator interval_ns, is under pct percent of one core. Threads that hand work to each other
+// over a channel both pass the 64 KB count, but one runs while the other waits, and the garbage
+// grows at one thread's pace. Counted as two, cx's agent loop and its helper took 12 MB of headroom
+// over a 3 MB live set, for 2. The CPU tells them from threads that run together, and a busy box
+// does not blur it, as it would a look at who is awake at the stop: two that take turns read 94 to
+// 103 percent, two side by side 124 and more. False when the rule is off (pct 0) or a clock was
+// not read. The answer goes to the headroom alone (vgc_pace_threads): the flushes, the stashes, the
+// shared spans and the blocked rule read every allocating thread (vgc_acct_threads). A smaller
+// headroom costs collections, so such a program pays CPU for the memory.
+@[inline]
+fn vgc_take_turns(cpu_ns u64, interval_ns u64, pct u64) bool {
+	return pct > 0 && cpu_ns > 0 && interval_ns > 0 && cpu_ns * 100 < interval_ns * pct
+}
+
+// vgc_turns_busy says whether threads that take turns kept nine tenths of a core busy: one of them
+// always ran, so they were not blocked, however many wait for their turn (vgc_mutators_blocked asks
+// for a quarter of a core from each).
+@[inline]
+fn vgc_turns_busy(cpu_ns u64, interval_ns u64) bool {
+	return cpu_ns * 10 >= interval_ns * 9
+}
+
+// vgc_turns_wait_next is the score, after one more stop, of stops that found the allocating
+// threads blocked and no core busy: up by one for such a stop, down by three for another, within 0 and
+// twice vgc_turns_wait_line. From the line on the threads mostly wait, for time or for IO and not
+// for each other, and pace by their number as before: four that sleep between steps over 8 MB
+// would pay 2.6 times the instructions for 7 MB less. Such threads read so at stop after stop;
+// cx's agent program, which waits on its server now and then, at six in a row at most.
+const vgc_turns_wait_line = 12
+
+@[inline]
+fn vgc_turns_wait_next(score int, waits bool) int {
+	if waits {
+		return if score < 2 * vgc_turns_wait_line { score + 1 } else { score }
+	}
+	return if score > 3 { score - 3 } else { 0 }
+}
+
+// vgc_take_turns_selftest checks the rules above (bench/parallel-alloc/vgc_pace_turns_test.v):
+// 0 = ok, else the number of the first failed case.
+pub fn vgc_take_turns_selftest() u32 {
+	ms := u64(1000 * 1000)
+	if !vgc_take_turns(103 * ms, 100 * ms, 115) || !vgc_take_turns(5 * ms, 100 * ms, 115) {
+		return 1
+	}
+	if vgc_take_turns(124 * ms, 100 * ms, 115) || vgc_take_turns(115 * ms, 100 * ms, 115) {
+		return 2
+	}
+	// off, no process clock, no interval
+	if vgc_take_turns(100 * ms, 100 * ms, 0) || vgc_take_turns(0, 100 * ms, 115)
+		|| vgc_take_turns(100 * ms, 0, 115) {
+		return 3
+	}
+	if !vgc_turns_busy(95 * ms, 100 * ms) || vgc_turns_busy(82 * ms, 100 * ms) {
+		return 4
+	}
+	// one stop in ten busy: over the line and staying there; six waits between two busy stops: never
+	mut score := 0
+	for i in 0 .. 100 {
+		score = vgc_turns_wait_next(score, i % 10 != 9)
+		if i > 20 && score < vgc_turns_wait_line {
+			return 5
+		}
+	}
+	score = 0
+	for i in 0 .. 100 {
+		score = vgc_turns_wait_next(score, i % 8 < 6)
+		if score >= vgc_turns_wait_line {
+			return 6
+		}
+	}
+	return 0
+}
+
 // vgc_acct_share_count: the threads of b[0..n] over `floor` that vgc_acct_share counts (the
 // stop's count over a list; vgc_acct_share_selftest).
 fn vgc_acct_share_count(b &u64, n int, floor u64, div u64) int {
@@ -10717,28 +10802,59 @@ fn vgc_update_trigger() {
 	if vgc_headroom_per_thread && vgc_heap.gc_cycle > 0 {
 		nt = vgc_alloc_threads()
 	}
+	// https://github.com/cx-home/cx-platform-agent/issues/117: threads that take turns are one here
+	mut turns_cpu := u64(0)
+	if vgc_gc_proc_cpu_end != 0 && vgc_gc_proc_cpu_t0 > vgc_gc_proc_cpu_end {
+		turns_cpu = vgc_gc_proc_cpu_t0 - vgc_gc_proc_cpu_end
+	}
+	mut turns_wall := u64(0)
+	if vgc_gc_t0 > vgc_gc_last_end {
+		turns_wall = vgc_gc_t0 - vgc_gc_last_end
+	}
+	nt_all := nt
+	if nt_all > 1 || vgc_acct_threads > 1 {
+		all := if vgc_acct_threads > nt_all { vgc_acct_threads } else { nt_all }
+		vgc_turns_wait = vgc_turns_wait_next(vgc_turns_wait, vgc_mutators_blocked(turns_cpu,
+			turns_wall, all, true) && !vgc_turns_busy(turns_cpu, turns_wall))
+	}
+	turns := vgc_heap.gc_cycle > 0 && vgc_turns_wait < vgc_turns_wait_line
+		&& vgc_take_turns(turns_cpu, turns_wall, vgc_turns_pct)
+	vgc_pace_threads_prev = vgc_pace_threads
+	vgc_pace_threads = vgc_acct_threads
+	if turns {
+		if nt > 1 {
+			nt = 1
+		}
+		if vgc_pace_threads > 1 {
+			vgc_pace_threads = 1
+		}
+	}
 	// cx-private#2040: the per-thread scaling below reads the threads that allocated
 	// (vgc_scale_threads), not the ~1 MB stamp alone; nt stays the stamp for the trace
 	mut nts := nt
+	mut nts_all := nt_all
 	if vgc_headroom_per_thread && vgc_heap.gc_cycle > 0 {
-		nts = vgc_scale_threads(nt, vgc_acct_threads, vgc_acct_threads_prev, vgc_scale_last)
+		nts = vgc_scale_threads(nt, vgc_pace_threads, vgc_pace_threads_prev, vgc_scale_last)
+		nts_all = vgc_scale_threads(nt_all, vgc_acct_threads, vgc_acct_threads_prev, vgc_scale_last_all)
 	}
 	vgc_scale_last = nts
+	vgc_scale_last_all = nts_all
 	// cx-home/v#62: one allocating thread is one by both counts (vgc_pace_one_thread)
 	// https://github.com/cx-home/v/issues/94: a burst within the window stands as the stop before
 	pcyc := u64(vgc_heap.gc_cycle)
-	pprev := vgc_pace_prev_window(vgc_acct_threads_prev, pcyc, vgc_pace_several_at, vgc_pace_enter_window)
-	counts_one := vgc_pace_one_thread(nt, vgc_acct_threads, pprev,
+	pprev := vgc_pace_prev_window(vgc_pace_threads_prev, pcyc, vgc_pace_several_at, vgc_pace_enter_window)
+	counts_one := vgc_pace_one_thread(nt, vgc_pace_threads, pprev,
 		int(C.vgc_atomic_load_u32(&vgc_heap.live_threads)), vgc_paced_one, pcyc)
-	if vgc_acct_threads > 1 && pcyc > 0 {
+	if vgc_pace_threads > 1 && pcyc > 0 {
 		vgc_pace_several_at = pcyc
 	}
 	// https://github.com/cx-home/cx-platform-store/issues/29: after several, k quiet stops in a
 	// row before the quarter comes back (vgc_pace_exit)
-	vgc_pace_quiet = vgc_pace_quiet_next(vgc_pace_quiet, nt, vgc_acct_threads)
+	vgc_pace_quiet = vgc_pace_quiet_next(vgc_pace_quiet, nt, vgc_pace_threads)
 	one := vgc_heap.gc_cycle == 0 || vgc_pace_exit(counts_one, vgc_paced_one, vgc_pace_quiet, vgc_pace_exit_stops)
 	vgc_paced_one = one
 	vgc_trace_pace_nt = nt
+	vgc_trace_cores = if turns_wall > 0 { turns_cpu * 100 / turns_wall } else { u64(0) }
 	vgc_trace_pace_one = one
 	if vgc_headroom_adaptive_floor && !vgc_headroom_pinned && vgc_headroom_live_pct > 0 {
 		// cx-home/v#14, cx-private#1886: ONE allocating thread paces to Go's
@@ -10850,8 +10966,9 @@ fn vgc_update_trigger() {
 		over := cost * vgc_overhead_grow_div > interval
 		// https://github.com/cx-home/cx-private/issues/2037 M3: a reading while the allocating
 		// threads were blocked reads cheap: the floor's cap holds and hr halves (vgc_pace_blocked
-		// doc). The threads: the scaling's count or, when more, those over 64 KB at this stop.
-		mut nblk := nts
+		// doc). The threads: the scaling's count or, when more, those over 64 KB at this stop, those
+		// that take turns too.
+		mut nblk := nts_all
 		if vgc_acct_threads > nblk {
 			nblk = vgc_acct_threads
 		}
@@ -10860,8 +10977,11 @@ fn vgc_update_trigger() {
 		if blocked {
 			vgc_pace_blocked_count++
 		}
+		// threads that take turns and keep a core busy between them (vgc_turns_busy) are not blocked:
+		// their dear reading holds hr where it is, and the one-thread lift below may take it
+		blocked_busy := blocked && turns && vgc_turns_busy(mut_cpu, interval)
 		expensive := over && !blocked
-		cheap := blocked || (!over && cost * vgc_overhead_shrink_div < interval)
+		cheap := (blocked && !(blocked_busy && over)) || (!over && cost * vgc_overhead_shrink_div < interval)
 		if expensive {
 			hr *= 2 // GC overhead > ~2%: buy throughput with space
 			vgc_headroom_floor_capped = false
@@ -10889,7 +11009,8 @@ fn vgc_update_trigger() {
 		// cx-examples#249: many slow threads are not one allocating thread (vgc_one_lift_applies)
 		// cx-core-code#396: the lift reads its own reading of the cycle (vgc_one_lift_reading)
 		lift_k := if vgc_one_lifted { vgc_one_lift_k(marked) } else { u64(1) }
-		lexp, lcheap := vgc_one_lift_reading(cost, interval, vgc_one_lifted, lift_k, blocked)
+		lexp, lcheap := vgc_one_lift_reading(cost, interval, vgc_one_lifted, lift_k,
+			blocked && !blocked_busy)
 		lift_live := u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads))
 		// https://github.com/cx-home/v/issues/136: many fast threads (vgc_many_fast_min doc,
 		// vgc_d_vgc.c.v) — the same reading, so a lifted pacer is judged as the quarter would read
@@ -11226,6 +11347,14 @@ fn vgc_update_trigger() {
 	vgc_acct_flush_cur = vgc_acct_flush
 	if vgc_acct_flush_div > 0 && vgc_acct_threads > 1 && goal > marked {
 		mut f := (goal - marked) / vgc_acct_flush_div
+		// threads that take turns reach the trigger as one does, and a finer flush only adds
+		// collections; together they still hide half the budget at most
+		if vgc_pace_threads < 2 {
+			tf := (goal - marked) / (2 * u64(vgc_acct_threads))
+			if tf > f {
+				f = tf
+			}
+		}
 		if f < vgc_acct_flush_min {
 			f = vgc_acct_flush_min
 		}

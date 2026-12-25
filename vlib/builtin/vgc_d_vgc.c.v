@@ -5428,6 +5428,11 @@ pub fn vgc_init() {
 		asd := C.atoll(asd_env)
 		vgc_acct_share_div = if asd > 0 { u64(asd) } else { u64(0) }
 	}
+	tpc_env := C.getenv(c'VGC_TURNS_PCT')
+	if tpc_env != unsafe { nil } {
+		tpc := C.atoll(tpc_env)
+		vgc_turns_pct = if tpc > 0 { u64(tpc) } else { u64(0) }
+	}
 	// https://github.com/cx-home/v/issues/143 S3: the several-thread floor's percent of marked
 	sbp_env := C.getenv(c'VGC_SEVERAL_BASE_PCT')
 	if sbp_env != unsafe { nil } {
@@ -11017,6 +11022,15 @@ __global vgc_acct_fast_idx = int(-1)
 // thread's bytes at the last stop.
 __global vgc_acct_share_div = u64(10)
 __global vgc_acct_stop_top = u64(0)
+// https://github.com/cx-home/cx-platform-agent/issues/117: allocating threads that together used
+// under this percent of one core since the last stop take turns, and pace as one (vgc_take_turns
+// doc); 0 = they pace by their number alone, as before (VGC_TURNS_PCT)
+__global vgc_turns_pct = u64(115)
+// vgc_acct_threads as the headroom is paced by it, at the last stop and the one before
+__global vgc_pace_threads = int(0)
+// the score of the stops that found the allocating threads mostly waiting (vgc_turns_wait_next)
+__global vgc_turns_wait = int(0)
+__global vgc_pace_threads_prev = int(0)
 // cx-examples#249: the bytes the stop's fold found allocated and not flushed (all threads, and
 // the most one thread held) — the allocation the trigger did not see in the interval the stop
 // ended (VGC_GCTRACE=2's unseen line; vgc_acct_unseen_probe)
@@ -11036,6 +11050,8 @@ __global vgc_acct_threads = int(0)
 __global vgc_acct_threads_prev = int(0)
 // cx-private#2040: vgc_scale_threads' answer at the last cycle (vgc_update_trigger)
 __global vgc_scale_last = int(0)
+// the same by every allocating thread, turns or not (the blocked rule's count)
+__global vgc_scale_last_all = int(0)
 __global vgc_paced_one = true
 // https://github.com/cx-home/cx-platform-store/issues/29: the stops in a row that read one thread
 // (vgc_pace_quiet_next), and how many of them a cycle that paced as several waits for before the
@@ -11098,6 +11114,7 @@ pub fn vgc_pace_window_selftest() u32 {
 }
 // cx-home/v#62: the last cycle's pacing answer and stamp count, for VGC_GCTRACE's pace line
 __global vgc_trace_pace_nt = int(0)
+__global vgc_trace_cores = u64(0)
 // cx-examples#249: the large objects freed explicitly since the last collection — their count,
 // their spans' bytes, and the spans the free pooled itself (VGC_GCTRACE=2's lfree line;
 // vgc_large_free_probe)
