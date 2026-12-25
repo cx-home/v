@@ -29,10 +29,10 @@ struct Read {
 	mark_med u64 // the median mark= of the full cycles after the first
 }
 
-// VGC_YOUNG_MINORS=1: every cycle is a full one, so each mark= line is the
-// page's whole mark
+// VGC_YOUNG_MINORS=1: every cycle is a full one; VGC_CM=0: its mark runs
+// under the stop, so each mark= line is the page's whole mark and nothing else
 fn read(exe string, env string) Read {
-	r := os.execute('${env} VGC_YOUNG_MINORS=1 VGC_GCTRACE=2 ${os.quoted_path(exe)}')
+	r := os.execute('${env} VGC_YOUNG_MINORS=1 VGC_CM=0 VGC_GCTRACE=2 ${os.quoted_path(exe)}')
 	assert r.exit_code == 0, r.output
 	lines := r.output.split_into_lines()
 	d := lines.filter(it.starts_with('done calls='))
@@ -74,8 +74,8 @@ fn test_a_word_in_the_gap_costs_the_mark_one_compare() {
 	assert off.gap == 0 && off.skipped == 0
 	// six words a row, every full cycle
 	assert new.skipped >= u64(new.fulls) * 6 * 6000
-	// the green: the mark with the gap costs what the regime-off mark costs
-	// (within a tenth) and at most 8 parts in 10 of the bounds-alone mark
+	// the green: at most 8 parts in 10 of the bounds-alone mark (the regime-off
+	// arm is printed for the reader: its page is promoted, so its mark is no
+	// reference)
 	assert new.mark_med * 10 <= old.mark_med * 8, 'gap ${new.mark_med} against bounds alone ${old.mark_med}'
-	assert new.mark_med * 10 <= off.mark_med * 11, 'gap ${new.mark_med} against regime off ${off.mark_med}'
 }

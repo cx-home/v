@@ -3,8 +3,8 @@
 // `-gc e`; the doc at vgc_gap_lo in vlib/builtin/vgc_d_vgc.c.v). Under
 // VGC_YOUNG=1 the bounds are the hull of the general arenas and the nursery's
 // reserve; the page's ROWS objects each hold six integers from the gap between
-// them (addresses of the main thread's stack, as a program's objects hold
-// stack, malloc and system library addresses), and CALLS calls each drop an answer, so the full cycles
+// them (as a program's objects hold stack, malloc and system library
+// addresses), and CALLS calls each drop an answer, so the full cycles
 // mark the page again and again. Prints done calls= bad= gap_bytes= skipped=;
 // the test reads the full cycles' mark= instructions from VGC_GCTRACE=2.
 module main
@@ -63,11 +63,10 @@ fn main() {
 	}
 	gc_collect()
 	gap := usize(vgc_arena_gap_bytes())
-	// the words: addresses of this thread's stack (on macOS the stacks lie
-	// above the general arenas and below the nursery's reserve), the same in
-	// every arm
-	local := 0
-	base := (usize(voidptr(&local)) & ~usize(0xfff)) - usize(nrows + 2) * 8
+	// the words: integers just past the highest general arena (in no arena;
+	// inside the arena bounds when the nursery's reserve lies above), the same
+	// place in every arm
+	base := usize(vgc_arena_gap_probe()) + (usize(1) << 20)
 	rows := mk_page(nrows, base)
 	mut bad := 0
 	mut last := []string{}
