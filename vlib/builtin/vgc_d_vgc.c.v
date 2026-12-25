@@ -5475,9 +5475,13 @@ pub fn vgc_init() {
 	vf_env := C.getenv(c'VGC_VERIFY_FATAL')
 	vgc_verify_fatal = vf_env != unsafe { nil } && unsafe { vf_env[0] } == `1`
 	// https://github.com/cx-home/v/issues/121 S1f: VGC_VERIFY_FREE_HOLD=0 — an
-	// explicit free frees at once under -d vgc_cm_verify too (vgc_cmv_fh_take)
-	fh_env := C.getenv(c'VGC_VERIFY_FREE_HOLD')
-	vgc_cmv_fh_off = fh_env != unsafe { nil } && unsafe { fh_env[0] } == `0`
+	// explicit free frees at once under -d vgc_cm_verify too (vgc_cmv_fh_take).
+	// Read in the verifier's build alone: a build without it carries neither
+	// the call nor the flag (its generated C is V main's, line for line).
+	$if vgc_cm_verify ? {
+		fh_env := C.getenv(c'VGC_VERIFY_FREE_HOLD')
+		vgc_cmv_fh_off = fh_env != unsafe { nil } && unsafe { fh_env[0] } == `0`
+	}
 	$if vgc_concurrent ? {
 		// cx-private#1910: the concurrent cycle's selection (see vgc_gc_start)
 		cm_env := C.getenv(c'VGC_CM')
