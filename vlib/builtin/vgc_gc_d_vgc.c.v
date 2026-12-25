@@ -4413,6 +4413,7 @@ fn vgc_cm_verify(self_idx int) {
 		vgc_cmv_in_verify = 0
 		vgc_cmv_side = unsafe { nil }
 		vgc_cmv_side_n = 0
+		vgc_cmv_fh_remarked = 1 // https://github.com/cx-home/v/issues/121 S1f
 		if vgc_cmv_stale != 0 {
 			C.vgc_say(0x191d, vgc_cmv_stale)
 		}
@@ -6447,6 +6448,11 @@ fn vgc_shade(word usize, w int) {
 		return
 	}
 	$if vgc_cm_verify ? {
+		// https://github.com/cx-home/v/issues/121 S1f: the re-mark follows no word
+		// to a slot the program freed (on hold until this cycle's sweep)
+		if vgc_cmv_in_verify != 0 && vgc_cmv_fh_held(span, obj_idx) {
+			return
+		}
 		// https://github.com/cx-home/v/issues/132: a permanent object's word,
 		// unchanged since a scan at which it named no young object, names an
 		// object outside the permanent generation — the word is older than the
@@ -8068,7 +8074,15 @@ fn vgc_mark_scan_obj_full(obj_addr usize, w int) {
 					for a + sizeof(usize) <= obj_addr + obj_size {
 						val := C.vgc_load_word(a)
 						if val != 0 {
-							if val == unsafe { sh[k] } {
+							if unsafe { sh[k] } == 1 && vgc_cmv_fh_word(val) {
+								// https://github.com/cx-home/v/issues/121 S1f: the word's
+								// target was freed by the program and is on hold — the
+								// shadow as a scan would write it now, nothing followed
+								unsafe {
+									sh[k] = val
+								}
+								vgc_cmv_fh_words++
+							} else if val == unsafe { sh[k] } {
 								left := vgc_cmv_stale
 								vgc_cmv_perm_only = 1
 								vgc_shade(val, w)
@@ -8742,6 +8756,7 @@ fn vgc_do_sweep() {
 		vgc_ks_overflow = 0
 	}
 	$if vgc_cm_verify ? {
+		vgc_cmv_fh_sweep() // https://github.com/cx-home/v/issues/121 S1f
 		vgc_cmv_shadow_sweep() // https://github.com/cx-home/v/issues/150
 	}
 	// cx-home/v#16: the per-span bit work on the pool, then the verdicts
