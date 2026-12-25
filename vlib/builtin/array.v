@@ -37,6 +37,31 @@ mut:
 	has_slices bool
 }
 
+// https://github.com/cx-home/v/issues/121 S1c (the size rule; the doc at
+// vgc_age_large in vgc_d_vgc.c.v): the call after a fill of a buffer of
+// buf_bytes made without a store barrier — n bytes at p. The collector asks
+// the rule of an object of 2 KB or more as its size class rounds it; half of
+// that here, so no buffer a class rounds up to 2 KB is left out.
+@[inline]
+fn array_fill_done(p voidptr, n u64, buf_bytes u64) {
+	$if vgc_concurrent ? {
+		if buf_bytes >= 1024 && n > 0 {
+			vgc_fill_done(p, usize(n))
+		}
+	}
+}
+
+// array_fill_after: array_fill_done inside a fill whose loop allocates — made
+// after each store when a stop ran since e (vgc_wb_epoch_read before the loop).
+@[inline]
+fn array_fill_after(p voidptr, n u64, buf_bytes u64, e usize) {
+	$if vgc_concurrent ? {
+		if buf_bytes >= 1024 {
+			vgc_fill_after(p, usize(n), e)
+		}
+	}
+}
+
 // Must be aligned to at least the maximum fundamental type alignment (pointer size)
 // so that the array data following the header is properly aligned.
 //
@@ -52,15 +77,32 @@ fn array_data_allocation_size(total_size u64) u64 {
 	return u64(array_data_header_size()) + __at_least_one(total_size)
 }
 
+// array_buf_note: raw is a buffer of n bytes just allocated for an array's
+// data (https://github.com/cx-home/v/issues/121 S1c as narrowed: only a
+// flagged buffer of 2 KB or more is left out of a minor's age scan; the doc at
+// vgc_age_skip_unflagged in vgc_d_vgc.c.v). 1 KB here as in array_fill_done.
+@[inline]
+fn array_buf_note(raw voidptr, n u64) {
+	$if vgc_concurrent ? {
+		if n >= 1024 {
+			vgc_buf_note(raw)
+		}
+	}
+}
+
 @[inline]
 fn alloc_array_data(total_size u64) voidptr {
-	raw := vcalloc(array_data_allocation_size(total_size))
+	n := array_data_allocation_size(total_size)
+	raw := vcalloc(n)
+	array_buf_note(raw, n)
 	return unsafe { &u8(raw) + array_data_header_size() }
 }
 
 @[inline]
 fn alloc_array_data_uninit(total_size u64) voidptr {
-	raw := unsafe { malloc_uninit(array_data_allocation_size(total_size)) }
+	n := array_data_allocation_size(total_size)
+	raw := unsafe { malloc_uninit(n) }
+	array_buf_note(raw, n)
 	unsafe {
 		(&ArrayDataHeader(raw)).has_slices = false
 		return &u8(raw) + array_data_header_size()
@@ -206,6 +248,10 @@ fn (mut a array) clone_shallow_to_cap(new_cap int) {
 	}
 	if a.data != unsafe { nil } && copy_size > 0 {
 		unsafe { vmemcpy(new_data, a.data, copy_size) }
+		if !use_noscan_data {
+			// before a.data moves: the old buffer names every word until here
+			array_fill_done(new_data, copy_size, total_size)
+		}
 	}
 	a.data = new_data
 	a.offset = 0
@@ -301,6 +347,7 @@ fn __new_array_with_default(mylen int, cap int, elm_size int, val voidptr) array
 						vmemcpy(eptr, val, arr.element_size)
 						eptr += arr.element_size
 					}
+					array_fill_done(arr.data, u64(arr.len) * u64(arr.element_size), total_size)
 				}
 			}
 		}
@@ -340,6 +387,8 @@ fn __new_array_with_multi_default(mylen int, cap int, elm_size int, val voidptr)
 					vmemcpy(eptr, charptr(val) + i * arr.element_size, arr.element_size)
 					eptr += arr.element_size
 				}
+				array_fill_done(arr.data, u64(arr.len) * u64(arr.element_size),
+					u64(cap_) * u64(elm_size))
 			}
 		}
 	}
@@ -347,6 +396,9 @@ fn __new_array_with_multi_default(mylen int, cap int, elm_size int, val voidptr)
 }
 
 fn __new_array_with_array_default(mylen int, cap int, elm_size int, val array, depth int) array {
+	// https://github.com/cx-home/v/issues/121 S1c: read before the buffer is
+	// allocated — a stop inside that allocation ages the buffer too
+	wb_e := vgc_wb_epoch_read()
 	panic_on_negative_len(mylen)
 	panic_on_negative_cap(cap)
 	cap_ := if cap < mylen { mylen } else { cap }
@@ -368,9 +420,12 @@ fn __new_array_with_array_default(mylen int, cap int, elm_size int, val array, d
 	mut eptr := &u8(arr.data)
 	unsafe {
 		if eptr != nil {
+			// https://github.com/cx-home/v/issues/121 S1c: the clone allocates, so
+			// each store is followed by its card when a stop ran inside the fill
 			for _ in 0 .. arr.len {
 				val_clone := val.clone_to_depth(depth)
 				vmemcpy(eptr, &val_clone, arr.element_size)
+				array_fill_after(eptr, u64(arr.element_size), u64(cap_) * u64(elm_size), wb_e)
 				eptr += arr.element_size
 			}
 		}
@@ -379,6 +434,9 @@ fn __new_array_with_array_default(mylen int, cap int, elm_size int, val array, d
 }
 
 fn __new_array_with_map_default(mylen int, cap int, elm_size int, val map) array {
+	// https://github.com/cx-home/v/issues/121 S1c: read before the buffer is
+	// allocated — a stop inside that allocation ages the buffer too
+	wb_e := vgc_wb_epoch_read()
 	panic_on_negative_len(mylen)
 	panic_on_negative_cap(cap)
 	cap_ := if cap < mylen { mylen } else { cap }
@@ -400,9 +458,11 @@ fn __new_array_with_map_default(mylen int, cap int, elm_size int, val map) array
 	mut eptr := &u8(arr.data)
 	unsafe {
 		if eptr != nil {
+			// https://github.com/cx-home/v/issues/121 S1c: as the array default's
 			for _ in 0 .. arr.len {
 				val_clone := val.clone()
 				vmemcpy(eptr, &val_clone, arr.element_size)
+				array_fill_after(eptr, u64(arr.element_size), u64(cap_) * u64(elm_size), wb_e)
 				eptr += arr.element_size
 			}
 		}
@@ -436,6 +496,7 @@ fn new_array_from_c_array(len int, cap int, elm_size int, c_array voidptr) array
 	}
 	// TODO: Write all memory functions (like memcpy) in V
 	unsafe { vmemcpy(arr.data, c_array, u64(len) * u64(elm_size)) }
+	array_fill_done(arr.data, u64(len) * u64(elm_size), u64(cap_) * u64(elm_size))
 	return arr
 }
 
@@ -529,6 +590,11 @@ pub fn (mut a array) ensure_cap(required int) {
 	}
 	if a.data != unsafe { nil } {
 		unsafe { vmemcpy(new_data, a.data, used) }
+		if !use_noscan_data {
+			// https://github.com/cx-home/v/issues/121 S1c, before a.data moves:
+			// the old buffer names every word until here
+			array_fill_done(new_data, used, new_size)
+		}
 		// TODO: the old data may be leaked when no GC is used (ref-counting?)
 		// The buffer every empty array shares is never this array's to free
 		// (cx-home/v#126).
@@ -574,6 +640,9 @@ pub fn (a array) repeat_to_depth(count int, depth int) array {
 	if count < 0 {
 		panic_n('array.repeat: count is negative:', count)
 	}
+	// https://github.com/cx-home/v/issues/121 S1c: read before the buffer is
+	// allocated — a stop inside that allocation ages the buffer too
+	wb_e := vgc_wb_epoch_read()
 	mut size := u64(count) * u64(a.len) * u64(a.element_size)
 	if size == 0 {
 		size = u64(a.element_size)
@@ -605,14 +674,23 @@ pub fn (a array) repeat_to_depth(count int, depth int) array {
 		mut eptr := &u8(arr.data)
 		unsafe {
 			if eptr != nil {
+				// https://github.com/cx-home/v/issues/121 S1c: the clone allocates
+				// (each piece's card when a stop ran inside the fill); the plain
+				// copy's source names every word, one call after the fill
 				for _ in 0 .. count {
 					if depth > 0 {
 						ary_clone := a.clone_to_depth(depth)
 						vmemcpy(eptr, ary_clone.data, a_total_size)
+						if !use_noscan_data {
+							array_fill_after(eptr, a_total_size, size, wb_e)
+						}
 					} else {
 						vmemcpy(eptr, a.data, a_total_size)
 					}
 					eptr += arr_step_size
+				}
+				if !use_noscan_data {
+					array_fill_done(arr.data, size, size)
 				}
 			}
 		}
@@ -858,6 +936,11 @@ pub fn (mut a array) delete_many(i int, size int) {
 	unsafe {
 		vmemcpy(&u8(a.data) + u64(i) * u64(a.element_size), &u8(old_data) + u64(i +
 			size) * u64(a.element_size), u64(a.len - i - size) * u64(a.element_size))
+	}
+	if !use_noscan_data {
+		// https://github.com/cx-home/v/issues/121 S1c: old_data names every word until here
+		array_fill_done(a.data, u64(new_size) * u64(a.element_size),
+			u64(new_cap) * u64(a.element_size))
 	}
 	if a.flags.has(.noslices) && !a.flags.has(.managed) {
 		unsafe {
@@ -1309,6 +1392,9 @@ pub fn (a &array) clone_to_depth(depth int) array {
 			}
 		}
 		unsafe { vmemcpy(arr.data, a.data, source_capacity_in_bytes) }
+		if !arr.uses_noscan_data() {
+			array_fill_done(arr.data, source_capacity_in_bytes, source_capacity_in_bytes) // https://github.com/cx-home/v/issues/121 S1c
+		}
 	}
 	return arr
 }

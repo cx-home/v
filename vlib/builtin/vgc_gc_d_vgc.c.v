@@ -486,10 +486,17 @@ fn vgc_gc_start() {
 			vgc_phi[9] = vgc_instr_now()
 		}
 		if vgc_minor_this_cycle {
+			// https://github.com/cx-home/v/issues/121 S1: the two walks' own
+			// instructions (the VGC_GCTRACE=2 line "minor cost")
+			vgc_phi[13] = vgc_instr_now()
 			vgc_minor_cards()
+			vgc_phi[14] = vgc_instr_now()
+			vgc_minor_age_objs = 0
+			vgc_minor_age_bytes = 0
 			if vgc_young_age_n != 0 || C.vgc_atomic_load_u64(&vgc_young_born_n) != 0 {
 				vgc_young_age_scan() // cx-home/v#114 (Y2 list, Y5 births)
 			}
+			vgc_phi[15] = vgc_instr_now()
 		}
 	}
 	vgc_roots_par_n = 1
@@ -2177,6 +2184,7 @@ fn vgc_minor_next(marked u64) bool {
 fn vgc_minor_cards() {
 	mut spans := u64(0)
 	mut objs := u64(0)
+	mut bytes := u64(0)
 	mut visited := u64(0)
 	// cx-core-code#392 K1: a page's cards are vgc_page_card_bytes (a bit for 64 B), read
 	// as two words; a page is dirty when any bit is set, and the old objects
@@ -2202,6 +2210,15 @@ fn vgc_minor_cards() {
 				if !vgc_page_cards_any(c) {
 					plo += vgc_page_size
 					continue
+				}
+				// https://github.com/cx-home/v/issues/121 S1: the page's bits, read
+				// before they are cleared — bit g is the granule at pg_lo + g * 64
+				// (vgc_cards_take_sel)
+				cw := unsafe { &u64(voidptr(c)) }
+				// two words: vgc_page_card_words (16 card bytes an 8 KB page)
+				mut gbits := [2]u64{}
+				for wi in 0 .. 2 {
+					gbits[wi] = unsafe { cw[wi] }
 				}
 				vgc_page_cards_zero(c)
 				pg_lo := plo
@@ -2241,26 +2258,77 @@ fn vgc_minor_cards() {
 				if lo > hi {
 					continue
 				}
-				for idx := lo; idx <= hi; idx++ {
-					b := idx >> 3
-					m := u8(1) << (idx & 7)
-					if unsafe { span.alloc_bits[b] & span.mark_bits[b] & m } == 0 {
-						continue
+				if !vgc_minor_obj_cards || elem >= vgc_page_size || pg_lo < span.base {
+					// the object covers the page (any bit names it), or the
+					// page-grain walk is asked for (VGC_MINOR_OBJ_CARDS=0)
+					for idx := lo; idx <= hi; idx++ {
+						b := idx >> 3
+						m := u8(1) << (idx & 7)
+						if unsafe { span.alloc_bits[b] & span.mark_bits[b] & m } == 0 {
+							continue
+						}
+						olo := span.base + usize(idx) * elem
+						$if vgc_cm_verify ? {
+							vgc_cmv_shadow_obj(span, olo, olo + elem)
+						}
+						vgc_scan_range(olo, olo + elem, 0)
+						objs++
+						bytes += u64(elem)
 					}
-					olo := span.base + usize(idx) * elem
-					$if vgc_cm_verify ? {
-						vgc_cmv_shadow_obj(span, olo, olo + elem)
-					}
-					vgc_scan_range(olo, olo + elem, 0)
-					objs++
+					done = hi + 1
+					continue
 				}
-				done = hi + 1
+				// https://github.com/cx-home/v/issues/121 S1: the old objects a set
+				// granule overlaps, not every old object of the page. The gate is
+				// given an address inside the object stored into — its base or an
+				// interior address (vgc_cards_take_sel's premise, cx-core-code#392
+				// K1) — so the granule of that address overlaps the object, and an
+				// object no set granule overlaps took no store through a gate since
+				// the last stop. The stores no gate sees are the initialising ones
+				// of an object marked while half-built or born marked, which the age
+				// scan reads whole (https://github.com/cx-home/v/issues/114), and
+				// those of a young object, which this cycle traces whole.
+				for wi in 0 .. 2 {
+					mut bits := gbits[wi]
+					for bits != 0 {
+						g := usize(C.vgc_ctz64(bits)) + usize(wi) * 64
+						bits &= bits - 1
+						glo := pg_lo + (g << vgc_wb_gran_shift)
+						mut glo_i := u32((glo - span.base) / elem)
+						mut ghi_i := u32((glo + (usize(1) << vgc_wb_gran_shift) - 1 - span.base) / elem)
+						if glo_i < lo {
+							glo_i = lo
+						}
+						if ghi_i > hi {
+							ghi_i = hi
+						}
+						for idx := glo_i; idx <= ghi_i; idx++ {
+							if idx < done {
+								continue
+							}
+							b := idx >> 3
+							m := u8(1) << (idx & 7)
+							done = idx + 1
+							if unsafe { span.alloc_bits[b] & span.mark_bits[b] & m } == 0 {
+								continue
+							}
+							olo := span.base + usize(idx) * elem
+							$if vgc_cm_verify ? {
+								vgc_cmv_shadow_obj(span, olo, olo + elem)
+							}
+							vgc_scan_range(olo, olo + elem, 0)
+							objs++
+							bytes += u64(elem)
+						}
+					}
+				}
 			}
 			a = pe
 		}
 	}
 	vgc_minor_last_spans = spans
 	vgc_minor_last_objs = objs
+	vgc_minor_last_bytes = bytes
 	vgc_minor_last_visited = visited
 }
 
@@ -3497,7 +3565,7 @@ fn vgc_perm_exclude_stack_refs() u64 {
 @[inline]
 fn vgc_stack_ref_one(a usize, young bool) u64 {
 	if young {
-		return vgc_young_age_note_one(a)
+		return vgc_young_age_note_one(a, true)
 	}
 	return vgc_perm_stack_word(a)
 }
@@ -3516,7 +3584,10 @@ __global vgc_young_age_noted = u64(0)
 
 // vgc_young_age_note_one notes the base of the object a names, if a is a word
 // into an old (allocated and marked) object of a scanned span.
-fn vgc_young_age_note_one(a usize) u64 {
+// stack: a is a word of the stack walk — a flagged buffer of vgc_age_large
+// bytes or more is left out (the doc at vgc_age_large); false for a thread's birth in
+// flight (Y6).
+fn vgc_young_age_note_one(a usize, stack bool) u64 {
 	if a < vgc_arena_lo || a >= vgc_arena_hi {
 		return 0
 	}
@@ -3532,6 +3603,13 @@ fn vgc_young_age_note_one(a usize) u64 {
 	b := idx >> 3
 	m := u8(1) << (idx & 7)
 	if unsafe { span.alloc_bits[b] & span.mark_bits[b] & m } == 0 {
+		return 0
+	}
+	if stack && span.elem_size >= vgc_age_large && !vgc_age_scan_large
+		&& (vgc_buf_flagged(span, idx) || vgc_age_skip_unflagged) {
+		// https://github.com/cx-home/v/issues/121 S1c: an array's or a map's
+		// buffer (vgc_buf_note) — its cards say what was stored
+		vgc_young_large_skipped++
 		return 0
 	}
 	base := span.base + usize(idx) * usize(span.elem_size)
@@ -3662,7 +3740,7 @@ fn vgc_young_age_note() {
 		if !c.registered || c.finished || c.young_born_last == 0 {
 			continue
 		}
-		inflight += vgc_young_age_note_one(~c.young_born_last)
+		inflight += vgc_young_age_note_one(~c.young_born_last, false)
 	}
 	vgc_young_age_noted += inflight
 	if vgc_gctrace >= 2 {
@@ -3697,6 +3775,8 @@ fn vgc_young_age_scan() {
 			vgc_cmv_shadow_obj(span, base, base + usize(span.elem_size))
 		}
 		vgc_scan_range(base, base + usize(span.elem_size), 0)
+		vgc_minor_age_objs++
+		vgc_minor_age_bytes += u64(span.elem_size)
 	}
 	vgc_young_age_n = 0
 	// Y5: the births marked since the last cycle's end
@@ -3724,6 +3804,8 @@ fn vgc_young_age_scan() {
 			vgc_cmv_shadow_obj(span, base, base + usize(span.elem_size))
 		}
 		vgc_scan_range(base, base + usize(span.elem_size), 0)
+		vgc_minor_age_objs++
+		vgc_minor_age_bytes += u64(span.elem_size)
 	}
 }
 
@@ -5114,6 +5196,27 @@ fn vgc_gctrace_emit() {
 				// cx-home/v#56 step 2: the minor cycle's shape
 				C.vgc_gctrace_minor(u64(vgc_heap.gc_cycle), vgc_minor_count, vgc_minor_last_spans,
 					vgc_minor_last_objs, vgc_cm_verify_missed)
+				// https://github.com/cx-home/v/issues/121 S1: what the minor's two walks
+				// scanned and what they cost (instructions)
+				C.vgc__ws(c'[gc ')
+				C.vgc__wdec(u64(vgc_heap.gc_cycle))
+				C.vgc__ws(c'] minor cost mark=')
+				C.vgc__wdec(u64(vgc_phi[5] - vgc_phi[4]))
+				C.vgc__ws(c' cards=')
+				C.vgc__wdec(u64(vgc_phi[14] - vgc_phi[13]))
+				C.vgc__ws(c' card_objs=')
+				C.vgc__wdec(vgc_minor_last_objs)
+				C.vgc__ws(c' card_bytes=')
+				C.vgc__wdec(vgc_minor_last_bytes)
+				C.vgc__ws(c' age=')
+				C.vgc__wdec(u64(vgc_phi[15] - vgc_phi[14]))
+				C.vgc__ws(c' age_objs=')
+				C.vgc__wdec(vgc_minor_age_objs)
+				C.vgc__ws(c' age_bytes=')
+				C.vgc__wdec(vgc_minor_age_bytes)
+				C.vgc__ws(c' born=')
+				C.vgc__wdec(vgc_young_born_last)
+				C.vgc__ws(c'\n')
 			} else if vgc_young_on != 0 {
 				C.vgc_gctrace_young(u64(vgc_heap.gc_cycle), vgc_young_cards_last)
 			}

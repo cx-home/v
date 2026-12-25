@@ -32,3 +32,23 @@ fn vgc_wb_epoch_read() usize {
 @[markused]
 fn vgc_wb_store_after(obj voidptr, e usize) {
 }
+
+// vgc_fill_done is the call after a fill made without a gate
+// (https://github.com/cx-home/v/issues/121 S1c; the doc at vgc_age_large in
+// vgc_d_vgc.c.v): a no-op here.
+@[markused]
+fn vgc_fill_done(p voidptr, n usize) {
+}
+
+// vgc_fill_after is vgc_fill_done's form inside a fill whose loop allocates
+// (the same doc): a no-op here.
+@[markused]
+fn vgc_fill_after(p voidptr, n usize, e usize) {
+}
+
+// vgc_buf_note is array.v's and map.v's call for a buffer they allocated
+// (https://github.com/cx-home/v/issues/121 S1c as narrowed; the doc at
+// vgc_age_skip_unflagged in vgc_d_vgc.c.v): a no-op here.
+@[markused]
+fn vgc_buf_note(raw voidptr) {
+}

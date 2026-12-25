@@ -756,6 +756,12 @@ static inline void vgc_alloc_exit(void) { _vgc_alloc_held = 0; }
       (void)align;
       return vgc_os_alloc_at(size, at);
   }
+  // https://github.com/cx-home/v/issues/121 (VGC_TEST_NURSERY_HINT): the nursery's
+  // range reserved at a chosen address; NULL when the range is taken.
+  static inline void* vgc_os_reserve_at_aligned(size_t size, uintptr_t at, size_t align) {
+      (void)align;
+      return VirtualAlloc((void*)at, size, MEM_RESERVE, PAGE_NOACCESS);
+  }
   static inline void vgc_os_free(void* ptr, size_t size) {
       (void)size;
       VirtualFree(ptr, 0, MEM_RELEASE);
@@ -869,6 +875,12 @@ static inline void vgc_alloc_exit(void) { _vgc_alloc_held = 0; }
   }
   static inline void* vgc_os_alloc_at_aligned(size_t size, uintptr_t at, size_t align) {
       return vgc_os_map_aligned((void*)at, size, align, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS);
+  }
+  // https://github.com/cx-home/v/issues/121 (VGC_TEST_NURSERY_HINT): the nursery's
+  // range reserved at a chosen address, as a hint (never MAP_FIXED); the caller
+  // checks where it landed.
+  static inline void* vgc_os_reserve_at_aligned(size_t size, uintptr_t at, size_t align) {
+      return vgc_os_map_aligned((void*)at, size, align, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE);
   }
   static inline void vgc_os_free(void* ptr, size_t size) {
       munmap(ptr, size);

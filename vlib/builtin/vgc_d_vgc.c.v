@@ -51,6 +51,7 @@ fn C.vgc_os_reserve(size usize) voidptr // cx-home/v#56 lever 7: the nursery's r
 fn C.vgc_os_alloc_aligned(size usize, align usize) voidptr
 fn C.vgc_os_reserve_aligned(size usize, align usize) voidptr
 fn C.vgc_os_alloc_at_aligned(size usize, at usize, align usize) voidptr
+fn C.vgc_os_reserve_at_aligned(size usize, at usize, align usize) voidptr // VGC_TEST_NURSERY_HINT
 fn C.vgc_os_commit(ptr voidptr, size usize) int
 fn C.vgc_os_decommit(ptr voidptr, size usize)
 fn C.vgc_os_page() usize
@@ -304,6 +305,12 @@ mut:
 	// https://github.com/cx-home/v/issues/134 V3: a born-permanent span
 	// (vgc_pborn_span); cleared by vgc_span_init
 	pborn bool
+	// https://github.com/cx-home/v/issues/121 S1c as narrowed (DESIGN-121 (4)
+	// ruling 3): bit i = object i is a buffer vlib/builtin allocated for an
+	// array or a map (vgc_buf_note); cleared where a slot is claimed
+	// (vgc_alloc_black_hook) and by vgc_span_init. Objects 0..63 of a span of
+	// vgc_age_large bytes a slot and more; any other object is never flagged.
+	buf_bits [8]u8
 	// (multiple independently-allocated sub-objects share one slot; an individual
 	// free must NOT reclaim such a slot — see vgc_free / the tiny allocator).
 	// Pointer bitmap: bit N = word offset N contains a pointer.
@@ -2212,8 +2219,17 @@ __global vgc_full_goal = u64(0)
 // vgc_young_minor_test.v (test_no_cycle_of_a_run_triggers_past_the_full_cycles_goal).
 __global vgc_young_run_cap = true
 __global vgc_run_close = false
+// https://github.com/cx-home/v/issues/121 S1: a minor's card walk scans the old
+// objects a set granule overlaps (true, the default); VGC_MINOR_OBJ_CARDS=0:
+// every old object of a dirty page, as before the slice.
+__global vgc_minor_obj_cards = true
 __global vgc_minor_last_spans = u64(0)
 __global vgc_minor_last_objs = u64(0)
+// https://github.com/cx-home/v/issues/121 S1: the bytes of the old objects the
+// last minor's card walk scanned, and the objects and bytes its age scan did
+__global vgc_minor_last_bytes = u64(0)
+__global vgc_minor_age_objs = u64(0)
+__global vgc_minor_age_bytes = u64(0)
 // cx-home/v#56 lever 9: the spans whose cards the last minor cycle read
 __global vgc_minor_last_visited = u64(0)
 __global vgc_force_full = u32(0)
@@ -2405,6 +2421,166 @@ pub fn vgc_minor_cycles_count() u64 {
 // it read, the spans a card was set in and the old objects it scanned.
 pub fn vgc_minor_last_walk() (u64, u64, u64) {
 	return vgc_minor_last_visited, vgc_minor_last_spans, vgc_minor_last_objs
+}
+
+// https://github.com/cx-home/v/issues/121 S1c (DESIGN-121 (3)), the size
+// rule: an object of vgc_age_large bytes or more never takes a pointer store
+// without a card. The note of https://github.com/cx-home/v/issues/114 scans
+// whole, at every minor, each old object a stack word names, because an object
+// marked while half-built takes its remaining initialising stores without a
+// card; a document an interpreter's frame holds for a whole run is such an
+// object for the note (strq.cx 3,200 children: two 819 KB arrays, 7.7 M of a
+// minor's 7.8 M instructions), though its initialisation ended long ago. A
+// large pointer-bearing object is filled at few places — an array's or a map's
+// buffer (the default fill, the copy from a C array, clone, repeat, growth,
+// the copies inside a buffer, the map's expand and rehash, the collector's own
+// realloc), a struct's copy to the heap (vgc_memdup) — and each of them calls
+// vgc_fill_done after its last store: when the object is old by then (a stop
+// ran inside the fill and marked it), the cards of the filled bytes are set
+// and the next minor reads them. A fill whose loop allocates (a fresh clone an
+// element) gates each store instead, as the generated init loop does
+// (cx-home/v#113): between two stops only the buffer names such an element.
+// A fill that copies words another live object holds needs the one call: at a
+// stop inside it every word is still reachable from the source. So the stack
+// walk's note leaves an object of vgc_age_large bytes and more out
+// (vgc_young_age_note_one); a birth marked at its allocation is still read
+// whole once from the birth list (Y5) and the in-flight birth (Y6).
+// S = 2 KB (2,048 B): the card is found from the address, not from the span,
+// so nothing asks for a span of the object's own, and the age scan then reads
+// only objects under 2 KB. VGC_AGE_SCAN_LARGE=1: the whole scan as before.
+// VGC_FILL_CARDS=0 (a test's red arm): vgc_fill_done sets nothing.
+const vgc_age_large = u32(2048)
+
+// DESIGN-121 (4) ruling 3 narrows the rule: "filled at few places" holds for
+// the buffers vlib/builtin allocates for an array or a map, not for a block a
+// program allocates itself (vcalloc) and fills with raw copies of pointer
+// words. So the age note leaves an object of vgc_age_large bytes or more out
+// ONLY when it carries the flag vgc_buf_note set at its allocation
+// (array.v's alloc_array_data*, map.v's key and value blocks); every other
+// block stays on the note and is scanned whole, as before the rule. A raw
+// write of pointer words into a flagged buffer (a vmemcpy into a.data from a
+// source that can hold a pointer newer than the buffer) is followed by
+// vgc_fill_done. VGC_AGE_SKIP_UNFLAGGED=1 (a test's red arm): the rule as it
+// was before the narrowing, any object of vgc_age_large bytes or more left out.
+__global vgc_age_skip_unflagged = false
+__global vgc_buf_noted = u64(0)
+
+// vgc_buf_note (array.v and map.v, right after they allocated raw for an
+// array's or a map's buffer): flags the object when it is a scanned object of
+// vgc_age_large bytes or more, one of its span's first 64.
+@[export: 'vgc_buf_note']
+@[markused; noinline]
+pub fn vgc_buf_note(raw voidptr) {
+	$if vgc_concurrent ? {
+		a := usize(raw)
+		if vgc_young_mode == 0 || a < vgc_arena_lo || a >= vgc_arena_hi {
+			return
+		}
+		span := vgc_find_span(raw)
+		if span == unsafe { nil } || !span.in_use || span.noscan || span.elem_size < vgc_age_large
+			|| a < span.base {
+			return
+		}
+		idx := u32((a - span.base) / usize(span.elem_size))
+		if idx >= span.nelems || idx >= 64 || span.base + usize(idx) * usize(span.elem_size) != a {
+			return
+		}
+		unsafe {
+			_ = C.vgc_atomic_fetch_or_u8(&u8(voidptr(&span.buf_bits[idx >> 3])), u8(1) << (idx & 7))
+		}
+		vgc_buf_noted++
+	}
+}
+
+// vgc_buf_flagged: object idx of span carries vgc_buf_note's flag.
+@[inline]
+fn vgc_buf_flagged(span &VGC_Span, idx u32) bool {
+	return idx < 64 && (span.buf_bits[idx >> 3] & (u8(1) << (idx & 7))) != 0
+}
+
+// vgc_buf_noted_count: the buffers vgc_buf_note flagged so far (a test's read).
+pub fn vgc_buf_noted_count() u64 {
+	return vgc_buf_noted
+}
+
+__global vgc_age_scan_large = false
+__global vgc_fill_cards_on = true
+__global vgc_young_large_skipped = u64(0)
+__global vgc_fill_cards_set = u64(0)
+
+// vgc_fill_cards (vgc_fill_done's slow part; the generated C's call after a
+// fill it makes itself): p..p+n was written without a gate. Sets the cards of
+// those bytes when they lie in an old object of vgc_age_large bytes or more.
+@[export: 'vgc_fill_cards']
+@[markused; noinline]
+pub fn vgc_fill_cards(p voidptr, n usize) {
+	$if vgc_concurrent ? {
+		a := usize(p)
+		if n == 0 || !vgc_fill_cards_on || vgc_young_mode == 0 || a < vgc_arena_lo
+			|| a >= vgc_arena_hi {
+			return
+		}
+		span := vgc_find_span(p)
+		if span == unsafe { nil } || !span.in_use || span.noscan || span.elem_size < vgc_age_large
+			|| span.alloc_bits == unsafe { nil } || span.mark_bits == unsafe { nil } || a < span.base {
+			return
+		}
+		idx := u32((a - span.base) / usize(span.elem_size))
+		if idx >= span.nelems {
+			return
+		}
+		if unsafe { span.alloc_bits[idx >> 3] & span.mark_bits[idx >> 3] & (u8(1) << (idx & 7)) } == 0 {
+			return // young: the cycle that marks it reads it whole
+		}
+		vgc_fill_cards_set++
+		mut g := a & ~((usize(1) << vgc_wb_gran_shift) - 1)
+		for g < a + n {
+			vgc_card_mark(g)
+			g += usize(1) << vgc_wb_gran_shift
+		}
+	}
+}
+
+// vgc_fill_done: the call after a fill of n bytes at p made without a gate
+// (the doc at vgc_age_large). One load when the young regime is off.
+@[inline]
+pub fn vgc_fill_done(p voidptr, n usize) {
+	$if vgc_concurrent ? {
+		if vgc_young_mode != 0 {
+			vgc_fill_cards(p, n)
+		}
+	}
+}
+
+// vgc_fill_after: vgc_fill_done inside a fill whose loop allocates — after each
+// store, when a stop ran since e (vgc_wb_epoch_read before the buffer was
+// allocated).
+@[inline]
+pub fn vgc_fill_after(p voidptr, n usize, e usize) {
+	$if vgc_concurrent ? {
+		if C.vgc_wb_epoch_moved(e) != 0 && vgc_young_mode != 0 {
+			vgc_fill_cards(p, n)
+		}
+	}
+}
+
+// vgc_young_large_skipped_count: the large objects the age notes left out so
+// far; vgc_fill_cards_count: the fills that set cards
+// (https://github.com/cx-home/v/issues/121 S1c's tests).
+pub fn vgc_young_large_skipped_count() u64 {
+	return vgc_young_large_skipped
+}
+
+pub fn vgc_fill_cards_count() u64 {
+	return vgc_fill_cards_set
+}
+
+// vgc_minor_last_scan reports what the last minor cycle scanned outside the
+// roots (https://github.com/cx-home/v/issues/121 S1's test): the old objects
+// its card walk scanned and their bytes, then the objects its age scan
+// (https://github.com/cx-home/v/issues/114) scanned and their bytes.
+pub fn vgc_minor_last_scan() (u64, u64, u64, u64) {
+	return vgc_minor_last_objs, vgc_minor_last_bytes, vgc_minor_age_objs, vgc_minor_age_bytes
 }
 
 // vgc_spans_in_use reports the heap's spans in use (the walk's bound before
@@ -3657,11 +3833,30 @@ __global vgc_mark_pool_next = u32(0)
 __global vgc_test_pool_arrive = false
 __global vgc_test_lock = u32(0)
 // cx-home/v#69: a test hook — VGC_TEST_ARENA_HINT=<address> maps every arena
-// carved after vgc_init at that address and upward (a hint, one arena after
+// at that address and upward (a hint, one arena after
 // another), the stand-in for Linux's mmap, which hands out addresses near the
 // top of the user address space (x86-64 ~127 TB, arm64 ~256 TB) where macOS
 // hands out a few GB. Read once at vgc_init; off (0), a carve pays one load.
+// https://github.com/cx-home/v/issues/121: the hook is read at the first carve,
+// which runs before vgc_init when a module's init allocates (vgc_test_arena_hint_env),
+// so the hint places EVERY arena: with VGC_TEST_NURSERY_HINT a verifier run has no
+// managed object at the low addresses, where a count, a time in nanoseconds or a
+// (hash, 1) pair of 32-bit integers reads as an object's address (4,418,000,000 =
+// 0x1_0755_5480 named a 112-byte object of the first arena in fused_map_rec_lazy_test).
 __global vgc_test_arena_hint = usize(0)
+__global vgc_test_arena_hint_read = false
+// https://github.com/cx-home/v/issues/121: a test hook — VGC_TEST_NURSERY_HINT=<address>
+// reserves the nursery's range at that address (a hint; the kernel's own choice
+// when the range is taken). macOS hands the 16 GB range out at 0x70_0000_0000 or
+// 0x74_0000_0000, where a word made of two small 32-bit integers (n, 112) reads
+// as the address of a young object: the verify build's re-mark (-d vgc_cm_verify)
+// then follows such a word of an old object that no minor owes a scan and counts
+// the object missed (fused_join_records_keep_test: the (li, ri) pairs of a 1 MB
+// []SimilarJoinPair buffer, 6 to 9 objects a run). A verifier run sets the hint
+// high (0x6000_0000_0000) so that an integer pair cannot name the nursery; a
+// pointer a store left without a card is found wherever the nursery sits.
+// Read once at vgc_init; off (0), nothing changes.
+__global vgc_test_nursery_hint = usize(0)
 __global vgc_mark_spawn_gen = u32(0)
 // the generation a starting pool thread has already seen: vgc_mark_go as it
 // stood when the collector created it, before this cycle's advance. A thread
@@ -5211,9 +5406,12 @@ pub fn vgc_init() {
 		vgc_pool_cold_merge_recur = C.atoll(pcmr_env) != 0
 	}
 	vgc_test_pool_arrive = C.getenv(c'VGC_TEST_POOL_ARRIVE') != unsafe { nil }
-	tah_env := C.getenv(c'VGC_TEST_ARENA_HINT')
-	if tah_env != unsafe { nil } {
-		vgc_test_arena_hint = unsafe { usize(C.strtoull(tah_env, nil, 0)) }
+	tnh_env := C.getenv(c'VGC_TEST_NURSERY_HINT')
+	if tnh_env != unsafe { nil } {
+		vgc_test_nursery_hint = unsafe { usize(C.strtoull(tnh_env, nil, 0)) }
+	}
+	if !vgc_test_arena_hint_read {
+		vgc_test_arena_hint_env()
 	}
 	pm_env := C.getenv(c'VGC_MARK_PAR_MIN_US')
 	if pm_env != unsafe { nil } {
@@ -5318,6 +5516,25 @@ pub fn vgc_init() {
 		yrc_env := C.getenv(c'VGC_YOUNG_RUN_CAP')
 		if yrc_env != unsafe { nil } {
 			vgc_young_run_cap = C.atoll(yrc_env) != 0
+		}
+		// https://github.com/cx-home/v/issues/121 S1c: 1 = the age scan reads large objects too
+		asl_env := C.getenv(c'VGC_AGE_SCAN_LARGE')
+		if asl_env != unsafe { nil } {
+			vgc_age_scan_large = C.atoll(asl_env) != 0
+		}
+		// https://github.com/cx-home/v/issues/121 S1c: 0 = no card after a fill (a test's red arm)
+		asu_env := C.getenv(c'VGC_AGE_SKIP_UNFLAGGED')
+		if asu_env != unsafe { nil } {
+			vgc_age_skip_unflagged = C.atoll(asu_env) != 0
+		}
+		fc_env := C.getenv(c'VGC_FILL_CARDS')
+		if fc_env != unsafe { nil } {
+			vgc_fill_cards_on = C.atoll(fc_env) != 0
+		}
+		// https://github.com/cx-home/v/issues/121 S1: 0 = a minor's card walk by page
+		moc_env := C.getenv(c'VGC_MINOR_OBJ_CARDS')
+		if moc_env != unsafe { nil } {
+			vgc_minor_obj_cards = C.atoll(moc_env) != 0
 		}
 		// cx-home/v#56 lever 12: the live set the minors serve (0 = no bound)
 		ylive_env := C.getenv(c'VGC_YOUNG_LIVE_MB')
@@ -9367,6 +9584,11 @@ fn vgc_span_alloc_once(npages_in u32, floor u32, may_wait bool) (&VGC_Span, bool
 		C.vgc_preheap_guard_once()
 		asize := if nbytes > vgc_arena_size { nbytes } else { vgc_arena_size }
 		mut mem := unsafe { nil }
+		if !vgc_test_arena_hint_read {
+			// https://github.com/cx-home/v/issues/121: an arena carved before
+			// vgc_init (the _vinit allocation window) takes the hook too
+			vgc_test_arena_hint_env()
+		}
 		if vgc_test_arena_hint != 0 {
 			mem = vgc_test_arena_map(asize)
 		} else {
@@ -9572,6 +9794,16 @@ fn vgc_span_alloc_once(npages_in u32, floor u32, may_wait bool) (&VGC_Span, bool
 	return span, false
 }
 
+// vgc_test_arena_hint_env reads VGC_TEST_ARENA_HINT once: at the first carve
+// (under the heap lock) or at vgc_init, whichever runs first.
+fn vgc_test_arena_hint_env() {
+	vgc_test_arena_hint_read = true
+	tah_env := C.getenv(c'VGC_TEST_ARENA_HINT')
+	if tah_env != unsafe { nil } {
+		vgc_test_arena_hint = unsafe { usize(C.strtoull(tah_env, nil, 0)) }
+	}
+}
+
 // vgc_test_arena_map maps an arena at the test hook's address (cx-home/v#69,
 // VGC_TEST_ARENA_HINT) and moves the hook past it, a 64 MB gap between arenas;
 // under the heap lock, as every carve is.
@@ -9586,7 +9818,13 @@ fn vgc_test_arena_map(asize usize) voidptr {
 // until the bump reaches it. A failed reservation leaves the nursery off.
 fn vgc_nursery_reserve_range() {
 	C.vgc_preheap_guard_once() // cx-home/v#90, as the carve's mapping
-	mem := C.vgc_os_reserve_aligned(vgc_nursery_reserve, vgc_page_size)
+	mut mem := unsafe { nil }
+	if vgc_test_nursery_hint != 0 {
+		mem = C.vgc_os_reserve_at_aligned(vgc_nursery_reserve, vgc_test_nursery_hint, vgc_page_size)
+	}
+	if mem == unsafe { nil } {
+		mem = C.vgc_os_reserve_aligned(vgc_nursery_reserve, vgc_page_size)
+	}
 	if mem == unsafe { nil } {
 		return
 	}
@@ -9722,6 +9960,7 @@ fn vgc_span_init(mut span VGC_Span, class_idx u8, noscan bool) {
 	span.is_tiny = false // reset on (re)use; set true only when the tiny allocator carves a packed block
 	span.dirty = 0 // concurrent mark: a recycled span starts clean
 	span.born = 0
+	unsafe { C.memset(&span.buf_bits[0], 0, 8) } // https://github.com/cx-home/v/issues/121 S1c
 	// cx-home/v#15: a recycled span holds no permanent object (its buffer stays)
 	vgc_perm_unsettle(span) // https://github.com/cx-home/v/issues/124
 	span.perm = 0
@@ -9839,6 +10078,16 @@ fn vgc_alloc_black_hook(span &VGC_Span, obj_idx u32) {
 	// fast path), so it is zero-cost in the common case and a pure soundness floor
 	// otherwise. Independent of, and complementary to, the atomic sweep write-back
 	// and the suspend-retry fix.
+	if span.elem_size >= vgc_age_large && obj_idx < 64 {
+		// https://github.com/cx-home/v/issues/121 S1c: a claimed slot starts
+		// with no buffer flag (the doc at vgc_age_skip_unflagged)
+		bm := u8(1) << (obj_idx & 7)
+		if (span.buf_bits[obj_idx >> 3] & bm) != 0 {
+			unsafe {
+				_ = C.vgc_atomic_fetch_and_u8(&u8(voidptr(&span.buf_bits[obj_idx >> 3])), ~bm)
+			}
+		}
+	}
 	$if vgc_allocblack_off ? {
 		return
 	}
@@ -11412,6 +11661,11 @@ fn vgc_realloc(old_ptr voidptr, new_size usize) voidptr {
 			vgc_wb_store(new_ptr)
 		}
 		unsafe { C.memcpy(new_ptr, old_ptr, copy_size) }
+		if !old_span.noscan && copy_size >= usize(vgc_age_large) / 2 {
+			// https://github.com/cx-home/v/issues/121 S1c: the caller names the old
+			// block until this returns
+			vgc_fill_done(new_ptr, copy_size)
+		}
 		// #1605: a grown SCAN object must not expose the recycled slot's stale
 		// words between what was copied and what was asked for (the tail past
 		// `new_size` is already cleared by the allocation above).
@@ -12077,6 +12331,9 @@ fn vgc_memdup_typed(src voidptr, n isize, ptrmap u64, ptr_words u8) voidptr {
 			vgc_wb_store_into(mem) // concurrent-mark barrier: dup'd bytes may hold pointers
 		}
 		unsafe { C.memcpy(mem, src, n) }
+		if n >= isize(vgc_age_large) {
+			vgc_fill_done(mem, usize(n)) // https://github.com/cx-home/v/issues/121 S1c
+		}
 	}
 	return mem
 }
@@ -12093,6 +12350,9 @@ fn vgc_memdup(src voidptr, n isize) voidptr {
 			vgc_wb_store_into(mem) // concurrent-mark barrier: dup'd bytes may hold pointers
 		}
 		unsafe { C.memcpy(mem, src, n) }
+		if n >= isize(vgc_age_large) {
+			vgc_fill_done(mem, usize(n)) // https://github.com/cx-home/v/issues/121 S1c
+		}
 	}
 	return mem
 }

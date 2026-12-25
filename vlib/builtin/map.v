@@ -89,6 +89,23 @@ mut:
 	values      &u8 = unsafe { nil }
 }
 
+// note_bufs flags the key and the value block as buffers of a map
+// (https://github.com/cx-home/v/issues/121 S1c as narrowed: only a flagged
+// buffer of 2 KB or more is left out of a minor's age scan; the doc at
+// vgc_age_skip_unflagged in vgc_d_vgc.c.v). Called wherever the two blocks
+// are allocated: new, reserve, expand, clone.
+@[inline]
+fn (d &DenseArray) note_bufs() {
+	$if vgc_concurrent ? {
+		if u64(d.cap) * u64(d.key_bytes) >= 1024 {
+			vgc_buf_note(d.keys)
+		}
+		if u64(d.cap) * u64(d.value_bytes) >= 1024 {
+			vgc_buf_note(d.values)
+		}
+	}
+}
+
 @[inline]
 fn new_dense_array(key_bytes int, value_bytes int) DenseArray {
 	return new_dense_array_cap(key_bytes, value_bytes, 8)
@@ -96,7 +113,7 @@ fn new_dense_array(key_bytes int, value_bytes int) DenseArray {
 
 // new_dense_array_cap is new_dense_array with room for `cap` slots.
 fn new_dense_array_cap(key_bytes int, value_bytes int, cap int) DenseArray {
-	return DenseArray{
+	d := DenseArray{
 		key_bytes:   key_bytes
 		value_bytes: value_bytes
 		cap:         cap
@@ -106,6 +123,8 @@ fn new_dense_array_cap(key_bytes int, value_bytes int, cap int) DenseArray {
 		keys:        unsafe { malloc(__at_least_one(u64(cap) * u64(key_bytes))) }
 		values:      unsafe { malloc(__at_least_one(u64(cap) * u64(value_bytes))) }
 	}
+	d.note_bufs()
+	return d
 }
 
 // reserve gives the store room for `cap` slots in one reallocation (map.reserve).
@@ -123,6 +142,7 @@ fn (mut d DenseArray) reserve(cap int) {
 		}
 	}
 	d.cap = cap
+	d.note_bufs()
 }
 
 @[inline]
@@ -186,6 +206,7 @@ fn (mut d DenseArray) expand() int {
 				vmemset(voidptr(d.all_deleted + d.len), 0, d.cap - d.len)
 			}
 		}
+		d.note_bufs()
 	}
 	push_index := d.len
 	unsafe {
@@ -1004,6 +1025,9 @@ fn map_delete_compact(mut m map) {
 
 // keys returns all keys in the map.
 pub fn (m &map) keys() array {
+	// https://github.com/cx-home/v/issues/121 S1c: a string key's clone allocates;
+	// read before the buffer is allocated — a stop inside that allocation ages it
+	wb_e := vgc_wb_epoch_read()
 	mut keys := __new_array(m.len, 0, m.key_bytes)
 	mut item := unsafe { &u8(keys.data) }
 	if m.key_values.deletes == 0 {
@@ -1011,6 +1035,7 @@ pub fn (m &map) keys() array {
 			unsafe {
 				pkey := m.key_values.key(i)
 				m.clone_fn(item, pkey)
+				map_fill_after(item, m.key_bytes, wb_e)
 				item = item + m.key_bytes
 			}
 		}
@@ -1023,6 +1048,7 @@ pub fn (m &map) keys() array {
 		unsafe {
 			pkey := m.key_values.key(i)
 			m.clone_fn(item, pkey)
+			map_fill_after(item, m.key_bytes, wb_e)
 			item = item + m.key_bytes
 		}
 	}
@@ -1038,6 +1064,8 @@ pub fn (m &map) values() array {
 		unsafe {
 			vmemcpy(item, m.key_values.values, m.value_bytes * m.key_values.len)
 		}
+		// https://github.com/cx-home/v/issues/121 S1c: the map names every word until here
+		map_fill_done(values.data, m.value_bytes * m.key_values.len)
 		return values
 	}
 
@@ -1051,7 +1079,28 @@ pub fn (m &map) values() array {
 			item = item + m.value_bytes
 		}
 	}
+	map_fill_done(values.data, m.value_bytes * m.len)
 	return values
+}
+
+// https://github.com/cx-home/v/issues/121 S1c (the size rule; the doc at
+// vgc_age_large in vgc_d_vgc.c.v): the call after a fill of n bytes at p made
+// without a store barrier, and its form inside a fill whose loop allocates —
+// after each store when a stop ran since e (vgc_wb_epoch_read before the loop).
+@[inline]
+fn map_fill_done(p voidptr, n int) {
+	$if vgc_concurrent ? {
+		if n > 0 {
+			vgc_fill_done(p, usize(n))
+		}
+	}
+}
+
+@[inline]
+fn map_fill_after(p voidptr, n int, e usize) {
+	$if vgc_concurrent ? {
+		vgc_fill_after(p, usize(n), e)
+	}
 }
 
 // warning: only copies keys, does not clone
@@ -1074,6 +1123,7 @@ fn (d &DenseArray) clone() DenseArray {
 		res.keys = memdup(d.keys, d.cap * d.key_bytes)
 		res.values = memdup(d.values, d.cap * d.value_bytes)
 	}
+	res.note_bufs()
 	return res
 }
 
@@ -1084,6 +1134,10 @@ pub fn (m &map) clone() map {
 		return *m
 	}
 	metasize := int(sizeof(u32) * (m.even_index + 2 + m.extra_metas))
+	// https://github.com/cx-home/v/issues/121 S1c: a string key's clone allocates;
+	// read before the key buffer is allocated — a stop inside an allocation
+	// between that one and the loop ages the buffer too
+	wb_e := vgc_wb_epoch_read()
 	res := map{
 		key_bytes:       m.key_bytes
 		value_bytes:     m.value_bytes
@@ -1110,6 +1164,7 @@ pub fn (m &map) clone() map {
 			continue
 		}
 		m.clone_fn(res.key_values.key(i), m.key_values.key(i))
+		map_fill_after(res.key_values.key(i), m.key_bytes, wb_e)
 	}
 	return res
 }
