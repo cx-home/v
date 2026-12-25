@@ -6145,13 +6145,25 @@ fn vgc_scan_data_words(lo usize, hi usize, w int) {
 		return
 	}
 	mut hits := [64]usize{}
+	glo := vgc_gap_lo
+	glen := vgc_arena_gap_len(glo)
+	g2lo := vgc_nursery_end
+	g2len := vgc_arena_gap2_len(vgc_gap_hi)
+	clo := vgc_closure_lo
+	clen := vgc_closure_len
 	mut addr := (lo + sizeof(usize) - 1) & ~(usize(sizeof(usize)) - 1)
 	for addr + sizeof(usize) <= hi {
 		mut next := hi
 		n := C.vgc_word_candidates(addr, hi, vgc_arena_lo, vgc_arena_hi, vgc_closure_lo, vgc_closure_lo +
 			vgc_closure_len, &hits[0], 64, &next)
 		for k in 0 .. n {
-			vgc_shade(C.vgc_load_word(hits[k]), w)
+			val := C.vgc_load_word(hits[k])
+			// https://github.com/cx-home/v/issues/121 S5b: the candidates' bounds span the
+			// gaps between the arenas once a nursery exists; no arena is there
+			if (val - glo < glen || val - g2lo < g2len) && val - clo >= clen {
+				continue
+			}
+			vgc_shade(val, w)
 		}
 		addr = next
 	}
