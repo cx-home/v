@@ -11026,6 +11026,8 @@ __global vgc_acct_share_div = u64(10)
 // true = a thread parked in a wait at the stop counts as an allocating thread (vgc_acct_awake doc,
 // https://github.com/cx-home/cx-platform-agent/issues/117). VGC_ACCT_PARKED=1.
 __global vgc_acct_parked = false
+// the running score of the stops that found two or more counted threads awake (vgc_acct_seen_next)
+__global vgc_acct_seen = int(vgc_acct_seen_several)
 __global vgc_acct_stop_top = u64(0)
 // cx-examples#249: the bytes the stop's fold found allocated and not flushed (all threads, and
 // the most one thread held) — the allocation the trigger did not see in the interval the stop

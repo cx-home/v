@@ -647,7 +647,8 @@ fn vgc_gc_start() {
 	vgc_acct_unseen_max = unseen_max
 	vgc_acct_fast_idx = if acct_threads == 1 { fast_idx } else { -1 }
 	vgc_acct_threads_prev = vgc_acct_threads
-	vgc_acct_threads = vgc_acct_awake(acct_threads, acct_awake, vgc_acct_parked)
+	vgc_acct_seen = vgc_acct_seen_next(vgc_acct_seen, acct_threads, acct_awake)
+	vgc_acct_threads = vgc_acct_awake(acct_threads, acct_awake, vgc_acct_seen, vgc_acct_parked)
 	C.vgc_atomic_store_u64(&vgc_heap.heap_live, marked)
 
 	// === Phase 4: Sweep ===
@@ -4752,7 +4753,8 @@ fn vgc_cm_finish(self_idx int) {
 	vgc_acct_unseen_max = unseen_max
 	vgc_acct_fast_idx = if acct_threads == 1 { fast_idx } else { -1 }
 	vgc_acct_threads_prev = vgc_acct_threads
-	vgc_acct_threads = vgc_acct_awake(acct_threads, acct_awake, vgc_acct_parked)
+	vgc_acct_seen = vgc_acct_seen_next(vgc_acct_seen, acct_threads, acct_awake)
+	vgc_acct_threads = vgc_acct_awake(acct_threads, acct_awake, vgc_acct_seen, vgc_acct_parked)
 	C.vgc_atomic_store_u64(&vgc_heap.heap_live, marked)
 
 	// Sweep, stopped: no span is freed during the middle, so this is the STW
@@ -9547,7 +9549,7 @@ fn vgc_alloc_threads() int {
 		}
 	}
 	// https://github.com/cx-home/cx-platform-agent/issues/117: threads that take turns are one
-	return vgc_acct_awake(n, awake, vgc_acct_parked)
+	return vgc_acct_awake(n, awake, vgc_acct_seen, vgc_acct_parked)
 }
 
 // vgc_limit_step is the CPU limiter's next shift (cx-examples#403; vgc_update_trigger): at
@@ -9732,42 +9734,96 @@ fn vgc_acct_stop_max() u64 {
 // wait, and the live set and the garbage grow at one thread's pace. Counted by their bytes alone
 // a loop and its helper read as two, and the pacer gave a 3 MB live set 12 MB of headroom
 // for 2. Threads that run together are awake together, descheduled or not (a thread that waits
-// for a core is not parked), and count as before. parked=true counts the parked ones too, the
+// for a core is not parked), and count as before. Who is awake at one stop is a sample: threads
+// that take turns overlap at some stops (a server ends its bookkeeping while its client reads the
+// answer), and one such stop in six kept the several-thread headroom for good, since it is left
+// only at vgc_pace_exit_stops quiet stops in a row. So several count only while `seen`
+// (vgc_acct_seen_next) says most stops find them so. parked=true counts the parked ones too, the
 // rule before (VGC_ACCT_PARKED=1). Pacing only: it moves when a collection starts.
 @[inline]
-fn vgc_acct_awake(counted int, awake int, parked bool) int {
+fn vgc_acct_awake(counted int, awake int, seen int, parked bool) int {
 	if parked || counted < 2 {
 		return counted
 	}
-	return if awake < 1 { 1 } else { awake }
+	return if awake < 2 || seen < vgc_acct_seen_several { 1 } else { awake }
 }
 
-// vgc_acct_awake_selftest checks vgc_acct_awake (bench/parallel-alloc/vgc_pace_turns_test.v):
-// 0 = ok, else the number of the first failed case.
+// vgc_acct_seen_next is the score vgc_acct_awake reads after a stop that counted `counted`
+// threads, `awake` of them not parked: one more when two or more were awake, two fewer when the
+// others were parked, within 0 and vgc_acct_seen_top; a stop that counts one thread or none says
+// nothing. Threads awake together at more than two stops in three hold it up, others let it
+// fall. It starts at the line, so threads that run together from the start count at once;
+// after a long stretch of turns they count from the fourth stop.
+const vgc_acct_seen_several = 4
+const vgc_acct_seen_top = 8
+
+@[inline]
+fn vgc_acct_seen_next(seen int, counted int, awake int) int {
+	if counted < 2 {
+		return seen
+	}
+	if awake < 2 {
+		return if seen < 2 { 0 } else { seen - 2 }
+	}
+	return if seen >= vgc_acct_seen_top { vgc_acct_seen_top } else { seen + 1 }
+}
+
+// vgc_acct_awake_selftest checks vgc_acct_awake and vgc_acct_seen_next
+// (bench/parallel-alloc/vgc_pace_turns_test.v): 0 = ok, else the number of the first failed case.
 pub fn vgc_acct_awake_selftest() u32 {
+	up := vgc_acct_seen_several
 	// a loop and its helper: one runs, one waits
-	if vgc_acct_awake(2, 1, false) != 1 {
+	if vgc_acct_awake(2, 1, vgc_acct_seen_top, false) != 1 {
 		return 1
 	}
 	// both run
-	if vgc_acct_awake(2, 2, false) != 2 {
+	if vgc_acct_awake(2, 2, up, false) != 2 {
 		return 2
 	}
 	// the collecting thread is not one of the counted, and those are all parked
-	if vgc_acct_awake(3, 0, false) != 1 {
+	if vgc_acct_awake(3, 0, up, false) != 1 {
 		return 3
 	}
 	// none and one stay what they were
-	if vgc_acct_awake(0, 0, false) != 0 || vgc_acct_awake(1, 0, false) != 1 {
+	if vgc_acct_awake(0, 0, 0, false) != 0 || vgc_acct_awake(1, 0, 0, false) != 1 {
 		return 4
 	}
 	// eight running of ten counted
-	if vgc_acct_awake(10, 8, false) != 8 {
+	if vgc_acct_awake(10, 8, up, false) != 8 {
 		return 5
 	}
 	// the rule before
-	if vgc_acct_awake(2, 1, true) != 2 {
+	if vgc_acct_awake(2, 1, 0, true) != 2 {
 		return 6
+	}
+	// both awake at this stop, taking turns at the others
+	if vgc_acct_awake(2, 2, up - 1, false) != 1 {
+		return 7
+	}
+	// a program that starts with two running threads counts them at its first stop
+	if vgc_acct_seen_next(up, 2, 2) < up {
+		return 8
+	}
+	// one stop in two that finds both awake lets the score fall to the bottom and stay under the line
+	mut seen := vgc_acct_seen_top
+	for i in 0 .. 40 {
+		seen = vgc_acct_seen_next(seen, 2, 1 + (i & 1))
+		if i >= 12 && seen >= up {
+			return 9
+		}
+	}
+	// from there threads that run together count from the fourth stop, and go on so with one stop
+	// in six that finds one parked
+	seen = 0
+	for i in 0 .. 60 {
+		seen = vgc_acct_seen_next(seen, 2, if i % 6 == 5 { 1 } else { 2 })
+		if i >= 12 && seen < up {
+			return 10
+		}
+	}
+	// a stop that counts one thread says nothing of the others
+	if vgc_acct_seen_next(3, 1, 1) != 3 || vgc_acct_seen_next(3, 0, 0) != 3 {
+		return 11
 	}
 	return 0
 }
