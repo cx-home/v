@@ -196,3 +196,42 @@ fn test_a_runs_goal_follows_the_pacers_headroom() {
 	// and the peak is the regime-off peak
 	assert new.peak_kb <= off.peak_kb + off.peak_kb / 8 + 256, 'peak ${new.peak_kb} KB against ${off.peak_kb} KB with the regime off'
 }
+
+fn test_the_run_goal_rule() {
+	assert vgc_run_goal_selftest() == 0
+}
+
+// https://github.com/cx-home/v/issues/121 S2b, the peak's bound (VGC_YOUNG_RUN_GOAL=3, the doc
+// at vgc_young_run_goal): inside a run the headroom is at most what the pacer gives a full
+// cycle at the full's marked set. At 6,400 rows the page's full cycles mark 1.8 MB, under the
+// small-live bound, and a full's headroom is 1,024 KB; the run's minors read a sticky marked
+// set past 2 MB, where the pacer's lifted floor is 2,048 KB. With 2 the run carries that
+// room and the heap's peak passes the regime-off peak by an answer set; with 3 it does not.
+fn test_a_runs_room_is_at_most_a_full_cycles() {
+	exe := build('young/page_loop.v')
+	defer {
+		os.rm(exe) or {}
+	}
+	wide := read(exe, 'ROWS=6400 VGC_YOUNG=1 VGC_YOUNG_RUN_GOAL=2')
+	new := read(exe, 'ROWS=6400 VGC_YOUNG=1 VGC_YOUNG_RUN_GOAL=3')
+	off := read(exe, 'ROWS=6400 VGC_YOUNG=0')
+	println('page_loop 6400 x 400: room of a minor cycles=${wide.cycles} minors=${wide.minors} peak_kb=${wide.peak_kb}; room of a full cycles=${new.cycles} minors=${new.minors} peak_kb=${new.peak_kb}; regime off cycles=${off.cycles} peak_kb=${off.peak_kb}')
+	assert wide.minors > 0 && new.minors > 0
+	room := fn (l string) u64 {
+		return num(l, 'full_goal=') - num(l, 'full_marked=')
+	}
+	small := fn (l string) bool {
+		return num(l, 'full_marked=') < 2048
+	}
+	// the red: a run over a full of under 2 MB holds more than a full's 1,024 KB, and the
+	// peak is past the regime-off peak
+	assert wide.runs.any(small(it) && room(it) > 1024), wide.runs.join('\n')
+	assert wide.peak_kb > off.peak_kb + off.peak_kb / 8, 'peak ${wide.peak_kb} KB against ${off.peak_kb} KB with the regime off'
+	// the bound: no such run, the goal still rises inside a run, and the peak is the
+	// regime-off peak
+	for l in new.runs {
+		assert !small(l) || room(l) <= 1024, l
+	}
+	assert runs_of(new.runs).any(room(it[it.len - 1]) > room(it[0])), new.runs.join('\n')
+	assert new.peak_kb <= off.peak_kb + off.peak_kb / 50, 'peak ${new.peak_kb} KB against ${off.peak_kb} KB with the regime off'
+}

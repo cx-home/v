@@ -2340,7 +2340,90 @@ __global vgc_minor_share_shift = u32(0)
 // (vgc_young_cost_share, a headroom of at most vgc_minor_share_room_max before and after);
 // the closing clause is as before. VGC_YOUNG_RUN_GOAL=0: the recorded goal for the whole
 // run. vgc_young_cost_share_test.v.
-__global vgc_young_run_goal = true
+// 3 (ruling of 12-24 22:54 ET on the issue's peak): the same, and the headroom inside a run
+// is at most what the pacer gives a FULL cycle at the full's marked set (vgc_run_room_full).
+// A minor reads its sticky marked set, which holds the run's dead old objects too: on cx's
+// string-of-page loop it passes the small-live bound (2 MB) where no full's set does, the
+// pacer's lifted floor doubles (1,024 -> 2,048 KB) and with 2 the run carried that room —
+// 1.5 MB more uncollected answers than the regime off ever holds (peak +10 %). 2: bounded
+// by the cost rule's vgc_minor_share_room_max alone.
+__global vgc_young_run_goal = 2
+
+// vgc_run_room_full: the most headroom the pacer gives one allocating thread's full cycle
+// at this marked set — the lifted bound of vgc_update_trigger (clamp(vgc_one_lift_pct_at x
+// marked, vgc_one_lift_lo(marked), vgc_headroom_live_floor)). Pure.
+fn vgc_run_room_full(marked u64) u64 {
+	mut lift := marked * vgc_one_lift_pct_at(marked) / 100
+	lo := vgc_one_lift_lo(marked)
+	if lift < lo {
+		lift = lo
+	}
+	if lift > vgc_headroom_live_floor {
+		lift = vgc_headroom_live_floor
+	}
+	return lift
+}
+
+// vgc_run_goal_next: the full goal a run holds after a minor (vgc_young_run_goal doc). goal0
+// and marked0 are the run's (the full's marked set), room1 the headroom the pacer gave this
+// minor, room_max the cost rule's cap, room_full vgc_run_room_full(marked0). Pure.
+fn vgc_run_goal_next(mode int, goal0 u64, marked0 u64, room1_ u64, room_max u64, room_full u64) u64 {
+	if mode == 0 || goal0 <= marked0 {
+		return goal0
+	}
+	room0 := goal0 - marked0
+	mut room1 := room1_
+	if room1 > room_max {
+		room1 = room_max
+	}
+	if mode >= 3 && room1 > room_full {
+		room1 = room_full
+	}
+	if room0 <= room_max && room1 > room0 {
+		return marked0 + room1
+	}
+	return goal0
+}
+
+// vgc_run_goal_selftest: 0, or the number of the first case that failed
+// (vgc_young_cost_share_test.v)
+pub fn vgc_run_goal_selftest() int {
+	kb := u64(1024)
+	mb := kb * kb
+	// held: the recorded goal
+	if vgc_run_goal_next(0, 2049 * kb, 1640 * kb, 1024 * kb, 2 * mb, 1024 * kb) != 2049 * kb {
+		return 1
+	}
+	// 2 follows the pacer up to the cost rule's cap
+	if vgc_run_goal_next(2, 2049 * kb, 1640 * kb, 1024 * kb, 2 * mb, 1024 * kb) != 2664 * kb
+		|| vgc_run_goal_next(2, 2664 * kb, 1640 * kb, 2048 * kb, 2 * mb, 1024 * kb) != 3688 * kb
+		|| vgc_run_goal_next(2, 2664 * kb, 1640 * kb, 4096 * kb, 2 * mb, 1024 * kb) != 3688 * kb {
+		return 2
+	}
+	// 3 stops at a full cycle's room at the full's marked set
+	if vgc_run_goal_next(3, 2049 * kb, 1640 * kb, 1024 * kb, 2 * mb, 1024 * kb) != 2664 * kb
+		|| vgc_run_goal_next(3, 2664 * kb, 1640 * kb, 2048 * kb, 2 * mb, 1024 * kb) != 2664 * kb
+		|| vgc_run_goal_next(3, 2049 * kb, 1640 * kb, 2048 * kb, 2 * mb, 1024 * kb) != 2664 * kb {
+		return 3
+	}
+	// never falls, in either form
+	if vgc_run_goal_next(2, 2664 * kb, 1640 * kb, 512 * kb, 2 * mb, 1024 * kb) != 2664 * kb
+		|| vgc_run_goal_next(3, 3688 * kb, 1640 * kb, 2048 * kb, 2 * mb, 1024 * kb) != 3688 * kb {
+		return 4
+	}
+	// a run outside the cost rule's cap keeps its goal
+	if vgc_run_goal_next(3, 8 * mb, 4 * mb, 6 * mb, 2 * mb, 8 * mb) != 8 * mb {
+		return 5
+	}
+	// the room of a full: 1,024 KB under the small-live bound, 2,048 KB from it
+	if vgc_small_live_bound == 2 * mb && vgc_headroom_floor_lo == 2 * mb
+		&& (vgc_run_room_full(1640 * kb) > 2 * mb
+		|| vgc_run_room_full(1640 * kb) < 1024 * kb
+		|| vgc_run_room_full(2 * mb) < 2 * mb) {
+		return 6
+	}
+	return 0
+}
 // https://github.com/cx-home/v/issues/121 S1: a minor's card walk scans the old
 // objects a set granule overlaps (true, the default); VGC_MINOR_OBJ_CARDS=0:
 // every old object of a dirty page, as before the slice.
@@ -5547,10 +5630,13 @@ pub fn vgc_init() {
 		if C.getenv(c'VGC_S5_PROBE') != unsafe { nil } {
 			vgc_s5_probe = true
 		}
-		// https://github.com/cx-home/v/issues/121 S2b: 0 = a run keeps the full goal its first cycle recorded
+		// https://github.com/cx-home/v/issues/121 S2b: 0 = a run keeps the full goal its first cycle recorded,
+		// 2 = it follows the pacer, 3 = and stays inside a full cycle's room
 		yrg_env := C.getenv(c'VGC_YOUNG_RUN_GOAL')
 		if yrg_env != unsafe { nil } {
-			vgc_young_run_goal = C.atoll(yrg_env) != 0
+			// 1 reads as 2 (the first form's switch was on / off)
+			yrg := int(C.atoll(yrg_env))
+			vgc_young_run_goal = if yrg == 1 { 2 } else { yrg }
 		}
 		// https://github.com/cx-home/v/issues/121 S2: 0 = a run's shares do not follow the cycles' cost
 		ycs_env := C.getenv(c'VGC_YOUNG_COST_SHARE')

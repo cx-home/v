@@ -11326,20 +11326,15 @@ fn vgc_update_trigger() {
 	if !vgc_minor_this_cycle {
 		vgc_full_marked = marked
 		vgc_full_goal = goal
-	} else if vgc_young_run_goal && vgc_young_cost_share && vgc_young_run_cap && !vgc_headroom_pinned
-		&& vgc_full_goal > vgc_full_marked && goal > marked {
+	} else if vgc_young_run_goal != 0 && vgc_young_cost_share && vgc_young_run_cap
+		&& !vgc_headroom_pinned && vgc_full_goal > vgc_full_marked && goal > marked {
 		// https://github.com/cx-home/v/issues/121 S2b: inside a run the full cycle's goal
 		// follows the pacer (vgc_young_run_goal doc, vgc_d_vgc.c.v) — the full's marked set
-		// plus the headroom the pacer gives THIS cycle, never under the recorded goal and
+		// plus the headroom the pacer gives THIS cycle, never under the goal the run holds,
 		// only where the cost rule serves (a headroom of at most vgc_minor_share_room_max)
-		room0 := vgc_full_goal - vgc_full_marked
-		mut room1 := goal - marked
-		if room1 > vgc_minor_share_room_max {
-			room1 = vgc_minor_share_room_max
-		}
-		if room0 <= vgc_minor_share_room_max && room1 > room0 {
-			vgc_full_goal = vgc_full_marked + room1
-		}
+		// and, at 3, never over a full cycle's room at the full's marked set
+		vgc_full_goal = vgc_run_goal_next(vgc_young_run_goal, vgc_full_goal, vgc_full_marked,
+			goal - marked, vgc_minor_share_room_max, vgc_run_room_full(vgc_full_marked))
 	}
 	// cx-home/v#56 lever 8: when the next cycle runs inside the full cycle's
 	// headroom (vgc_minor_next: a minor by the plan vgc_minor_plan makes at
