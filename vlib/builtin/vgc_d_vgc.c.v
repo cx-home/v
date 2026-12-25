@@ -1406,6 +1406,12 @@ __global vgc_headroom_floor_lo = u64(2) * 1024 * 1024
 // VGC_SEVERAL_BASE_PCT=<n> overrides (a value under 1 is ignored).
 __global vgc_several_base_pct = u64(100)
 
+// vgc_several_small_goal (https://github.com/cx-home/v/issues/95 S4): a cycle paced as several
+// threads whose goal would be under this many bytes keeps the base at 200 % of marked (the rule
+// before S3), capped so that marked + base stays at or under it; above it the base is
+// vgc_several_base_pct % of marked. VGC_SEVERAL_SMALL_GOAL_KB=<n> overrides (0 = off).
+__global vgc_several_small_goal = u64(4 * 1024 * 1024)
+
 // vgc_several_floor_lo answers the low clamp of the several-thread adaptive floor
 // clamp(vgc_several_base_pct % of marked, lo, live_floor) for a cycle that marked `marked` bytes with `threads`
 // allocating threads: up to vgc_small_live_threads over a live set under the small-live
@@ -5434,6 +5440,13 @@ pub fn vgc_init() {
 		sbp := C.atoll(sbp_env)
 		if sbp > 0 {
 			vgc_several_base_pct = u64(sbp)
+		}
+	}
+	ssg_env := C.getenv(c'VGC_SEVERAL_SMALL_GOAL_KB')
+	if ssg_env != unsafe { nil } {
+		ssg := C.atoll(ssg_env)
+		if ssg >= 0 {
+			vgc_several_small_goal = u64(ssg) * 1024
 		}
 	}
 	pt_env := C.getenv(c'VGC_HEADROOM_PER_THREAD')
