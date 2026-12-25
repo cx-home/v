@@ -112,6 +112,16 @@ fn grow_heap(mut kept [][]u8, round int) {
 	}
 }
 
+// A large block of a size no earlier round used, dropped at once: its span is
+// pooled by the next collection under a kind of its own — a slot of the
+// free-span lists in vgc_heap and of the pool's per-kind lists that lies in a
+// page of those tables nothing has written yet (2,048 slots a 16 KB page).
+@[noinline]
+fn drop_a_large_block(round int) int {
+	a := []u8{len: (round * 2048 + 300) * 4096}
+	return a.len
+}
+
 // https://github.com/cx-home/v/issues/121 S7: the collector writes new pages of
 // its own tables as the heap grows (vgc_heap, the pool's per-kind lists); they
 // lay in the map entry of the program's data, so each one moved the resident
@@ -128,10 +138,14 @@ fn test_a_growing_heap_does_not_make_the_scan_ask_about_the_untouched_table_agai
 	gc_collect()
 	gc_collect()
 	a0 := C.vgc_tc_asked_pages()
+	mut dropped := 0
 	for r in 1 .. 7 {
 		grow_heap(mut kept, r)
+		dropped += drop_a_large_block(r)
+		_ := scrub_stack()
 		gc_collect()
 	}
+	assert dropped > 0
 	asked := C.vgc_tc_asked_pages() - a0
 	pages := C.vgc_dt_table_pages()
 	assert kept.len == 28000
