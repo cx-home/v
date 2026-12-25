@@ -9722,9 +9722,12 @@ fn vgc_acct_stop_max() u64 {
 // they were not parked, summed (vgc_run_pct), is pct percent of the interval or more. A thread
 // that waits for a core is not parked, so two side by side read 200 on a busy box too; the process
 // must have used half a core, for a thread that blocks outside a GC-safe region reads as running.
-// Or they mostly waited: under a quarter of a core each, and under nine tenths of one in all.
-// Without a process clock every stop reads so, and so do threads that take turns on a box too busy
-// to run the next one at once: they pace by their number, as before.
+// Or they mostly waited: under a quarter of a core each, and under nine tenths of one in all, and
+// the time they were not parked says so too (under a quarter of the interval each), or they
+// blocked outside a region (pct or more). Two or three threads with one of them out of its wait at
+// every moment take turns, however little CPU the process got: on a box with more runnable threads
+// than cores, cx's agent program read run=95 to 100 at cores=4 to 70, and paced by its number for
+// want of a core. Four or more that take turns on such a box still read as waiting, as before.
 //
 // One stop is a sample, and the several-thread headroom lasts at least vgc_pace_exit_stops stops, so
 // the answer is a score: up by one for such a stop, down by two for another, and from
@@ -9745,7 +9748,8 @@ fn vgc_apart_stop(run_pct u64, cores_pct u64, counted int, pct u64) bool {
 	if run_pct >= pct && cores_pct >= 50 {
 		return true
 	}
-	return cores_pct < 90 && cores_pct < 25 * u64(counted)
+	few := 25 * u64(counted)
+	return cores_pct < 90 && cores_pct < few && (run_pct < few || run_pct >= pct)
 }
 
 @[inline]
