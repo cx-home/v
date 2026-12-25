@@ -8520,6 +8520,20 @@ pub fn vgc_wb_store(obj voidptr) {
 			// bit. The card is found from the address by one shift (cx-home/v#56
 			// lever 10: the tables by chunk, vgc_chunk_cards) — no arena lookup
 			// on this path, in or out of line.
+			// https://github.com/cx-home/v/issues/155 slice 1 (prototype, candidate 2): a store into
+			// an object no cycle has marked — young, wherever its span lies — sets no card: a minor
+			// cycle traces a young object whole. A stop between this test and the store makes the
+			// second gate call again (vgc_wb_epoch), and the object reads marked then.
+			if vgc_wb_young_skip && vgc_young_on != 0 {
+				ysp := vgc_find_span(obj)
+				if ysp != unsafe { nil } && ysp.in_use && ysp.perm == 0 && !ysp.noscan
+					&& ysp.mark_bits != unsafe { nil } && ysp.elem_size != 0 && usize(obj) >= ysp.base {
+					yi := u32((usize(obj) - ysp.base) / usize(ysp.elem_size))
+					if yi < ysp.nelems && unsafe { ysp.mark_bits[yi >> 3] & (u8(1) << (yi & 7)) } == 0 {
+						return
+					}
+				}
+			}
 			vgc_card_mark(usize(obj))
 			return
 		}
