@@ -9750,17 +9750,17 @@ fn vgc_acct_awake(counted int, awake int, seen int, parked bool) int {
 
 // vgc_acct_seen_next is the score vgc_acct_awake reads after a stop that counted `counted`
 // threads, `awake` of them not parked: one more when two or more were awake, two fewer when the
-// others were parked, within 0 and vgc_acct_seen_top; a stop that counts one thread or none says
-// nothing. Threads awake together at more than two stops in three hold it up, others let it
+// others were parked, one fewer when the stop counted one thread or none, within 0 and
+// vgc_acct_seen_top. Threads awake together at more than two stops in three hold it up, others let it
 // fall. It starts at the line, so threads that run together from the start count at once;
-// after a long stretch of turns they count from the fourth stop.
+// after a stretch of turns, or of one thread, they count from the fourth stop.
 const vgc_acct_seen_several = 4
 const vgc_acct_seen_top = 8
 
 @[inline]
 fn vgc_acct_seen_next(seen int, counted int, awake int) int {
 	if counted < 2 {
-		return seen
+		return if seen < 1 { 0 } else { seen - 1 }
 	}
 	if awake < 2 {
 		return if seen < 2 { 0 } else { seen - 2 }
@@ -9821,8 +9821,15 @@ pub fn vgc_acct_awake_selftest() u32 {
 			return 10
 		}
 	}
-	// a stop that counts one thread says nothing of the others
-	if vgc_acct_seen_next(3, 1, 1) != 3 || vgc_acct_seen_next(3, 0, 0) != 3 {
+	// after stops that count one thread, three in a row that find two awake do not reach the line
+	seen = up
+	for _ in 0 .. 10 {
+		seen = vgc_acct_seen_next(seen, 1, 1)
+	}
+	for _ in 0 .. 3 {
+		seen = vgc_acct_seen_next(seen, 2, 2)
+	}
+	if seen >= up || vgc_acct_seen_next(0, 0, 0) != 0 {
 		return 11
 	}
 	return 0
