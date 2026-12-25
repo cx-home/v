@@ -8012,6 +8012,11 @@ mut:
 	abase  usize
 	acover usize
 	amap   &&VGC_Span = unsafe { nil }
+	// https://github.com/cx-home/v/issues/121 S5b: the arena before the last one
+	// (with a nursery the words of one object alternate between two arenas)
+	bbase  usize
+	bcover usize
+	bmap   &&VGC_Span = unsafe { nil }
 	objs   u64
 	bytes  u64
 }
@@ -8114,6 +8119,9 @@ fn vgc_mark_scan_obj(obj_addr usize, w int, mut cur VGC_ScanCur) {
 	mut abase := cur.abase
 	mut acover := cur.acover
 	mut amap := cur.amap
+	mut bbase := cur.bbase
+	mut bcover := cur.bcover
+	mut bmap := cur.bmap
 	ooff := obj_addr - abase
 	span := if ooff < acover {
 		unsafe { &VGC_Span(voidptr(C.vgc_atomic_load_u64(&u64(voidptr(&amap[ooff / vgc_page_size]))))) }
@@ -8148,6 +8156,19 @@ fn vgc_mark_scan_obj(obj_addr usize, w int, mut cur VGC_ScanCur) {
 		mut val := C.vgc_load_word(addr)
 		addr += sizeof(usize)
 		mut off := val - abase
+		if off >= acover && val - bbase < bcover {
+			// the arena before the last: the two change places
+			tb := abase
+			tc := acover
+			tm := amap
+			abase = bbase
+			acover = bcover
+			amap = bmap
+			bbase = tb
+			bcover = tc
+			bmap = tm
+			off = val - abase
+		}
 		if off >= acover {
 			// not in the arena of the last pointer (or no pointer yet)
 			if val - vgc_closure_lo < vgc_closure_len {
@@ -8178,6 +8199,9 @@ fn vgc_mark_scan_obj(obj_addr usize, w int, mut cur VGC_ScanCur) {
 				}
 			}
 			a := vgc_arena_at(ai)
+			bbase = abase
+			bcover = acover
+			bmap = amap
 			abase = a.base
 			acover = (a.size / vgc_page_size) * vgc_page_size
 			amap = a.page_span
@@ -8207,6 +8231,9 @@ fn vgc_mark_scan_obj(obj_addr usize, w int, mut cur VGC_ScanCur) {
 	cur.abase = abase
 	cur.acover = acover
 	cur.amap = amap
+	cur.bbase = bbase
+	cur.bcover = bcover
+	cur.bmap = bmap
 }
 
 // vgc_mark_scan_obj_full: one grey object, every word through vgc_shade (the
