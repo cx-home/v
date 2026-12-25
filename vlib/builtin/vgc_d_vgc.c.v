@@ -1084,6 +1084,22 @@ pub fn vgc_arena_gap_base() u64 {
 	return u64(if a > b { vgc_gap_lo } else { vgc_nursery_end })
 }
 
+// vgc_arena_gap_probe: an address just past the highest arena below the
+// nursery's reserve (no nursery: past every arena) — in no arena, and inside
+// the arena bounds exactly when a nursery arena lies above it. Read from the
+// arena table, so it answers the same with VGC_ARENA_GAP=0 (the tests' words).
+@[markused]
+pub fn vgc_arena_gap_probe() u64 {
+	mut top := usize(0)
+	for i in 0 .. vgc_arenas_count() {
+		e := unsafe { vgc_heap.arenas[i].base + vgc_heap.arenas[i].size }
+		if (vgc_nursery_base == 0 || e <= vgc_nursery_base) && e > top {
+			top = e
+		}
+	}
+	return u64(top)
+}
+
 // vgc_arena_gap_skipped reports the words the mark passed by a gap, counted
 // at VGC_GCTRACE=2 only.
 @[markused]
