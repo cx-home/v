@@ -648,7 +648,9 @@ fn vgc_gc_start() {
 	vgc_acct_fast_idx = if acct_threads == 1 { fast_idx } else { -1 }
 	vgc_acct_threads_prev = vgc_acct_threads
 	vgc_acct_seen = vgc_acct_seen_next(vgc_acct_seen, acct_threads, acct_awake)
-	vgc_acct_threads = vgc_acct_awake(acct_threads, acct_awake, vgc_acct_seen, vgc_acct_parked)
+	vgc_acct_threads = acct_threads
+	vgc_pace_threads_prev = vgc_pace_threads
+	vgc_pace_threads = vgc_acct_awake(acct_threads, acct_awake, vgc_acct_seen, vgc_acct_parked)
 	C.vgc_atomic_store_u64(&vgc_heap.heap_live, marked)
 
 	// === Phase 4: Sweep ===
@@ -4754,7 +4756,9 @@ fn vgc_cm_finish(self_idx int) {
 	vgc_acct_fast_idx = if acct_threads == 1 { fast_idx } else { -1 }
 	vgc_acct_threads_prev = vgc_acct_threads
 	vgc_acct_seen = vgc_acct_seen_next(vgc_acct_seen, acct_threads, acct_awake)
-	vgc_acct_threads = vgc_acct_awake(acct_threads, acct_awake, vgc_acct_seen, vgc_acct_parked)
+	vgc_acct_threads = acct_threads
+	vgc_pace_threads_prev = vgc_pace_threads
+	vgc_pace_threads = vgc_acct_awake(acct_threads, acct_awake, vgc_acct_seen, vgc_acct_parked)
 	C.vgc_atomic_store_u64(&vgc_heap.heap_live, marked)
 
 	// Sweep, stopped: no span is freed during the middle, so this is the STW
@@ -4957,8 +4961,8 @@ fn vgc_gctrace_emit() {
 	if vgc_gctrace >= 2 {
 		// under the stop: the collector's own writer, never fprintf (a stopped mutator may hold
 		// libc's locale lock; vgc_gctrace_stop_safe_test)
-		C.vgc_gctrace_pace(u64(vgc_heap.gc_cycle), u64(vgc_trace_pace_nt), u64(vgc_acct_threads),
-			u64(vgc_acct_threads_prev), u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads)),
+		C.vgc_gctrace_pace(u64(vgc_heap.gc_cycle), u64(vgc_trace_pace_nt), u64(vgc_pace_threads),
+			u64(vgc_pace_threads_prev), u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads)),
 			u64(if vgc_trace_pace_one { 1 } else { 0 }))
 	}
 	if vgc_gctrace >= 2 {
@@ -9534,7 +9538,8 @@ const vgc_overhead_shrink_div = u64(50)
 // collections actually cost here and now rather than by a static guess.
 // The registered threads that allocated since the previous cycle (their
 // alloc_gen stamp is this cycle's number; the world is stopped here).
-fn vgc_alloc_threads() int {
+// Answers all of them, and those the pacer takes for running together (vgc_acct_awake).
+fn vgc_alloc_threads() (int, int) {
 	mut n := 0
 	mut awake := 0
 	for i in 0 .. vgc_heap.ncaches {
@@ -9549,7 +9554,7 @@ fn vgc_alloc_threads() int {
 		}
 	}
 	// https://github.com/cx-home/cx-platform-agent/issues/117: threads that take turns are one
-	return vgc_acct_awake(n, awake, vgc_acct_seen, vgc_acct_parked)
+	return n, vgc_acct_awake(n, awake, vgc_acct_seen, vgc_acct_parked)
 }
 
 // vgc_limit_step is the CPU limiter's next shift (cx-examples#403; vgc_update_trigger): at
@@ -9739,7 +9744,11 @@ fn vgc_acct_stop_max() u64 {
 // answer), and one such stop in six kept the several-thread headroom for good, since it is left
 // only at vgc_pace_exit_stops quiet stops in a row. So several count only while `seen`
 // (vgc_acct_seen_next) says most stops find them so. parked=true counts the parked ones too, the
-// rule before (VGC_ACCT_PARKED=1). Pacing only: it moves when a collection starts.
+// rule before (VGC_ACCT_PARKED=1). The answer goes to the headroom alone (vgc_pace_threads and
+// vgc_update_trigger's nt): one thread's pace or several's, and the scaling by threads. The rules
+// that size a flush, a stash or a shared span, and the blocked rule, need every thread that
+// allocates, parked or not, and read vgc_acct_threads. The price of the smaller headroom is more
+// collections: a program whose threads take turns pays CPU for the memory it gives back.
 @[inline]
 fn vgc_acct_awake(counted int, awake int, seen int, parked bool) int {
 	if parked || counted < 2 {
@@ -9749,15 +9758,14 @@ fn vgc_acct_awake(counted int, awake int, seen int, parked bool) int {
 }
 
 // vgc_acct_seen_next is the score vgc_acct_awake reads after a stop that counted `counted`
-// threads, `awake` of them not parked: up by one for each awake thread beside the first, two fewer when the
-// others were parked, one fewer when the stop counted one thread or none, within 0 and
-// vgc_acct_seen_top. Threads awake together at more than two stops in three hold it up, others let it
-// fall. It starts at the line, so threads that run together from the start count at once;
-// after a stretch of turns, or of one thread, two that run together count from
-// the eighth stop and eight from the second. The line stands
-// that far up because overlaps come in runs: an http server and its client in one process, awake
-// together at four to five stops in ten, had runs of three to nine such stops, and a line at 4 let
-// 12 of 30 runs of the AI core program take the several-thread headroom at the end.
+// threads, `awake` of them not parked: up by one for each awake thread beside the first, two fewer
+// when the others were parked, one fewer when the stop counted one thread or none, within 0 and
+// vgc_acct_seen_top. Two threads hold it up when they are awake together at more than two stops in
+// three, eight at more than two in nine. It starts at the line, so threads that run together from
+// the start count at once; after a stretch of turns, or of one thread, two that run together count
+// from the eighth stop and eight from the second. The line stands that far up because overlaps come
+// in runs: an http server and its client in one process were awake together three to nine stops in
+// a row (measurements: https://github.com/cx-home/cx-platform-agent/issues/117).
 const vgc_acct_seen_several = 8
 const vgc_acct_seen_top = 12
 
@@ -10849,28 +10857,32 @@ fn vgc_update_trigger() {
 	// the floor depends on it (cx-home/v#14 below). Never on the first
 	// collection (cx-core-code#123: its cycle is the program's start-up).
 	mut nt := 1
+	mut nt_all := 1 // the parked ones too: the blocked rule's count below
 	if vgc_headroom_per_thread && vgc_heap.gc_cycle > 0 {
-		nt = vgc_alloc_threads()
+		nt_all, nt = vgc_alloc_threads()
 	}
 	// cx-private#2040: the per-thread scaling below reads the threads that allocated
 	// (vgc_scale_threads), not the ~1 MB stamp alone; nt stays the stamp for the trace
 	mut nts := nt
+	mut nts_all := nt_all
 	if vgc_headroom_per_thread && vgc_heap.gc_cycle > 0 {
-		nts = vgc_scale_threads(nt, vgc_acct_threads, vgc_acct_threads_prev, vgc_scale_last)
+		nts = vgc_scale_threads(nt, vgc_pace_threads, vgc_pace_threads_prev, vgc_scale_last)
+		nts_all = vgc_scale_threads(nt_all, vgc_acct_threads, vgc_acct_threads_prev, vgc_scale_last_all)
 	}
 	vgc_scale_last = nts
+	vgc_scale_last_all = nts_all
 	// cx-home/v#62: one allocating thread is one by both counts (vgc_pace_one_thread)
 	// https://github.com/cx-home/v/issues/94: a burst within the window stands as the stop before
 	pcyc := u64(vgc_heap.gc_cycle)
-	pprev := vgc_pace_prev_window(vgc_acct_threads_prev, pcyc, vgc_pace_several_at, vgc_pace_enter_window)
-	counts_one := vgc_pace_one_thread(nt, vgc_acct_threads, pprev,
+	pprev := vgc_pace_prev_window(vgc_pace_threads_prev, pcyc, vgc_pace_several_at, vgc_pace_enter_window)
+	counts_one := vgc_pace_one_thread(nt, vgc_pace_threads, pprev,
 		int(C.vgc_atomic_load_u32(&vgc_heap.live_threads)), vgc_paced_one, pcyc)
-	if vgc_acct_threads > 1 && pcyc > 0 {
+	if vgc_pace_threads > 1 && pcyc > 0 {
 		vgc_pace_several_at = pcyc
 	}
 	// https://github.com/cx-home/cx-platform-store/issues/29: after several, k quiet stops in a
 	// row before the quarter comes back (vgc_pace_exit)
-	vgc_pace_quiet = vgc_pace_quiet_next(vgc_pace_quiet, nt, vgc_acct_threads)
+	vgc_pace_quiet = vgc_pace_quiet_next(vgc_pace_quiet, nt, vgc_pace_threads)
 	one := vgc_heap.gc_cycle == 0 || vgc_pace_exit(counts_one, vgc_paced_one, vgc_pace_quiet, vgc_pace_exit_stops)
 	vgc_paced_one = one
 	vgc_trace_pace_nt = nt
@@ -10985,8 +10997,9 @@ fn vgc_update_trigger() {
 		over := cost * vgc_overhead_grow_div > interval
 		// https://github.com/cx-home/cx-private/issues/2037 M3: a reading while the allocating
 		// threads were blocked reads cheap: the floor's cap holds and hr halves (vgc_pace_blocked
-		// doc). The threads: the scaling's count or, when more, those over 64 KB at this stop.
-		mut nblk := nts
+		// doc). The threads: the scaling's count or, when more, those over 64 KB at this stop, the
+		// parked ones too: they are the blocked ones.
+		mut nblk := nts_all
 		if vgc_acct_threads > nblk {
 			nblk = vgc_acct_threads
 		}

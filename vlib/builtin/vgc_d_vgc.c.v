@@ -11023,7 +11023,7 @@ __global vgc_acct_fast_idx = int(-1)
 // thread over the floor counts, as before (VGC_ACCT_SHARE_DIV). vgc_acct_stop_top: that largest
 // thread's bytes at the last stop.
 __global vgc_acct_share_div = u64(10)
-// true = a thread parked in a wait at the stop counts as an allocating thread (vgc_acct_awake doc,
+// true = the pacer counts a thread parked in a wait at the stop too (vgc_acct_awake doc,
 // https://github.com/cx-home/cx-platform-agent/issues/117). VGC_ACCT_PARKED=1.
 __global vgc_acct_parked = false
 // the running score of the stops that found two or more counted threads awake (vgc_acct_seen_next)
@@ -11046,8 +11046,14 @@ __global vgc_acct_threads = int(0)
 // cx-home/v#62: vgc_acct_threads of the stop before, and the previous cycle's pacing answer
 // (vgc_pace_one_thread; a program starts as one thread)
 __global vgc_acct_threads_prev = int(0)
+// https://github.com/cx-home/cx-platform-agent/issues/117: of vgc_acct_threads, those that run
+// together (vgc_acct_awake), at the last stop and the one before: what the headroom is paced by
+__global vgc_pace_threads = int(0)
+__global vgc_pace_threads_prev = int(0)
 // cx-private#2040: vgc_scale_threads' answer at the last cycle (vgc_update_trigger)
 __global vgc_scale_last = int(0)
+// the same over every allocating thread, parked or not (the blocked rule's count)
+__global vgc_scale_last_all = int(0)
 __global vgc_paced_one = true
 // https://github.com/cx-home/cx-platform-store/issues/29: the stops in a row that read one thread
 // (vgc_pace_quiet_next), and how many of them a cycle that paced as several waits for before the
