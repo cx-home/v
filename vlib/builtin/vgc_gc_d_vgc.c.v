@@ -8871,6 +8871,9 @@ fn vgc_do_sweep() {
 	vgc_ph_swalk_ns = t_walked - vgc_ph[6]
 	vgc_walk_sweep_apply()
 	vgc_ph_sapply_ns = C.vgc_now_ns() - t_walked
+	$if vgc_cm_verify ? {
+		vgc_cmv_fh_swept() // https://github.com/cx-home/v/issues/121 S1f
+	}
 	$if vgc_keysweep ? {
 		// #58 FORENSIC (world still stopped, sweep just freed): does any REGISTERED
 		// thread's scanned window STILL hold a word pointing into an object this

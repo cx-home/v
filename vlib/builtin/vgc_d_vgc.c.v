@@ -2994,9 +2994,9 @@ fn vgc_cmv_shadow_reset(span &VGC_Span) {
 //      by span.slot). The object stays allocated — no allocation can take the
 //      slot — until the sweep of the next cycle whose re-mark has run
 //      (vgc_cmv_fh_sweep, under the stop): there its mark bit is cleared and
-//      that sweep frees it as garbage. A cycle with no re-mark, or a span that
-//      sweep passes over (cache-resident, in flight), keeps the hold and marks
-//      the object so no sweep takes it early;
+//      that sweep frees it as garbage. A cycle with no re-mark keeps the hold
+//      and marks the object so no sweep takes it early; so does a span that
+//      sweep passes over (cache-resident, in flight: vgc_cmv_fh_swept);
 //   2. a held slot names no object (vgc_cmv_names_object), and the re-mark, at a
 //      word whose shadow is 1 and that names a held slot, writes the word's
 //      value into the shadow — what a scan of the holder writes for a word that
@@ -3004,8 +3004,8 @@ fn vgc_cmv_shadow_reset(span &VGC_Span) {
 //      is free and taken again the word equals its shadow and is followed only
 //      to an object the cycle marked. The re-mark follows no other word to a
 //      held slot either (vgc_shade): the program gave the object up.
-// A permanent object, a slot above vgc_cmv_fh_spans spans or 1,088 slots is
-// freed at once, as before. VGC_VERIFY_FREE_HOLD=0: every free at once (the
+// A slot above vgc_cmv_fh_spans spans or 1,088 slots is freed at once, as
+// before. VGC_VERIFY_FREE_HOLD=0: every free at once (the
 // red arm of vgc_young_freed_word_test).
 // What the verifier still sees: a free followed, before the next cycle's end,
 // by a store with no gate of a new object's address into the word (the
@@ -3022,6 +3022,7 @@ __global vgc_cmv_fh_total = u64(0)
 __global vgc_cmv_fh_words = u64(0)
 // shadow words the re-mark rewrote
 __global vgc_cmv_fh_remarked = u32(0)
+__global vgc_cmv_fh_pending = u32(0) // this sweep frees the held slots (vgc_cmv_fh_swept)
 
 // vgc_cm_verify_free_held_count reports the explicit frees -d vgc_cm_verify
 // put on hold so far (0 under other builds and with VGC_VERIFY_FREE_HOLD=0).
@@ -3081,10 +3082,6 @@ fn vgc_cmv_fh_take(span &VGC_Span, obj_idx u32) bool {
 		if C.vgc_bitmap_get(span.alloc_bits, obj_idx) == 0 {
 			return false
 		}
-		if span.perm != 0 && span.perm_bits != unsafe { nil }
-			&& C.vgc_bitmap_get(span.perm_bits, obj_idx) != 0 {
-			return false
-		}
 		mask := u8(1) << (obj_idx & 7)
 		old := unsafe {
 			C.vgc_atomic_fetch_or_u8(&u8(voidptr(usize(vgc_cmv_fh_bits) + usize(span.slot) * 136 +
@@ -3096,6 +3093,14 @@ fn vgc_cmv_fh_take(span &VGC_Span, obj_idx u32) bool {
 			// the object's own shadow goes at the free, as before the hold
 			// (vgc_cmv_shadow_forget; vgc_young_stale_word_selftest step 6)
 			vgc_cmv_shadow_forget(span, obj_idx)
+			// and it leaves the survivor epoch, as a freed candidate does (vgc_free)
+			cand := span.perm_cand
+			if cand != unsafe { nil } {
+				unsafe {
+					_ = C.vgc_atomic_fetch_and_u8(&u8(voidptr(usize(cand) + usize(obj_idx >> 3))),
+						~mask)
+				}
+			}
 		}
 		return true
 	}
@@ -3103,17 +3108,47 @@ fn vgc_cmv_fh_take(span &VGC_Span, obj_idx u32) bool {
 }
 
 // vgc_cmv_fh_sweep (the head of the sweep, under the stop, before
-// vgc_cmv_shadow_sweep): after a cycle whose re-mark ran, every held slot of a
-// span this sweep reads loses its hold and its mark bit — the sweep frees it
-// as it frees garbage, and vgc_cmv_shadow_sweep zeroes its shadow. Every other
-// held slot keeps the hold and is marked.
+// vgc_cmv_shadow_sweep): after a cycle whose re-mark ran, every held slot
+// loses its mark bit — the sweep frees it as it frees garbage, and
+// vgc_cmv_shadow_sweep zeroes its shadow; vgc_cmv_fh_swept, after the sweep,
+// takes the hold off the slots it freed. After a cycle with no re-mark every
+// held slot is marked instead, so that sweep leaves it.
 fn vgc_cmv_fh_sweep() {
 	$if vgc_cm_verify ? {
 		remarked := vgc_cmv_fh_remarked != 0
 		vgc_cmv_fh_remarked = 0
+		vgc_cmv_fh_pending = 0
 		if vgc_cmv_fh_bits == unsafe { nil } || vgc_cmv_fh_live == 0 {
 			return
 		}
+		vgc_cmv_fh_walk(if remarked { 1 } else { 0 })
+		if remarked {
+			vgc_cmv_fh_pending = 1
+		}
+	}
+}
+
+// vgc_cmv_fh_swept (after the sweep's verdicts, still under the stop): a held
+// slot the sweep freed is off hold; one it did not free — its span is resident
+// in a thread's cache, in flight, settled — keeps the hold and gets its mark
+// bit back, for the next re-marked cycle's sweep.
+fn vgc_cmv_fh_swept() {
+	$if vgc_cm_verify ? {
+		if vgc_cmv_fh_pending == 0 {
+			return
+		}
+		vgc_cmv_fh_pending = 0
+		vgc_cmv_fh_walk(2)
+	}
+}
+
+// the walk over the held slots, by span. how = 0: mark each (no re-mark ran);
+// 1: unmark each for the sweep; 2: after the sweep, release the freed ones and
+// mark the others again. A held object that is permanent (at its free, or
+// promoted since: it is allocated and marked) leaves the permanent generation
+// at 1, before the sweep frees its slot.
+fn vgc_cmv_fh_walk(how int) {
+	$if vgc_cm_verify ? {
 		mut n := u32(vgc_heap.nspans)
 		if n > vgc_cmv_fh_spans {
 			n = vgc_cmv_fh_spans
@@ -3134,8 +3169,6 @@ fn vgc_cmv_fh_sweep() {
 				unsafe { C.memset(voidptr(row), 0, 136) }
 				continue
 			}
-			swept := remarked && span.sweep_gen != u32(vgc_heap.gc_cycle)
-				&& C.vgc_atomic_load_u32(&span.inflight) == 0
 			for idx in 0 .. u32(1088) {
 				m := u8(1) << (idx & 7)
 				if unsafe { row[idx >> 3] } & m == 0 {
@@ -3143,24 +3176,41 @@ fn vgc_cmv_fh_sweep() {
 				}
 				if idx >= span.nelems || unsafe { span.alloc_bits[idx >> 3] } & m == 0 {
 					unsafe {
-						row[idx >> 3] &= ~m
+						row[idx >> 3] &= ~m // freed: off hold
 					}
 					continue
 				}
-				if swept {
+				left++
+				if how == 1 {
+					if span.perm != 0 && span.perm_bits != unsafe { nil }
+						&& C.vgc_bitmap_get(span.perm_bits, idx) != 0 {
+						// a permanent object leaves the permanent generation
+						// before its slot is free, as at an explicit free (vgc_free)
+						vgc_perm_unsettle(span)
+						unsafe {
+							*(&u8(voidptr(usize(span.perm_bits) + usize(idx >> 3)))) &= ~m
+							*(&u8(voidptr(usize(span.perm_bits) + 136 + usize(idx >> 3)))) &= ~m
+						}
+					}
+					cand := span.perm_cand
+					if cand != unsafe { nil } {
+						unsafe {
+							*(&u8(voidptr(usize(cand) + usize(idx >> 3)))) &= ~m
+						}
+					}
 					unsafe {
-						row[idx >> 3] &= ~m
 						span.mark_bits[idx >> 3] &= ~m
 					}
 				} else {
 					unsafe {
 						span.mark_bits[idx >> 3] |= m
 					}
-					left++
 				}
 			}
 		}
-		vgc_cmv_fh_live = left
+		if how != 1 {
+			vgc_cmv_fh_live = left
+		}
 	}
 }
 
