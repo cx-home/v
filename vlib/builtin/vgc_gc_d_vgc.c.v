@@ -8148,9 +8148,19 @@ fn vgc_mark_scan_obj(obj_addr usize, w int, mut cur VGC_ScanCur) {
 				}
 				continue
 			}
-			ai := vgc_find_arena(val)
-			if ai < 0 {
-				continue
+			// https://github.com/cx-home/v/issues/121 S5b (second part): with a
+			// nursery the heap has two arenas from the first allocation on, and a
+			// word that names the other one than the last word did came here and
+			// paid the out-of-line search each time. The address map's first
+			// entry answers it in line, as vgc_find_span does; any other case
+			// takes the search.
+			mut ai := C.vgc_addr_to_arena(val)
+			if ai < 0 || ai >= int(C.vgc_atomic_load_u32(&u32(voidptr(&vgc_heap.narenas))))
+				|| val - vgc_arena_at(ai).base >= vgc_arena_at(ai).size {
+				ai = vgc_find_arena(val)
+				if ai < 0 {
+					continue
+				}
 			}
 			a := vgc_arena_at(ai)
 			abase = a.base
