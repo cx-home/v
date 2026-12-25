@@ -9712,28 +9712,23 @@ fn vgc_acct_stop_max() u64 {
 	return top
 }
 
-// vgc_take_turns says whether the program's threads ran one at a time since the last stop
-// (https://github.com/cx-home/cx-platform-agent/issues/117): cpu_ns, the process's CPU time over
-// the mutator interval_ns, is under pct percent of one core. Threads that hand work to each other
-// over a channel both pass the 64 KB count, but one runs while the other waits, and the garbage
-// grows at one thread's pace. Counted as two, cx's agent loop and its helper took 12 MB of headroom
-// over a 3 MB live set, for 2. The CPU tells them from threads that run together, and a busy box
-// does not blur it, as it would a look at who is awake at the stop: two that take turns read 94 to
-// 103 percent, two side by side 124 and more. False when the rule is off (pct 0) or a clock was
-// not read. The answer goes to the headroom alone (vgc_pace_threads): the flushes, the stashes, the
-// shared spans and the blocked rule read every allocating thread (vgc_acct_threads). A smaller
-// headroom costs collections, so such a program pays CPU for the memory.
+// vgc_take_turns says whether the allocating threads ran one at a time since the last stop
+// (https://github.com/cx-home/cx-platform-agent/issues/117): the time they were not parked, summed
+// (vgc_run_pct), is under pct percent of the interval. Threads that hand work to each other over a
+// channel both pass the 64 KB count, but one runs while the other waits, and the garbage grows at
+// one thread's pace. Counted as two, cx's agent loop and its helper took 12 MB of headroom over a
+// 3 MB live set, for 2. A thread that waits for a core is not parked, so two that run side by side
+// read 200 on a busy box too, where their CPU time reads as little as one core's. A thread that
+// blocks outside a GC-safe region, or spins on a channel, reads as running, and its program paces
+// by the number of its threads as before.
+//
+// What the answer changes: the headroom's thread counts (vgc_pace_threads, nt and nts in
+// vgc_update_trigger), the flush of the threads that take turns (vgc_acct_flush_cur) and how the
+// blocked rule reads them. The slow threads' flush, the stashes, the shared spans and the lifts go
+// by vgc_acct_threads. A smaller headroom costs collections: such a program pays CPU for memory.
 @[inline]
 fn vgc_take_turns(run_pct u64, pct u64) bool {
 	return pct > 0 && run_pct < pct
-}
-
-// vgc_turns_busy says whether threads that take turns kept nine tenths of a core busy: one of them
-// always ran, so they were not blocked, however many wait for their turn (vgc_mutators_blocked asks
-// for a quarter of a core from each).
-@[inline]
-fn vgc_turns_busy(run_pct u64) bool {
-	return run_pct >= 90
 }
 
 // vgc_run_pct is the time the allocating threads (vgc_acct_threads' rule) were not parked in a
@@ -9776,11 +9771,12 @@ fn vgc_run_reset(now u64) {
 }
 
 // vgc_turns_wait_next is the score, after one more stop, of stops that found the allocating
-// threads blocked and no core busy: up by one for such a stop, down by three for another, within 0 and
-// twice vgc_turns_wait_line. From the line on the threads mostly wait, for time or for IO and not
-// for each other, and pace by their number as before: four that sleep between steps over 8 MB
-// would pay 2.6 times the instructions for 7 MB less. Such threads read so at stop after stop;
-// cx's agent program, which waits on its server now and then, at six in a row at most.
+// threads blocked and running under half the time between them all: up by one for such a stop, down by
+// three for another, within 0 and twice vgc_turns_wait_line. From the line on the threads mostly
+// wait, for time or for IO and not for each other, and pace by their number as before. Such
+// threads read so at stop after stop; a program that takes turns and waits on a server now and
+// then, a few times in a row.
+const vgc_turns_wait_pct = u64(50)
 const vgc_turns_wait_line = 12
 
 @[inline]
@@ -9803,9 +9799,6 @@ pub fn vgc_take_turns_selftest() u32 {
 	// off, no process clock, no interval
 	if vgc_take_turns(100, 0) {
 		return 3
-	}
-	if !vgc_turns_busy(95) || vgc_turns_busy(82) {
-		return 4
 	}
 	// one stop in ten busy: over the line and staying there; six waits between two busy stops: never
 	mut score := 0
@@ -10846,7 +10839,7 @@ fn vgc_update_trigger() {
 	if nt_all > 1 || vgc_acct_threads > 1 {
 		all := if vgc_acct_threads > nt_all { vgc_acct_threads } else { nt_all }
 		vgc_turns_wait = vgc_turns_wait_next(vgc_turns_wait, vgc_mutators_blocked(turns_cpu,
-			turns_wall, all, true) && !vgc_turns_busy(run_pct))
+			turns_wall, all, true) && run_pct < vgc_turns_wait_pct)
 	}
 	turns := vgc_heap.gc_cycle > 0 && vgc_turns_wait < vgc_turns_wait_line
 		&& vgc_take_turns(run_pct, vgc_turns_pct)
@@ -11009,11 +11002,11 @@ fn vgc_update_trigger() {
 		if blocked {
 			vgc_pace_blocked_count++
 		}
-		// threads that take turns and keep a core busy between them (vgc_turns_busy) are not blocked:
-		// their dear reading holds hr where it is, and the one-thread lift below may take it
-		blocked_busy := blocked && turns && vgc_turns_busy(run_pct)
+		// threads that take turns wait for each other, not for time or IO: their dear reading holds
+		// hr where it is, and the one-thread lift below may take it
+		turns_blocked := blocked && turns
 		expensive := over && !blocked
-		cheap := (blocked && !(blocked_busy && over)) || (!over && cost * vgc_overhead_shrink_div < interval)
+		cheap := (blocked && !(turns_blocked && over)) || (!over && cost * vgc_overhead_shrink_div < interval)
 		if expensive {
 			hr *= 2 // GC overhead > ~2%: buy throughput with space
 			vgc_headroom_floor_capped = false
@@ -11042,7 +11035,7 @@ fn vgc_update_trigger() {
 		// cx-core-code#396: the lift reads its own reading of the cycle (vgc_one_lift_reading)
 		lift_k := if vgc_one_lifted { vgc_one_lift_k(marked) } else { u64(1) }
 		lexp, lcheap := vgc_one_lift_reading(cost, interval, vgc_one_lifted, lift_k,
-			blocked && !blocked_busy)
+			blocked && !turns_blocked)
 		lift_live := u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads))
 		// https://github.com/cx-home/v/issues/136: many fast threads (vgc_many_fast_min doc,
 		// vgc_d_vgc.c.v) — the same reading, so a lifted pacer is judged as the quarter would read

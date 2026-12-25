@@ -11032,9 +11032,9 @@ __global vgc_acct_fast_idx = int(-1)
 // thread's bytes at the last stop.
 __global vgc_acct_share_div = u64(10)
 __global vgc_acct_stop_top = u64(0)
-// https://github.com/cx-home/cx-platform-agent/issues/117: allocating threads that together used
-// under this percent of one core since the last stop take turns, and pace as one (vgc_take_turns
-// doc); 0 = they pace by their number alone, as before (VGC_TURNS_PCT)
+// https://github.com/cx-home/cx-platform-agent/issues/117: allocating threads whose time out of
+// GC-safe waits since the last stop adds up to under this percent of it take turns, and pace as
+// one (vgc_take_turns doc); 0 = they pace by their number alone, as before (VGC_TURNS_PCT)
 __global vgc_turns_pct = u64(120)
 // vgc_acct_threads as the headroom is paced by it, at the last stop and the one before
 __global vgc_pace_threads = int(0)

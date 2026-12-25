@@ -10,11 +10,12 @@
 //     in ten after the first two collections read one=1. With VGC_TURNS_PCT=0, the count as
 //     it was, at most half do, so the run exercises the rule;
 //   - eight threads that pass one token round over a 1 MB live set: at least nine lines in ten after
-//     the first four read one=1, and at most four times VGC_TURNS_PCT=0's collections. One of the
-//     eight always runs, so they are not blocked, though each uses an eighth of a core
-//     (vgc_turns_busy); read as blocked, the run took five times the collections;
+//     the first four read one=1, and the run takes at most twice the collections of one thread
+//     that does the same work alone. They wait for each other, not for time, so they must not read
+//     as blocked;
 //   - the same two threads running side by side still read as several (one=0) on nine pace lines
-//     in ten over the middle of their run.
+//     in ten over the middle of their run, and their time out of waits adds up to at least 180
+//     percent of the interval (run=) on nine in ten, on a loaded box too.
 // The pure rule is graded by vgc_take_turns_selftest.
 //
 // Run: ./v test bench/parallel-alloc/vgc_pace_turns_test.v
@@ -35,6 +36,7 @@ const t_side_mb = 600 // each thread's churn when both run
 struct PaceLine {
 	cycle int
 	one   int
+	run   int
 }
 
 fn pace_lines(out string) []PaceLine {
@@ -46,6 +48,7 @@ fn pace_lines(out string) []PaceLine {
 		r << PaceLine{
 			cycle: line[4..].all_before(']').int()
 			one:   line.all_after(' one=').all_before(' ').int()
+			run:   line.all_after(' run=').all_before(' ').int()
 		}
 	}
 	return r
@@ -134,19 +137,19 @@ fn member(from chan int, to chan int) u64 {
 	return acc
 }
 
-fn child_ring() {
+fn child_ring(mode string, n int) {
 	mut live := [][]u64{cap: 2048}
 	for i in 0 .. 2048 {
 		live << []u64{len: t_block_bytes / 8, init: u64(index + i)}
 	}
 	mut at := []chan int{}
-	for _ in 0 .. t_ring {
+	for _ in 0 .. n {
 		at << chan int{cap: 1}
 	}
 	println('START')
 	mut hs := []thread u64{}
-	for i in 0 .. t_ring {
-		hs << spawn member(at[i], at[(i + 1) % t_ring])
+	for i in 0 .. n {
+		hs << spawn member(at[i], at[(i + 1) % n])
 	}
 	first := t_turns
 	at[0] <- first
@@ -154,7 +157,7 @@ fn child_ring() {
 	for h in hs {
 		acc += h.wait()
 	}
-	println('CHILD ring kept=${kept_of(live)} acc=${acc}')
+	println('CHILD ${mode} kept=${kept_of(live)} acc=${acc}')
 }
 
 fn child_side() {
@@ -215,7 +218,11 @@ fn test_threads_that_take_turns_pace_as_one() {
 
 fn test_eight_threads_that_pass_a_token_pace_as_one_and_are_not_blocked() {
 	if os.getenv('VGC_PT_CHILD') == 'ring' {
-		child_ring()
+		child_ring('ring', t_ring)
+		return
+	}
+	if os.getenv('VGC_PT_CHILD') == 'alone' {
+		child_ring('alone', 1)
 		return
 	}
 	if os.getenv('VGC_PT_CHILD') != '' {
@@ -225,10 +232,10 @@ fn test_eight_threads_that_pass_a_token_pace_as_one_and_are_not_blocked() {
 	assert lines.len >= 60, 'only ${lines.len} pace lines: the run did not exercise the pacer'
 	mid := lines[4..]
 	one := ones(mid)
-	before := run_child('ring', 'VGC_TURNS_PCT=0')
-	println('RING pace_lines=${mid.len} one1=${one} (VGC_TURNS_PCT=0: ${before.len} lines)')
+	alone := run_child('alone', '')
+	println('RING pace_lines=${mid.len} one1=${one} (one thread alone: ${alone.len} lines)')
 	assert one * 10 >= mid.len * 9, '${one} of ${mid.len} pace lines read one thread: eight that pass a token took the several-thread headroom'
-	assert lines.len <= before.len * 4, '${lines.len} collections against ${before.len}: threads that wait for their turn read as blocked'
+	assert lines.len <= alone.len * 2, '${lines.len} collections against ${alone.len} by one thread alone: threads that wait for their turn read as blocked'
 }
 
 fn test_two_threads_side_by_side_still_read_as_several() {
@@ -242,6 +249,7 @@ fn test_two_threads_side_by_side_still_read_as_several() {
 	lines := run_child('side', '')
 	mut n := 0
 	mut several := 0
+	mut both := 0
 	for i, p in lines {
 		if i < 4 || i * 4 >= lines.len * 3 {
 			continue
@@ -250,8 +258,12 @@ fn test_two_threads_side_by_side_still_read_as_several() {
 		if p.one == 0 {
 			several++
 		}
+		if p.run >= 180 {
+			both++
+		}
 	}
-	println('SIDE pace_lines=${n} one0=${several} of ${lines.len}')
+	println('SIDE pace_lines=${n} one0=${several} run180=${both} of ${lines.len}')
 	assert n >= 20, 'only ${n} pace lines in the middle of the run'
 	assert several * 10 >= n * 9, '${several} of ${n} pace lines read two threads that run together as several'
+	assert both * 10 >= n * 9, 'only ${both} of ${n} stops read two threads that run together as 180 percent or more'
 }

@@ -1,13 +1,14 @@
 // vgc_pace_naps_test.v — threads that sleep between their steps go on reading as blocked
 // (https://github.com/cx-home/cx-platform-agent/issues/117).
 //
-// The pacer takes threads that together use about one core for one thread (vgc_take_turns). The
+// The pacer takes threads that run one at a time for one thread (vgc_take_turns). The
 // blocked rule (vgc_mutators_blocked) must go on counting them all: threads that allocate and
 // mostly wait, beside which a dear collection says nothing about the program's own pace, so it
 // must not raise the headroom. Counted as one it was off, and four such threads over 8 MB took
 // 27.7 MB of headroom for 8, 47 MB of peak RSS for 27.
 // Bar: at most one cycle in twenty has more than 12 MB of headroom (the per-thread floor is 8).
-// A loaded box can give a single cycle more, with the rule or without.
+// A loaded box can give a single cycle more, with the rule or without. And at most twice the
+// collections of VGC_TURNS_PCT=0: such threads keep the pace of their number.
 //
 // Run: ./v test bench/parallel-alloc/vgc_pace_naps_test.v
 module main
@@ -48,4 +49,5 @@ fn test_threads_that_sleep_between_steps_keep_their_headroom() {
 	println('NAPS ${over} of ${n} cycles over ${over_kb} KB of headroom (VGC_TURNS_PCT=0: ${bover} of ${bn})')
 	assert n >= 40, 'only ${n} cycle lines: the run did not exercise the pacer'
 	assert over * 20 <= n, '${over} of ${n} cycles have over ${over_kb} KB of headroom: the blocked rule no longer sees threads that sleep between steps'
+	assert n <= bn * 2, '${n} collections against ${bn}: threads that sleep between steps pace as one'
 }
