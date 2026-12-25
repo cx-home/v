@@ -4362,9 +4362,49 @@ VGC_COUNTER static uint64_t vgc_tc_asked_total; // the pages asked about since e
 static inline uint64_t vgc_tc_asked_pages(void) { return vgc_tc_asked_total; }
 static inline void vgc_tc_cycle(void) { vgc_tc_epoch++; }
 static int vgc_tc_gate_on = 1; // VGC_TC_GATE=0: every unseen page is asked about on every scan, as before
+// https://github.com/cx-home/v/issues/121 S7: vgc_noscan_clip — the zero-filled no-scan section
+// (__DATA,__vnoscanz: the pointer-free zero tables and, with cgen's vgc_own_storage, the collector's
+// own tables) gets a kernel map entry of its own. The gate above reads the resident sum of the map
+// entry an asked page lies in, and that entry was the whole zero-fill part of __DATA: __bss, __common
+// and this section. The collector writes new pages of its own tables as the heap grows (vgc_heap, the
+// pool's per-kind lists and tallies, the meters), each one moved the sum, and the next root scan asked
+// about every never-touched page of the program's data again — and found none: cx's string-of-page
+// loop asked about 70 and 69 pages in its second and third collections (0.29 us a page), 41 us of the
+// 622 us its first 50 calls spend collecting; the sum read 19, 29, 33, 33 and every page touched in
+// between was the collector's or a no-scan table's. madvise(MADV_RANDOM) changes nothing for zero-fill
+// memory but the entry's `behavior`, and the kernel does not merge entries whose behavior differs, so
+// the section's whole pages leave the program data's entry (a C test: one entry of 200 pages whose sum
+// moved 2 -> 12 on 10 tail pages; after the call the head's sum stays 1 on the same touches). The gate
+// is unchanged: were the entry not clipped, the scan asks as before — nothing sound hangs on the clip.
+// VGC_NOSCAN_CLIP=0: no call (the red arm).
+VGC_COUNTER static int vgc_noscan_clip_n; // the sections clipped (vgc_data_touched_test)
+static inline int vgc_noscan_clipped(void) { return vgc_noscan_clip_n; }
+static inline void vgc_noscan_clip(void) {
+    const char* e = getenv("VGC_NOSCAN_CLIP");
+    if (e != 0 && e[0] == '0') return;
+    const uintptr_t ps = (uintptr_t)getpagesize();
+    const struct mach_header_64* imgs[2];
+    imgs[0] = (const struct mach_header_64*)_dyld_get_image_header(0);
+    imgs[1] = 0;
+    Dl_info info;
+    if (dladdr((const void*)&vgc__image_marker, &info) != 0 && info.dli_fbase != 0
+        && info.dli_fbase != (const void*)imgs[0]) {
+        imgs[1] = (const struct mach_header_64*)info.dli_fbase;
+    }
+    for (int k = 0; k < 2; k++) {
+        if (imgs[k] == 0) continue;
+        unsigned long sz = 0;
+        uint8_t* p = getsectiondata(imgs[k], "__DATA", "__vnoscanz", &sz);
+        if (p == 0 || sz == 0) continue;
+        const uintptr_t lo = ((uintptr_t)p + ps - 1) & ~(ps - 1);
+        const uintptr_t hi = ((uintptr_t)p + (uintptr_t)sz) & ~(ps - 1);
+        if (hi > lo && madvise((void*)lo, (size_t)(hi - lo), MADV_RANDOM) == 0) vgc_noscan_clip_n++;
+    }
+}
 static inline void vgc_tc_init(void) {
     const char* e = getenv("VGC_TC_GATE");
     if (e != 0 && e[0] == '0') vgc_tc_gate_on = 0;
+    vgc_noscan_clip();
 }
 // the gate's entry for page address a, its skip decided once a scan (under vgc_tc_lock); 0 = ask
 static inline vgc_tc_entry* vgc_tc_entry_for(uintptr_t a) {
@@ -4410,6 +4450,7 @@ static inline vgc_tc_entry* vgc_tc_entry_for(uintptr_t a) {
 static inline void vgc_tc_cycle(void) {}
 static inline void vgc_tc_init(void) {}
 static inline uint64_t vgc_tc_asked_pages(void) { return 0; }
+static inline int vgc_noscan_clipped(void) { return 0; }
 #endif
 #if defined(__APPLE__) && defined(MINCORE_PAGED_OUT)
 static inline int vgc_touched_ranges(uintptr_t lo, uintptr_t hi, uintptr_t* los, uintptr_t* his, int max) {

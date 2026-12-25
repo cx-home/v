@@ -999,6 +999,7 @@ mut:
 // Global heap instance. NOTE: V emits a zero-initializing assignment for this
 // global inside `_vinit()` regardless of the source initializer, so vgc_init()
 // MUST run AFTER _vinit() (cmain.v) or its gc_enabled/next_gc setup is wiped.
+@[vgc_own]
 __global vgc_heap = VGC_Heap{}
 // Coarse allocator lock (-d vgc_coarse_alloc only): serializes all mutator
 // malloc/free/realloc to confirm/baseline the residual allocator data race.
@@ -4661,7 +4662,9 @@ __global vgc_gc_wait_cpu = u64(0)
 // frame depth against its own last-scanned window — a holder frame below the
 // scanned lo is the root-miss, localized. Written only under STW; read only on
 // the rare catch path — cannot mask.
+@[vgc_own]
 __global vgc_spchk_lo = [vgc_spchk_slots]usize{}
+@[vgc_own]
 __global vgc_spchk_hi = [vgc_spchk_slots]usize{}
 __global vgc_spchk_cyc = [vgc_spchk_slots]u64{}
 __global vgc_spchk_parked = [vgc_spchk_slots]u64{}
@@ -6471,7 +6474,9 @@ __global vgc_pool_over_kind = [3]u32{}
 // oversized fit walked the whole oversized list, one arena lookup a span passed:
 // with the pool thin in small spans (store#99's 1M put-docs window, 18.8-20.4k
 // small spans) the main thread's refills spent 24-40 samples a run there.
+@[vgc_own]
 __global vgc_pool_kind_head = [49158]voidptr{}
+@[vgc_own]
 __global vgc_pool_kind_tail = [49158]voidptr{}
 __global vgc_pool_over_head = [3]voidptr{}
 

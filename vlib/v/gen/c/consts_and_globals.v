@@ -63,6 +63,29 @@ fn (g &Gen) vgc_noscan_storage(typ ast.Type, zero bool) string {
 	return g.vgc_noscan_attr(table, zero)
 }
 
+// https://github.com/cx-home/v/issues/121 S7: vgc_own_storage — the storage of a
+// `@[vgc_own] __global`: a table of the collector's own that the data root scan
+// already leaves out by address (vgc_heap, the pool's per-kind lists, the
+// owner-stash candidates, the scanned-window shadow). Its words are addresses,
+// so vgc_noscan_type does not take it; on mach-o it goes to the tables' section
+// all the same and from there, its definition being zero, to the zero-filled
+// one (vgc_noscan_zero_def). Why it matters where the collector's tables lie:
+// they shared one kernel map entry with the program's data, the collector
+// touches new pages of them as the heap grows, and each such page moved the
+// entry's resident sum — the sum the touched-page gate reads (issue 125,
+// vgc_tc_entry_for) — so the next root scan asked mincore about every
+// never-touched page of the program's data again and found none: 70 and 69
+// pages in the second and third collections of cx's string-of-page loop, 41 us
+// of the 622 us its 50 calls spend collecting. With the collector's tables in
+// one section, vgc_noscan_clip (vgc_platform.h) gives that section a map entry
+// of its own. ELF has no such gate (the range is scanned whole): no attribute.
+fn (g &Gen) vgc_own_storage() string {
+	if g.pref.gc_mode != .vgc || g.pref.os !in [.macos, .ios] {
+		return ''
+	}
+	return vgc_noscan_attr_macho_table
+}
+
 // vgc_noscan_table_storage: the same for a fixed array given by its element
 // type (a const table written as an array literal).
 fn (g &Gen) vgc_noscan_table_storage(elem_typ ast.Type) string {
@@ -1043,6 +1066,11 @@ fn (mut g Gen) global_decl(node ast.GlobalDecl) {
 			noscan := if global_defined_elsewhere || extern != '' || tls_kw != ''
 				|| node.attrs.contains('thread_local') || node.attrs.contains('_linker_section') {
 				''
+			} else if node.attrs.contains('vgc_own') {
+				// https://github.com/cx-home/v/issues/121 S7: a table of the
+				// collector's own, which the data scan leaves out by address
+				// whatever its element type (vgc_scan_data_range's lists)
+				g.vgc_own_storage()
 			} else {
 				g.vgc_noscan_storage(field.typ, false)
 			}

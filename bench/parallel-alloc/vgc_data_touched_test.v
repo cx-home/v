@@ -36,6 +36,7 @@ fn C.vgc_dt_huge_set(i int, p voidptr)
 fn C.vgc_dt_huge_resident_pages() int
 fn C.vgc_tc_asked_pages() u64
 fn C.vgc_dt_table_pages() int
+fn C.vgc_noscan_clipped() int
 
 @[heap]
 struct Payload {
@@ -102,6 +103,39 @@ fn test_an_untouched_table_is_not_asked_about_on_every_collection() {
 	asked := C.vgc_tc_asked_pages() - a0
 	pages := C.vgc_dt_table_pages()
 	assert asked < u64(pages), 'six collections asked mincore about ${asked} pages; the untouched table alone is ${pages} pages, so it was asked about again'
+}
+
+@[noinline]
+fn grow_heap(mut kept [][]u8, round int) {
+	for i in 0 .. 4000 {
+		kept << []u8{len: 16 + (i * 37 + round * 911) % 6000}
+	}
+}
+
+// https://github.com/cx-home/v/issues/121 S7: the collector writes new pages of
+// its own tables as the heap grows (vgc_heap, the pool's per-kind lists); they
+// lay in the map entry of the program's data, so each one moved the resident
+// sum the gate of issue 125 reads and the next scan asked about the whole
+// untouched table again. With the collector's tables in the no-scan zero
+// section and that section clipped into a map entry of its own
+// (vgc_noscan_clip), a growing heap asks about nothing.
+fn test_a_growing_heap_does_not_make_the_scan_ask_about_the_untouched_table_again() {
+	if C.vgc_dt_resident_pages() < 0 {
+		return // no paged-out bit here: the range is scanned whole, nothing is asked
+	}
+	mut kept := [][]u8{cap: 32000}
+	grow_heap(mut kept, 0)
+	gc_collect()
+	gc_collect()
+	a0 := C.vgc_tc_asked_pages()
+	for r in 1 .. 7 {
+		grow_heap(mut kept, r)
+		gc_collect()
+	}
+	asked := C.vgc_tc_asked_pages() - a0
+	pages := C.vgc_dt_table_pages()
+	assert kept.len == 28000
+	assert asked < u64(pages), 'six collections of a growing heap asked mincore about ${asked} pages; the untouched table alone is ${pages} pages, so the tables of the collector made the scan ask about it again (sections clipped: ${C.vgc_noscan_clipped()})'
 }
 
 fn test_an_object_held_only_from_a_freshly_written_page_survives() {

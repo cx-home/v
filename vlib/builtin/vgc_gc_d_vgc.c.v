@@ -12065,6 +12065,7 @@ fn vgc_holders_in(mut hs []string, kind string, lo usize, hi usize, rel usize, o
 
 const vgc_own_cap = 8192
 
+@[vgc_own]
 __global vgc_own_cand = [8192]usize{}
 __global vgc_own_n = int(0)
 // this stop's bytes handed to slot i (i < vgc_own_slots; a slot past it gets none):
