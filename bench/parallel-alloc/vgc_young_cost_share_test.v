@@ -134,3 +134,65 @@ fn test_an_old_part_that_grows_a_minor_still_gets_its_full() {
 	// and it is the regime-off peak
 	assert peaks[2] <= off.peak_kb + off.peak_kb / 8 + 256, 'peak ${peaks[2]} KB against ${off.peak_kb} KB with the regime off'
 }
+
+// one run's `run` lines: a run opens at the line a full cycle wrote (marked == full_marked)
+fn runs_of(lines []string) [][]string {
+	mut out := [][]string{}
+	for l in lines {
+		if out.len == 0 || num(l, ' marked=') == num(l, 'full_marked=') {
+			out << []string{}
+		}
+		out[out.len - 1] << l
+	}
+	return out
+}
+
+// https://github.com/cx-home/v/issues/121 S2b: inside a run the full cycle's goal follows the
+// pacer (the doc at vgc_young_run_goal). The full that opens a run of young/page_loop.v
+// records its goal while the pacer's headroom is still small (256, then 512 KB); with the
+// recorded goal held for the whole run (VGC_YOUNG_RUN_GOAL=0) the minors come closer and
+// closer and the run closes after two or three; with the goal following the pacer the run
+// has the room a full would have at that cycle, so its first runs hold more minors before
+// the full that closes them, and the peak stays the regime-off peak.
+fn test_a_runs_goal_follows_the_pacers_headroom() {
+	exe := build('young/page_loop.v')
+	defer {
+		os.rm(exe) or {}
+	}
+	held := read(exe, 'VGC_YOUNG=1 VGC_YOUNG_RUN_GOAL=0')
+	new := read(exe, 'VGC_YOUNG=1')
+	off := read(exe, 'VGC_YOUNG=0')
+	println('page_loop 3200 x 400: goal held cycles=${held.cycles} minors=${held.minors} peak_kb=${held.peak_kb}; goal follows cycles=${new.cycles} minors=${new.minors} peak_kb=${new.peak_kb}; regime off cycles=${off.cycles} peak_kb=${off.peak_kb}')
+	// the red: every run holds one full goal
+	for r in runs_of(held.runs) {
+		assert r.all(num(it, 'full_goal=') == num(r[0], 'full_goal=')), r.join('\n')
+	}
+	// the goal rose inside a run, never fell, and never left the cost rule's 2 MB of headroom
+	mut rose := 0
+	for r in runs_of(new.runs) {
+		for k in 1 .. r.len {
+			assert num(r[k], 'full_goal=') >= num(r[k - 1], 'full_goal='), r.join('\n')
+			if num(r[k], 'full_goal=') > num(r[0], 'full_goal=') {
+				rose++
+			}
+		}
+		last := r[r.len - 1]
+		assert num(last, 'full_goal=') - num(last, 'full_marked=') <= 2048, last
+	}
+	assert rose > 0, new.runs.join('\n')
+	// no trigger of a run past the full cycle's goal of that cycle, unless it closes the run
+	for l in new.runs {
+		assert num(l, 'next=') <= num(l, 'full_goal=') || l.contains('close=1 '), l
+	}
+	// the runs that open while the pacer's headroom still rises (the first three) hold more
+	// cycles: a run closes when its sticky marked set has taken half of the headroom, and
+	// the headroom is now the pacer's of that cycle
+	hr := runs_of(held.runs)
+	nr := runs_of(new.runs)
+	assert hr.len >= 3 && nr.len >= 3
+	held3 := hr[0].len + hr[1].len + hr[2].len
+	new3 := nr[0].len + nr[1].len + nr[2].len
+	assert new3 > held3, 'first three runs: ${new3} cycles against ${held3} with the goal held'
+	// and the peak is the regime-off peak
+	assert new.peak_kb <= off.peak_kb + off.peak_kb / 8 + 256, 'peak ${new.peak_kb} KB against ${off.peak_kb} KB with the regime off'
+}

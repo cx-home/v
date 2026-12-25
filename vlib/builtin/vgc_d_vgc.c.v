@@ -2326,6 +2326,21 @@ __global vgc_run_close = false
 // vgc_young_cost_share_test.v.
 __global vgc_young_cost_share = true
 __global vgc_minor_share_shift = u32(0)
+// https://github.com/cx-home/v/issues/121 S2b: inside a run the full cycle's goal follows
+// the pacer. A run's triggers are held at the goal the full that opened it recorded
+// (https://github.com/cx-home/v/issues/118's bound), and that full often runs while the
+// pacer's headroom is still small: on cx's string-of-page loop the first full recorded
+// 2,049 KB (a headroom of 409 KB) while the pacer gave 819 and 1,024 KB at the next two
+// cycles — as it does with the regime off, whose collections come 409, 817 and 1,024 KB
+// apart — so the run's minors came 410, 330 and 250 KB apart, the run closed after three
+// and the loop's first 50 calls held a second full. At a minor's end the goal becomes the
+// full's marked set plus the headroom the pacer gives that cycle (its goal less the marked
+// set it read), never under the recorded goal: the run stays inside the goal a full would
+// have at that cycle, which is the bound restated. It applies with the cost rule only
+// (vgc_young_cost_share, a headroom of at most vgc_minor_share_room_max before and after);
+// the closing clause is as before. VGC_YOUNG_RUN_GOAL=0: the recorded goal for the whole
+// run. vgc_young_cost_share_test.v.
+__global vgc_young_run_goal = true
 // https://github.com/cx-home/v/issues/121 S1: a minor's card walk scans the old
 // objects a set granule overlaps (true, the default); VGC_MINOR_OBJ_CARDS=0:
 // every old object of a dirty page, as before the slice.
@@ -5531,6 +5546,11 @@ pub fn vgc_init() {
 		// https://github.com/cx-home/v/issues/121 S5 (scratch): the parts of every cycle, trace off
 		if C.getenv(c'VGC_S5_PROBE') != unsafe { nil } {
 			vgc_s5_probe = true
+		}
+		// https://github.com/cx-home/v/issues/121 S2b: 0 = a run keeps the full goal its first cycle recorded
+		yrg_env := C.getenv(c'VGC_YOUNG_RUN_GOAL')
+		if yrg_env != unsafe { nil } {
+			vgc_young_run_goal = C.atoll(yrg_env) != 0
 		}
 		// https://github.com/cx-home/v/issues/121 S2: 0 = a run's shares do not follow the cycles' cost
 		ycs_env := C.getenv(c'VGC_YOUNG_COST_SHARE')
