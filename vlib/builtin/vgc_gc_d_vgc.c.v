@@ -9749,11 +9749,12 @@ fn vgc_acct_awake(counted int, awake int, seen int, parked bool) int {
 }
 
 // vgc_acct_seen_next is the score vgc_acct_awake reads after a stop that counted `counted`
-// threads, `awake` of them not parked: one more when two or more were awake, two fewer when the
+// threads, `awake` of them not parked: up by one for each awake thread beside the first, two fewer when the
 // others were parked, one fewer when the stop counted one thread or none, within 0 and
 // vgc_acct_seen_top. Threads awake together at more than two stops in three hold it up, others let it
 // fall. It starts at the line, so threads that run together from the start count at once;
-// after a stretch of turns, or of one thread, they count from the eighth stop. The line stands
+// after a stretch of turns, or of one thread, two that run together count from
+// the eighth stop and eight from the second. The line stands
 // that far up because overlaps come in runs: an http server and its client in one process, awake
 // together at four to five stops in ten, had runs of three to nine such stops, and a line at 4 let
 // 12 of 30 runs of the AI core program take the several-thread headroom at the end.
@@ -9768,7 +9769,8 @@ fn vgc_acct_seen_next(seen int, counted int, awake int) int {
 	if awake < 2 {
 		return if seen < 2 { 0 } else { seen - 2 }
 	}
-	return if seen >= vgc_acct_seen_top { vgc_acct_seen_top } else { seen + 1 }
+	up := seen + awake - 1
+	return if up >= vgc_acct_seen_top { vgc_acct_seen_top } else { up }
 }
 
 // vgc_acct_awake_selftest checks vgc_acct_awake and vgc_acct_seen_next
@@ -9832,6 +9834,10 @@ pub fn vgc_acct_awake_selftest() u32 {
 	}
 	for _ in 0 .. 7 {
 		seen = vgc_acct_seen_next(seen, 2, 2)
+	}
+	// eight threads awake at two stops do
+	if vgc_acct_seen_next(vgc_acct_seen_next(0, 8, 8), 8, 8) < up {
+		return 12
 	}
 	if seen >= up || vgc_acct_seen_next(seen, 2, 2) < up || vgc_acct_seen_next(0, 0, 0) != 0 {
 		return 11
