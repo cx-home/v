@@ -26,7 +26,7 @@ struct Read {
 	gap      u64
 	skipped  u64
 	fulls    int
-	mark_min u64 // the least mark= of the full cycles after the first two (the count is the process's: what other threads ran is added, never taken away)
+	mark_med u64 // the median mark= of the full cycles after the first two
 }
 
 // VGC_YOUNG_MINORS=1: every cycle is a full one; VGC_CM=0: its mark runs
@@ -50,7 +50,7 @@ fn read(exe string, env string) Read {
 		gap:      num(d[0], 'gap_bytes=')
 		skipped:  num(d[0], 'skipped=')
 		fulls:    marks.len
-		mark_min: marks[0]
+		mark_med: marks[marks.len / 2]
 	}
 }
 
@@ -69,13 +69,14 @@ fn test_a_word_in_the_gap_costs_the_mark_one_compare() {
 	old := read(exe, 'VGC_YOUNG=1 VGC_ARENA_GAP=0')
 	// the regime off: one arena range, the words lie outside the bounds
 	off := read(exe, 'VGC_YOUNG=0')
-	println('gap_words 6000 x 200: bounds alone mark=${old.mark_min} skipped=${old.skipped} fulls=${old.fulls}; gap mark=${new.mark_min} skipped=${new.skipped} gap_bytes=${new.gap} fulls=${new.fulls}; regime off mark=${off.mark_min} fulls=${off.fulls}')
+	println('gap_words 6000 x 200: bounds alone mark=${old.mark_med} skipped=${old.skipped} fulls=${old.fulls}; gap mark=${new.mark_med} skipped=${new.skipped} gap_bytes=${new.gap} fulls=${new.fulls}; regime off mark=${off.mark_med} fulls=${off.fulls}')
 	assert old.gap == 0 && old.skipped == 0
 	assert off.gap == 0 && off.skipped == 0
 	// the mark's word loop passed words by the gap in every full cycle
 	assert new.skipped >= u64(new.fulls) * 6000
-	// the green: the mark with the gap is under 93 parts in 100 of the
-	// bounds-alone mark (read on dev1, 12-24: 84 to 89; the regime-off arm is
-	// printed for the reader)
-	assert new.mark_min * 100 <= old.mark_min * 93, 'gap ${new.mark_min} against bounds alone ${old.mark_min}'
+	// the green: the mark with the gap is at most 7 parts in 10 of the
+	// bounds-alone mark (read on dev1, 12-24, six runs: 6.58 to 6.73 M
+	// instructions against 12.4 to 14.2 M; the regime-off arm is printed for
+	// the reader)
+	assert new.mark_med * 10 <= old.mark_med * 7, 'gap ${new.mark_med} against bounds alone ${old.mark_med}'
 }
