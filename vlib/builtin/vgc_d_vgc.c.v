@@ -5428,6 +5428,10 @@ pub fn vgc_init() {
 		asd := C.atoll(asd_env)
 		vgc_acct_share_div = if asd > 0 { u64(asd) } else { u64(0) }
 	}
+	apk_env := C.getenv(c'VGC_ACCT_PARKED')
+	if apk_env != unsafe { nil } && C.atoll(apk_env) != 0 {
+		vgc_acct_parked = true
+	}
 	// https://github.com/cx-home/v/issues/143 S3: the several-thread floor's percent of marked
 	sbp_env := C.getenv(c'VGC_SEVERAL_BASE_PCT')
 	if sbp_env != unsafe { nil } {
@@ -11016,6 +11020,9 @@ __global vgc_acct_fast_idx = int(-1)
 // thread over the floor counts, as before (VGC_ACCT_SHARE_DIV). vgc_acct_stop_top: that largest
 // thread's bytes at the last stop.
 __global vgc_acct_share_div = u64(10)
+// true = a thread parked in a wait at the stop counts as an allocating thread (vgc_acct_awake doc,
+// https://github.com/cx-home/cx-platform-agent/issues/117). VGC_ACCT_PARKED=1.
+__global vgc_acct_parked = false
 __global vgc_acct_stop_top = u64(0)
 // cx-examples#249: the bytes the stop's fold found allocated and not flushed (all threads, and
 // the most one thread held) — the allocation the trigger did not see in the interval the stop

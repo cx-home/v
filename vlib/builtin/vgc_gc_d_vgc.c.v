@@ -607,6 +607,7 @@ fn vgc_gc_start() {
 	// the true live set — so flush each thread's total-alloc stat and zero both
 	// deltas. Safe: the world is stopped, so no mutator is mid-update.
 	mut acct_threads := 0
+	mut acct_awake := 0 // of them, not parked in a wait at this stop (vgc_acct_awake)
 	mut fast_idx := -1 // cx-examples#249: the one counted thread's slot (vgc_acct_fast_idx)
 	mut unseen := u64(0) // cx-examples#249: allocated and not flushed at this stop
 	mut unseen_max := u64(0)
@@ -626,6 +627,9 @@ fn vgc_gc_start() {
 			if stop_bytes >= vgc_acct_flush_min && vgc_acct_share(two, stop_top, vgc_acct_share_div) {
 				acct_threads++
 				fast_idx = ci
+				if C.vgc_atomic_load_u32(&vgc_cache(ci).safe) == 0 {
+					acct_awake++
+				}
 			}
 			unseen += vgc_cache(ci).alloc_delta
 			if vgc_cache(ci).alloc_delta > unseen_max {
@@ -642,7 +646,7 @@ fn vgc_gc_start() {
 	vgc_acct_unseen_max = unseen_max
 	vgc_acct_fast_idx = if acct_threads == 1 { fast_idx } else { -1 }
 	vgc_acct_threads_prev = vgc_acct_threads
-	vgc_acct_threads = acct_threads
+	vgc_acct_threads = vgc_acct_awake(acct_threads, acct_awake, vgc_acct_parked)
 	C.vgc_atomic_store_u64(&vgc_heap.heap_live, marked)
 
 	// === Phase 4: Sweep ===
@@ -4707,6 +4711,7 @@ fn vgc_cm_finish(self_idx int) {
 	}
 	C.vgc_atomic_store_u64(&vgc_heap.heap_marked, net)
 	mut acct_threads := 0
+	mut acct_awake := 0 // of them, not parked in a wait at this stop (vgc_acct_awake)
 	mut fast_idx := -1 // cx-examples#249: the one counted thread's slot (vgc_acct_fast_idx)
 	mut unseen := u64(0) // cx-examples#249: allocated and not flushed at this stop
 	mut unseen_max := u64(0)
@@ -4726,6 +4731,9 @@ fn vgc_cm_finish(self_idx int) {
 			if stop_bytes >= vgc_acct_flush_min && vgc_acct_share(two, stop_top, vgc_acct_share_div) {
 				acct_threads++
 				fast_idx = ci
+				if C.vgc_atomic_load_u32(&vgc_cache(ci).safe) == 0 {
+					acct_awake++
+				}
 			}
 			unseen += vgc_cache(ci).alloc_delta
 			if vgc_cache(ci).alloc_delta > unseen_max {
@@ -4742,7 +4750,7 @@ fn vgc_cm_finish(self_idx int) {
 	vgc_acct_unseen_max = unseen_max
 	vgc_acct_fast_idx = if acct_threads == 1 { fast_idx } else { -1 }
 	vgc_acct_threads_prev = vgc_acct_threads
-	vgc_acct_threads = acct_threads
+	vgc_acct_threads = vgc_acct_awake(acct_threads, acct_awake, vgc_acct_parked)
 	C.vgc_atomic_store_u64(&vgc_heap.heap_live, marked)
 
 	// Sweep, stopped: no span is freed during the middle, so this is the STW
@@ -9708,6 +9716,53 @@ fn vgc_acct_stop_max() u64 {
 		}
 	}
 	return top
+}
+
+// vgc_acct_awake answers the allocating threads the pacer counts at a stop
+// (https://github.com/cx-home/cx-platform-agent/issues/117): of the `counted` ones (over the
+// 64 KB floor and the share rule), those not parked in a GC-safe wait, `awake`; one at the least.
+// Threads that hand work to each other over a channel allocate in turns: one runs, the others
+// wait, and the live set and the garbage grow at one thread's pace. Counted by their bytes alone
+// a loop and its helper read as two, and the pacer gave a 3 MB live set 12 MB of headroom
+// for 2. Threads that run together are awake together, descheduled or not (a thread that waits
+// for a core is not parked), and count as before. parked=true counts the parked ones too, the
+// rule before (VGC_ACCT_PARKED=1). Pacing only: it moves when a collection starts.
+@[inline]
+fn vgc_acct_awake(counted int, awake int, parked bool) int {
+	if parked || counted < 2 {
+		return counted
+	}
+	return if awake < 1 { 1 } else { awake }
+}
+
+// vgc_acct_awake_selftest checks vgc_acct_awake (bench/parallel-alloc/vgc_pace_turns_test.v):
+// 0 = ok, else the number of the first failed case.
+pub fn vgc_acct_awake_selftest() u32 {
+	// a loop and its helper: one runs, one waits
+	if vgc_acct_awake(2, 1, false) != 1 {
+		return 1
+	}
+	// both run
+	if vgc_acct_awake(2, 2, false) != 2 {
+		return 2
+	}
+	// the collecting thread is not one of the counted, and those are all parked
+	if vgc_acct_awake(3, 0, false) != 1 {
+		return 3
+	}
+	// none and one stay what they were
+	if vgc_acct_awake(0, 0, false) != 0 || vgc_acct_awake(1, 0, false) != 1 {
+		return 4
+	}
+	// eight running of ten counted
+	if vgc_acct_awake(10, 8, false) != 8 {
+		return 5
+	}
+	// the rule before
+	if vgc_acct_awake(2, 1, true) != 2 {
+		return 6
+	}
+	return 0
 }
 
 // vgc_acct_share_count: the threads of b[0..n] over `floor` that vgc_acct_share counts (the

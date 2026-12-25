@@ -11,6 +11,7 @@
 //     it was, at most half do, so the run exercises the rule;
 //   - the same two threads running side by side still read as several (one=0) on nine pace lines
 //     in ten over the middle of their run.
+// The pure rule is graded by vgc_acct_awake_selftest.
 //
 // Run: ./v test bench/parallel-alloc/vgc_pace_turns_test.v
 module main
@@ -128,6 +129,14 @@ fn ones(lines []PaceLine) int {
 		}
 	}
 	return n
+}
+
+fn test_the_rule() {
+	if os.getenv('VGC_PT_CHILD') != '' {
+		return
+	}
+	rc := vgc_acct_awake_selftest()
+	assert rc == 0, 'vgc_acct_awake_selftest check ${rc}'
 }
 
 fn test_threads_that_take_turns_pace_as_one() {
