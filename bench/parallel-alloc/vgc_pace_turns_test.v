@@ -9,6 +9,9 @@
 //   - two threads that hand turns of 192 KB and 200 us to each other over channels: at least nine pace lines
 //     in ten after the first two collections read one=1. With VGC_ACCT_PARKED=1, the count as
 //     it was, at most half do, so the run exercises the rule;
+//   - the same with one turn in four run at the same time (a server that finishes its answer's
+//     bookkeeping while its client reads it): at least nine lines in ten after the first twenty
+//     collections read one=1. One stop in several that finds both awake is a sample, not a rate;
 //   - the same two threads running side by side still read as several (one=0) on nine pace lines
 //     in ten over the middle of their run.
 // The pure rule is graded by vgc_acct_awake_selftest.
@@ -98,7 +101,7 @@ fn kept_of(live [][]u64) u64 {
 	return kept
 }
 
-fn child_turns() {
+fn child_turns(mode string, overlap int) {
 	live := live_set()
 	ask := chan int{cap: 1}
 	answer := chan int{cap: 1}
@@ -106,13 +109,18 @@ fn child_turns() {
 	println('START')
 	mut acc := u64(0)
 	for t in 0 .. t_turns {
-		acc += turn(t)
-		ask <- t
+		if overlap > 0 && t % overlap == 0 {
+			ask <- t
+			acc += turn(t)
+		} else {
+			acc += turn(t)
+			ask <- t
+		}
 		_ := <-answer
 	}
 	ask <- -1
 	acc += h.wait()
-	println('CHILD turns kept=${kept_of(live)} acc=${acc}')
+	println('CHILD ${mode} kept=${kept_of(live)} acc=${acc}')
 }
 
 fn child_side() {
@@ -153,7 +161,7 @@ fn test_the_rule() {
 
 fn test_threads_that_take_turns_pace_as_one() {
 	if os.getenv('VGC_PT_CHILD') == 'turns' {
-		child_turns()
+		child_turns('turns', 0)
 		return
 	}
 	if os.getenv('VGC_PT_CHILD') != '' {
@@ -169,6 +177,28 @@ fn test_threads_that_take_turns_pace_as_one() {
 	println('TURNS pace_lines=${mid.len} one1=${one} (VGC_ACCT_PARKED=1: ${bmid.len} lines, one1=${bone})')
 	assert one * 10 >= mid.len * 9, '${one} of ${mid.len} pace lines read one thread: two that take turns took the several-thread headroom'
 	assert bone * 2 <= bmid.len, 'VGC_ACCT_PARKED=1 read one thread on ${bone} of ${bmid.len} lines: the run does not exercise the rule'
+}
+
+fn test_a_turn_in_four_run_together_still_paces_as_one() {
+	if os.getenv('VGC_PT_CHILD') == 'laps' {
+		child_turns('laps', 4)
+		return
+	}
+	if os.getenv('VGC_PT_CHILD') != '' {
+		return
+	}
+	lines := run_child('laps', '')
+	assert lines.len >= 60, 'only ${lines.len} pace lines: the run did not exercise the pacer'
+	mid := lines[20..]
+	one := ones(mid)
+	mut both := 0
+	for p in mid {
+		if p.acct > 1 {
+			both++
+		}
+	}
+	println('LAPS pace_lines=${mid.len} one1=${one} counted_two=${both}')
+	assert one * 10 >= mid.len * 9, '${one} of ${mid.len} pace lines read one thread: a stop that finds both awake now and then took the several-thread headroom'
 }
 
 fn test_two_threads_side_by_side_still_read_as_several() {
