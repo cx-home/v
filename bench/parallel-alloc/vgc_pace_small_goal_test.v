@@ -15,8 +15,8 @@
 //   - default: L's median goal is 2.7 x marked or more; M's median goal is 3.9 to 4.3 MB;
 //     H's highest goal is at most 2.2 x the highest marked set;
 //   - VGC_SEVERAL_SMALL_GOAL_KB=0 (S3 as it landed): L's and M's median goal at most 2.2 x marked;
-//   - VGC_SEVERAL_BASE_PCT=200 (the rule before S3): L's median 2.7 x or more, H's highest goal
-//     2.5 x the highest marked set or more;
+//   - VGC_SEVERAL_BASE_PCT=200 (the rule before S3): L's and M's median 2.7 x or more (the cap
+//     never lowers a base), H's highest goal 2.5 x the highest marked set or more;
 //   - one allocating thread over the same saw: the knob changes nothing (the highest goal and the
 //     number of cycles with VGC_SEVERAL_SMALL_GOAL_KB=0 are within 3 % of the default's).
 //
@@ -30,7 +30,11 @@ const g_low = 512 * 1024 / g_block // the saw's bottom, in blocks: the marked se
 const g_top = 3 * 1024 * 1024 / g_block // and its top
 const g_saws = 32
 const g_garbage = 6 // garbage blocks for each block kept
-const g_work = 6000 // rounds of arithmetic a kept block: a collection stays far under 1/50 of an interval
+// rounds of arithmetic a kept block: a collection stays far under 1/50 of an interval, so the
+// goal rests at the floor this file grades. -prod runs the rounds several times faster and the
+// band then lifts the goal off the floor (S3's rule read 2.48 x marked in L where its floor is
+// 2 x): more rounds there keep the interval
+const g_work = $if prod { 36000 } $else { 6000 }
 
 fn g_spin(seed u64) u64 {
 	mut x := seed | 1
@@ -191,6 +195,7 @@ fn test_several_threads_keep_twice_marked_of_headroom_under_the_small_goal() {
 	assert z.h_goal * 10 <= z.h_marked * 22, 'VGC_SEVERAL_SMALL_GOAL_KB=0: goal ${z.h_goal} KB over ${z.h_marked} KB marked: more than 2.2 x'
 	// 200 %: the rule before S3, with or without the small-goal term
 	assert g_median(w.l) >= 270, 'VGC_SEVERAL_BASE_PCT=200: goal ${g_median(w.l)} % of marked at 1,050 to 1,300 KB: under 2.7 x'
+	assert g_median(w.m) >= 270, 'VGC_SEVERAL_BASE_PCT=200: goal ${g_median(w.m)} % of marked at 1,500 to 1,900 KB: under 2.7 x, the cap lowered a 200 % base'
 	assert w.h_goal * 10 >= w.h_marked * 25, 'VGC_SEVERAL_BASE_PCT=200: goal ${w.h_goal} KB over ${w.h_marked} KB marked: under 2.5 x'
 }
 
@@ -202,6 +207,7 @@ fn test_one_allocating_thread_does_not_read_the_small_goal() {
 	z := g_read('VGC_SEVERAL_SMALL_GOAL_KB=0', 1)
 	println('SMALL_GOAL one thread: default cycles=${d.lines} one1=${d.one} goal_max=${d.goal_max}KB; knob 0 cycles=${z.lines} one1=${z.one} goal_max=${z.goal_max}KB')
 	assert d.one * 10 >= d.lines * 9, 'only ${d.one} of ${d.lines} cycles paced as one thread: the one-thread pacer was not graded'
+	assert z.one * 10 >= z.lines * 9, 'VGC_SEVERAL_SMALL_GOAL_KB=0: only ${z.one} of ${z.lines} cycles paced as one thread'
 	assert d.goal_max * 100 <= z.goal_max * 103 && z.goal_max * 100 <= d.goal_max * 103, 'one thread: highest goal ${d.goal_max} KB at the default against ${z.goal_max} KB with the knob at 0'
 	assert d.lines * 100 <= z.lines * 103 && z.lines * 100 <= d.lines * 103, 'one thread: ${d.lines} cycles at the default against ${z.lines} with the knob at 0'
 }
