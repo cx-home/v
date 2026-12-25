@@ -1015,6 +1015,82 @@ __global vgc_perturb_count = u64(0)
 __global vgc_arena_lo = usize(0)
 __global vgc_arena_hi = usize(0)
 
+// https://github.com/cx-home/v/issues/121 S5b: under the young regime the
+// arena bounds [vgc_arena_lo, vgc_arena_hi) are the hull of the general arenas
+// and the nursery's, and the nursery's reserve lies gigabytes away from the
+// general arenas: thread stacks, malloc zones and the system's libraries lie
+// between them, so a word that names one of those passed the bounds and paid
+// the out-of-line arena search in the mark's word loop (a full's mark 5.3 M
+// instructions against 3.4 M for the same 3,420 objects of a cx page).
+// Two gaps hold no arena: [vgc_gap_lo, vgc_nursery_base), where vgc_gap_lo is
+// the end of the highest arena below the reserve, and [vgc_nursery_end,
+// vgc_gap_hi), where vgc_gap_hi is the base of the lowest arena above it.
+// vgc_gap_lo only rises and vgc_gap_hi only falls (vgc_arena_gap_note, at each
+// arena's registration under the heap lock, where the bounds are widened), so
+// a reader that holds an older value passes over at most an arena carved
+// since — the bounds' own case. ~0 and 0 = no gap on that side (no nursery, or
+// no arena there): the reader's compare is then never true.
+__global vgc_gap_lo = ~usize(0)
+__global vgc_gap_hi = usize(0)
+__global vgc_gap_on = true // VGC_ARENA_GAP=0: the bounds alone, as before
+__global vgc_gap_skips = u64(0) // words the mark's loop passed by a gap (counted at VGC_GCTRACE=2)
+
+// vgc_arena_gap_note records an arena [base, end) for the two gaps (heap lock
+// held, or start-up).
+@[inline]
+fn vgc_arena_gap_note(base usize, end usize) {
+	if !vgc_gap_on || vgc_nursery_base == 0 {
+		return
+	}
+	if end <= vgc_nursery_base {
+		if vgc_gap_lo == ~usize(0) || end > vgc_gap_lo {
+			vgc_gap_lo = end
+		}
+	} else if base >= vgc_nursery_end {
+		if vgc_gap_hi == 0 || base < vgc_gap_hi {
+			vgc_gap_hi = base
+		}
+	}
+}
+
+// vgc_arena_gap_len / vgc_arena_gap2_len: a gap's length for a reader's one
+// unsigned compare (val - glo < len, val - vgc_nursery_end < len2); 0 = none.
+@[inline]
+fn vgc_arena_gap_len(glo usize) usize {
+	return if glo < vgc_nursery_base { vgc_nursery_base - glo } else { usize(0) }
+}
+
+@[inline]
+fn vgc_arena_gap2_len(ghi usize) usize {
+	return if ghi > vgc_nursery_end { ghi - vgc_nursery_end } else { usize(0) }
+}
+
+// vgc_arena_gap_base / vgc_arena_gap_bytes report the larger of the two gaps
+// (0, 0 = none) for the tests.
+@[markused]
+pub fn vgc_arena_gap_bytes() u64 {
+	a := vgc_arena_gap_len(vgc_gap_lo)
+	b := vgc_arena_gap2_len(vgc_gap_hi)
+	return u64(if a > b { a } else { b })
+}
+
+@[markused]
+pub fn vgc_arena_gap_base() u64 {
+	a := vgc_arena_gap_len(vgc_gap_lo)
+	b := vgc_arena_gap2_len(vgc_gap_hi)
+	if a == 0 && b == 0 {
+		return 0
+	}
+	return u64(if a > b { vgc_gap_lo } else { vgc_nursery_end })
+}
+
+// vgc_arena_gap_skipped reports the words the mark passed by a gap, counted
+// at VGC_GCTRACE=2 only.
+@[markused]
+pub fn vgc_arena_gap_skipped() u64 {
+	return vgc_gap_skips
+}
+
 // cx-home/v#105: the closure region. Under -d vgc_closure_owned the closure
 // runtime takes its slot pages from one reserved range and a closure's context
 // is an ordinary collectable object: a word that points at a closure slot in
@@ -5419,6 +5495,10 @@ pub fn vgc_init() {
 				vgc_young_mode = int(yv)
 			}
 		}
+		gap_env := C.getenv(c'VGC_ARENA_GAP')
+		if gap_env != unsafe { nil } && unsafe { gap_env[0] } == `0` {
+			vgc_gap_on = false
+		}
 		// cx-home/v#56 lever 7: the nursery's range, under the young regime
 		if vgc_young_mode == 1 {
 			vgc_nursery_reserve_range()
@@ -9588,6 +9668,7 @@ fn vgc_span_alloc_once(npages_in u32, floor u32, may_wait bool) (&VGC_Span, bool
 		if arena_end > vgc_arena_hi {
 			vgc_arena_hi = arena_end
 		}
+		vgc_arena_gap_note(base, arena_end)
 	}
 
 	// Create span metadata (we hold vgc_heap.lock): a recycled descriptor off the
@@ -9752,6 +9833,12 @@ fn vgc_nursery_reserve_range() {
 	vgc_nursery_base = usize(mem)
 	vgc_nursery_end = vgc_nursery_base + vgc_nursery_reserve
 	vgc_nursery_next = vgc_nursery_base
+	// https://github.com/cx-home/v/issues/121 S5b: the arenas carved before the
+	// reserve existed (start-up, one thread)
+	for i in 0 .. vgc_arenas_count() {
+		ab := unsafe { vgc_heap.arenas[i].base }
+		vgc_arena_gap_note(ab, ab + unsafe { vgc_heap.arenas[i].size })
+	}
 }
 
 // vgc_nursery_alloc carves a span of npages from the nursery's bump
@@ -9813,6 +9900,7 @@ fn vgc_nursery_alloc(npages u32) &VGC_Span {
 		if usize(mem) + vgc_arena_size > vgc_arena_hi {
 			vgc_arena_hi = usize(mem) + vgc_arena_size
 		}
+		vgc_arena_gap_note(usize(mem), usize(mem) + vgc_arena_size)
 		if vgc_gctrace >= 3 {
 			vgc_gctrace_carve_emit(npages, 1, idx, VGC_PoolKinds{})
 		}
