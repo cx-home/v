@@ -2223,6 +2223,7 @@ __global vgc_run_close = false
 // https://github.com/cx-home/v/issues/155 slice 1 (prototype): a minor cycle's card scan reads the old
 // objects under a set 64-byte bit alone (VGC_MINOR_CARDS_SEL=0: every old object of a dirty page)
 __global vgc_minor_cards_sel = true
+__global vgc_minor_cards_base = false
 // candidate 2 (prototype): VGC_WB_YOUNG_SKIP=0 sets the card for a store into a young object as before
 __global vgc_wb_young_skip = true
 __global vgc_minor_last_spans = u64(0)
@@ -5595,6 +5596,10 @@ pub fn vgc_init() {
 		wys_env := C.getenv(c'VGC_WB_YOUNG_SKIP')
 		if wys_env != unsafe { nil } {
 			vgc_wb_young_skip = C.atoll(wys_env) != 0
+		}
+		mcb_env := C.getenv(c'VGC_MINOR_CARDS_BASE')
+		if mcb_env != unsafe { nil } {
+			vgc_minor_cards_base = C.atoll(mcb_env) != 0
 		}
 		mcs_env := C.getenv(c'VGC_MINOR_CARDS_SEL')
 		if mcs_env != unsafe { nil } {

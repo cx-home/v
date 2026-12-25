@@ -2243,6 +2243,11 @@ fn vgc_minor_cards() {
 								continue
 							}
 							mut glo_i := u32((glo - span.base) / elem)
+							// candidate 3 (prototype, VGC_MINOR_CARDS_BASE=1): only the objects whose
+							// BASE lies in the granule — sound only if the gate is always given a base
+							if vgc_minor_cards_base && usize(glo_i) * elem + span.base < glo {
+								glo_i++
+							}
 							if glo_i < done {
 								glo_i = done
 							}
