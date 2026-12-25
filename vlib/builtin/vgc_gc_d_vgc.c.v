@@ -6429,6 +6429,12 @@ fn vgc_scan_stack_words(lo usize, hi usize, w int) {
 	}
 	alo := vgc_arena_lo
 	alen := vgc_arena_hi - vgc_arena_lo
+	// https://github.com/cx-home/v/issues/121 S5b: a stack's own addresses lie
+	// in a gap once a nursery exists (saved frame pointers); no arena is there
+	glo := vgc_gap_lo
+	glen := vgc_arena_gap_len(glo)
+	g2lo := vgc_nursery_end
+	g2len := vgc_arena_gap2_len(vgc_gap_hi)
 	clo := vgc_closure_lo
 	clen := vgc_closure_len
 	mut n := l.n
@@ -6437,6 +6443,10 @@ fn vgc_scan_stack_words(lo usize, hi usize, w int) {
 		val := C.vgc_load_word(addr)
 		addr += sizeof(usize)
 		if val == 0 {
+			continue
+		}
+		// (the closure range may lie in a gap: a closure word goes on)
+		if (val - glo < glen || val - g2lo < g2len) && val - clo >= clen {
 			continue
 		}
 		if val - alo < alen {
