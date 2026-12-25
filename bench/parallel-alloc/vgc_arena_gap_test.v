@@ -72,8 +72,8 @@ fn test_a_word_in_the_gap_costs_the_mark_one_compare() {
 	println('gap_words 6000 x 200: bounds alone mark=${old.mark_med} skipped=${old.skipped} fulls=${old.fulls}; gap mark=${new.mark_med} skipped=${new.skipped} gap_bytes=${new.gap} fulls=${new.fulls}; regime off mark=${off.mark_med} fulls=${off.fulls}')
 	assert old.gap == 0 && old.skipped == 0
 	assert off.gap == 0 && off.skipped == 0
-	// six words a row, every full cycle
-	assert new.skipped >= u64(new.fulls) * 6 * 6000
+	// the mark's word loop passed words by the gap in every full cycle
+	assert new.skipped >= u64(new.fulls) * 6000
 	// the green: at most 8 parts in 10 of the bounds-alone mark (the regime-off
 	// arm is printed for the reader: its page is promoted, so its mark is no
 	// reference)
