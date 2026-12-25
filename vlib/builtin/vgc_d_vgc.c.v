@@ -2219,6 +2219,26 @@ __global vgc_full_goal = u64(0)
 // vgc_young_minor_test.v (test_no_cycle_of_a_run_triggers_past_the_full_cycles_goal).
 __global vgc_young_run_cap = true
 __global vgc_run_close = false
+// https://github.com/cx-home/v/issues/121 S2: a run's share follows what its cycles cost. The
+// share above is a memory lever (cx-home/v#56 lever 8): minors inside the full cycle's
+// headroom keep the young garbage from filling the heap to the goal. On a loop of
+// short-lived answers over a large live page it is a time cost with nothing to buy: strq.cx
+// at 3,200 children (pbm1, measure/dv121c/r2) triggered a minor 204 to 488 KB after the last
+// stop where the regime-off heap waits 1,024 KB — 9 collections in 50 calls against 4, a
+// call at 1.43x the collector-off time against 1.19x with the regime off. So a cycle whose
+// collector time is over 1/vgc_minor_share_grow_div of the mutators' wall time before it
+// (vgc_gate_last_pause / _interval, the pacer's own readings) doubles the next share
+// (vgc_minor_share_shift, at most the whole headroom: the trigger is then the full cycle's
+// goal, never past it, so https://github.com/cx-home/v/issues/118's bound holds and the peak
+// is the regime-off peak), and one under 1/vgc_minor_share_shrink_div halves it back. A
+// cycle whose widened share reaches the goal is still a minor while the sticky marked set
+// leaves half of the full's headroom free; past that the cycle at the goal is the full that
+// closes the run, as before. The rule serves a full cycle's headroom of at most 2 MB
+// (vgc_minor_share_room_max): the shares save at most the headroom of peak, and a larger
+// one keeps them whatever they cost. VGC_YOUNG_COST_SHARE=0: the shares as before.
+// vgc_young_cost_share_test.v.
+__global vgc_young_cost_share = true
+__global vgc_minor_share_shift = u32(0)
 // https://github.com/cx-home/v/issues/121 S1: a minor's card walk scans the old
 // objects a set granule overlaps (true, the default); VGC_MINOR_OBJ_CARDS=0:
 // every old object of a dirty page, as before the slice.
@@ -5415,6 +5435,11 @@ pub fn vgc_init() {
 		yrc_env := C.getenv(c'VGC_YOUNG_RUN_CAP')
 		if yrc_env != unsafe { nil } {
 			vgc_young_run_cap = C.atoll(yrc_env) != 0
+		}
+		// https://github.com/cx-home/v/issues/121 S2: 0 = a run's shares do not follow the cycles' cost
+		ycs_env := C.getenv(c'VGC_YOUNG_COST_SHARE')
+		if ycs_env != unsafe { nil } {
+			vgc_young_cost_share = C.atoll(ycs_env) != 0
 		}
 		// https://github.com/cx-home/v/issues/121 S1c: 1 = the age scan reads large objects too
 		asl_env := C.getenv(c'VGC_AGE_SCAN_LARGE')

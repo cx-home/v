@@ -1,0 +1,101 @@
+// https://github.com/cx-home/v/issues/121 S2: under VGC_YOUNG=1 a run's share
+// of the full cycle's headroom follows what its cycles cost (the doc at
+// vgc_young_cost_share in vlib/builtin/vgc_d_vgc.c.v). young/page_loop.v keeps
+// a 1.6 MB page live and drops an 80 KB answer a call: with the shares as
+// before (VGC_YOUNG_COST_SHARE=0) a minor comes after each share and every
+// run closes with a full; with the rule the minors wait for the full cycle's
+// goal, so the loop collects less often, no trigger passes that goal
+// (https://github.com/cx-home/v/issues/118's bound) and the heap's peak is the
+// regime-off peak. A program whose minors are cheap against its own work
+// keeps the shares it had.
+module main
+
+import os
+
+fn build(name string) string {
+	src := os.join_path(@DIR, name)
+	exe := os.join_path(os.vtmp_dir(),
+		'vgc_cost_share_${os.getpid()}_${os.file_name(name).all_before('.')}')
+	r :=
+		os.execute('${os.quoted_path(@VEXE)} -gc e -cc cc -o ${os.quoted_path(exe)} ${os.quoted_path(src)}')
+	assert r.exit_code == 0, r.output
+	return exe
+}
+
+fn done_line(out string) string {
+	lines := out.split_into_lines().filter(it.starts_with('done calls='))
+	assert lines.len == 1, out
+	return lines[0]
+}
+
+fn num(line string, key string) u64 {
+	return line.all_after(key).all_before(' ').all_before('KB').u64()
+}
+
+struct Read {
+	cycles  int
+	minors  int
+	peak_kb u64
+	runs    []string
+}
+
+fn read(exe string, env string) Read {
+	r := os.execute('${env} VGC_GCTRACE=2 ${os.quoted_path(exe)}')
+	assert r.exit_code == 0, r.output
+	d := done_line(r.output)
+	assert d.contains(' bad=0 '), r.output
+	lines := r.output.split_into_lines()
+	return Read{
+		cycles:  lines.filter(it.starts_with('[gc ') && it.contains('] marked=')).len
+		minors:  lines.filter(it.contains('] minor n=')).len
+		peak_kb: num(d, 'peak_kb=')
+		runs:    lines.filter(it.contains('] run full_marked='))
+	}
+}
+
+fn test_the_step_rule() {
+	assert vgc_minor_share_selftest() == 0
+}
+
+fn test_a_costly_run_waits_for_the_full_cycles_goal() {
+	exe := build('young/page_loop.v')
+	defer {
+		os.rm(exe) or {}
+	}
+	old := read(exe, 'VGC_YOUNG=1 VGC_YOUNG_COST_SHARE=0')
+	new := read(exe, 'VGC_YOUNG=1')
+	off := read(exe, 'VGC_YOUNG=0')
+	println('page_loop 3200 x 400: shares as before cycles=${old.cycles} minors=${old.minors} peak_kb=${old.peak_kb}; cost share cycles=${new.cycles} minors=${new.minors} peak_kb=${new.peak_kb}; regime off cycles=${off.cycles} peak_kb=${off.peak_kb}')
+	assert old.minors > 0 && new.minors > 0
+	// the red: the shares as before never widen
+	assert old.runs.all(it.all_after('shift=').int() == 0), old.runs.join('\n')
+	// the rule widened the share, and a cycle at the goal stayed a minor
+	assert new.runs.any(it.all_after('shift=').int() > 0), new.runs.join('\n')
+	assert new.runs.any(num(it, 'next=') == num(it, 'full_goal=') && it.contains('close=0 ')), new.runs.join('\n')
+	// fewer collections: at most 7 for 10 of the shares as before
+	assert new.cycles * 10 <= old.cycles * 7, 'cycles ${new.cycles} against ${old.cycles}'
+	// no trigger of a run past the full cycle's goal, unless it is the full that closes it
+	for l in new.runs {
+		assert num(l, 'next=') <= num(l, 'full_goal=') || l.contains('close=1 '), l
+	}
+	// the peak is the regime-off peak (one answer and one span of slack)
+	assert new.peak_kb <= off.peak_kb + off.peak_kb / 8 + 256, 'peak ${new.peak_kb} KB against ${off.peak_kb} KB with the regime off'
+}
+
+fn test_a_cheap_run_keeps_its_shares() {
+	exe := build('young/page_loop.v')
+	defer {
+		os.rm(exe) or {}
+	}
+	// 200 ms of the program's own time a call: a cycle is under 1/80 of it (2.5 ms) and
+	// far under 1/20 (10 ms) on a loaded box too
+	slow := read(exe, 'VGC_YOUNG=1 CALLS=24 SLEEP_US=200000')
+	base := read(exe, 'VGC_YOUNG=1 VGC_YOUNG_COST_SHARE=0 CALLS=24 SLEEP_US=200000')
+	assert slow.minors > 0
+	// the page's build before the first collection is the program's start-up, not its
+	// loop: the first lines may read costly and widen the share; the loop halves it back
+	// and it stays the old one
+	assert slow.runs.len > 12, slow.runs.join('\n')
+	assert slow.runs[slow.runs.len - 4..].all(it.all_after('shift=').int() == 0), slow.runs.join('\n')
+	assert slow.cycles + 4 >= base.cycles, 'cycles ${slow.cycles} against ${base.cycles}'
+}

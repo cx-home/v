@@ -9569,6 +9569,72 @@ fn vgc_limit_step(shift u32, limited bool, pause u64, interval u64, div u64) u32
 	return shift
 }
 
+// https://github.com/cx-home/v/issues/121 S2: the bounds of vgc_minor_share_step
+const vgc_minor_share_grow_div = u64(20)
+const vgc_minor_share_shrink_div = u64(80)
+const vgc_minor_share_shift_max = u32(4)
+// the headroom the rule serves: sharing a full cycle's headroom saves at most that headroom
+// of peak, so up to 2 MB of it is given back for the stops it costs; a larger headroom keeps
+// its shares whatever they cost (lever 8's programs: young/wave.v's 96 MB of young garbage
+// over 48 MB live, vgc_young_closing_full_test.v, vgc_young_live_bound_test.v)
+const vgc_minor_share_room_max = u64(2) * 1024 * 1024
+
+// vgc_minor_share_step is the next shift of a run's share (vgc_young_cost_share doc;
+// vgc_update_trigger): a cycle whose collector time `pause` is over 1/20 of the mutators'
+// wall time `interval` before it doubles the share (shift + 1, at most 4 — the caller holds
+// the share at the full cycle's headroom), one at or under 1/80 halves it back (shift - 1),
+// one between keeps it. Off (`on` false: the switch, no run cap, a pinned headroom) it is
+// 0; a cycle with no reading (pause or interval 0) keeps the shift.
+fn vgc_minor_share_step(shift u32, on bool, pause u64, interval u64) u32 {
+	if !on {
+		return 0
+	}
+	if pause == 0 || interval == 0 {
+		return shift
+	}
+	if pause * vgc_minor_share_grow_div > interval {
+		return if shift < vgc_minor_share_shift_max { shift + 1 } else { shift }
+	}
+	if pause * vgc_minor_share_shrink_div <= interval && shift > 0 {
+		return shift - 1
+	}
+	return shift
+}
+
+// vgc_minor_share_selftest checks vgc_minor_share_step
+// (bench/parallel-alloc/vgc_young_cost_share_test.v): 0 = ok, else the first failed case.
+pub fn vgc_minor_share_selftest() u32 {
+	// a minor of 70 us every 200 us of the program's own work widens the share
+	if vgc_minor_share_step(0, true, 70_000, 200_000) != 1 {
+		return 1
+	}
+	if vgc_minor_share_step(4, true, 70_000, 200_000) != 4 {
+		return 2
+	}
+	// exactly 1/20 keeps it; 1/80 or under halves it back, never under 0
+	if vgc_minor_share_step(2, true, 10_000, 200_000) != 2 {
+		return 3
+	}
+	if vgc_minor_share_step(2, true, 2_500, 200_000) != 1 {
+		return 4
+	}
+	if vgc_minor_share_step(0, true, 1_000, 200_000) != 0 {
+		return 5
+	}
+	// between the two bounds: kept
+	if vgc_minor_share_step(3, true, 5_000, 200_000) != 3 {
+		return 6
+	}
+	// off, or no reading
+	if vgc_minor_share_step(3, false, 70_000, 200_000) != 0 {
+		return 7
+	}
+	if vgc_minor_share_step(3, true, 0, 200_000) != 3 || vgc_minor_share_step(3, true, 70_000, 0) != 3 {
+		return 8
+	}
+	return 0
+}
+
 // vgc_limit_selftest checks vgc_limit_step (bench/parallel-alloc/vgc_limit_test.v):
 // 0 = ok, else the number of the first failed case.
 pub fn vgc_limit_selftest() u32 {
@@ -11189,13 +11255,31 @@ fn vgc_update_trigger() {
 		share = vgc_goal_floor_extra(share, marked, vgc_goal_floor_bytes)
 		share = vgc_headroom_floor_extra(share, vgc_headroom_floor_under(vgc_prog_headroom_floor,
 			marked, vgc_prog_headroom_cap), vgc_headroom_pinned)
+		// https://github.com/cx-home/v/issues/121 S2: the share follows the cycles' cost
+		// (vgc_young_cost_share doc, vgc_d_vgc.c.v)
+		vgc_minor_share_shift = vgc_minor_share_step(vgc_minor_share_shift, vgc_young_cost_share
+			&& vgc_young_run_cap && !vgc_headroom_pinned && room <= vgc_minor_share_room_max,
+			vgc_gate_last_pause, vgc_gate_last_interval)
+		if vgc_minor_share_shift > 0 {
+			share <<= vgc_minor_share_shift
+			if share > room {
+				share = room
+			}
+		}
 		mut next := marked + share
 		if vgc_young_run_cap && next >= vgc_full_goal {
 			next = vgc_full_goal
+			mut lifted := false
 			if next < marked + marked / 16 {
 				next = marked + marked / 16
+				lifted = true
 			}
-			vgc_run_close = true
+			// a share the cost widened carries a MINOR to the full cycle's goal while the
+			// sticky marked set leaves half of the full's headroom; else the cycle there is
+			// the full that closes the run
+			if !(vgc_minor_share_shift > 0 && !lifted && marked < vgc_full_marked + room / 2) {
+				vgc_run_close = true
+			}
 		}
 		if next < goal {
 			goal = next
@@ -11217,6 +11301,8 @@ fn vgc_update_trigger() {
 			C.vgc__wdec(u64(goal / 1024))
 			C.vgc__ws(c'KB close=')
 			C.vgc__wdec(u64(int(vgc_run_close)))
+			C.vgc__ws(c' shift=')
+			C.vgc__wdec(u64(vgc_minor_share_shift))
 			C.vgc__ws(c'\n')
 		}
 	}
