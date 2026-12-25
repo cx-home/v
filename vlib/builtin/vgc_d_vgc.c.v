@@ -455,6 +455,9 @@ mut:
 	tiny_allocs usize
 	// Thread info
 	registered bool
+	// whether the thread was parked in a GC-safe wait at the last stop (vgc_acct_awake);
+	// here, in the padding: the slot is held to nine lines (vgc_thread_slot_size_test)
+	stop_parked bool
 	stack_base usize // fixed stack boundary for this thread
 	stack_lo   usize // lowest stack address (for root scanning)
 	stack_hi   usize // highest stack address

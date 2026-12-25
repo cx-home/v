@@ -6,7 +6,7 @@
 // read two allocating threads and gave a 3 MB live set 12 MB of headroom, 0.8 MB before the
 // helper: the gate's AI program peaked at 51.4 to 51.9 MB against 42.3 to 46.9.
 // Bars:
-//   - two threads that hand 192 KB turns to each other over channels: at least nine pace lines
+//   - two threads that hand turns of 192 KB and 200 us to each other over channels: at least nine pace lines
 //     in ten after the first two collections read one=1. With VGC_ACCT_PARKED=1, the count as
 //     it was, at most half do, so the run exercises the rule;
 //   - the same two threads running side by side still read as several (one=0) on nine pace lines
@@ -17,11 +17,13 @@
 module main
 
 import os
+import time
 
 const t_live_bytes = 3 * 1024 * 1024
 const t_block_bytes = 512
 const t_churn_bytes = 4096
 const t_turn_allocs = 48 // 48 x 4 KB = 192 KB a turn, each side
+const t_turn_us = 200 // and this much computing: a turn outlasts a channel's spin, so the other side parks
 const t_turns = 3000 // ~1.1 GB of churn in all
 const t_side_mb = 600 // each thread's churn when both run
 
@@ -65,6 +67,16 @@ fn churn(n int, seed int) u64 {
 	return acc + u64(ring.len)
 }
 
+// turn: one side's part, its garbage and its computing
+fn turn(seed int) u64 {
+	mut acc := churn(t_turn_allocs, seed)
+	end := time.sys_mono_now() + u64(t_turn_us) * 1000
+	for time.sys_mono_now() < end {
+		acc += acc >> 3
+	}
+	return acc
+}
+
 fn helper(ask chan int, answer chan int) u64 {
 	mut acc := u64(0)
 	for {
@@ -72,7 +84,7 @@ fn helper(ask chan int, answer chan int) u64 {
 		if v < 0 {
 			break
 		}
-		acc += churn(t_turn_allocs, v)
+		acc += turn(v)
 		answer <- 1
 	}
 	return acc
@@ -94,7 +106,7 @@ fn child_turns() {
 	println('START')
 	mut acc := u64(0)
 	for t in 0 .. t_turns {
-		acc += churn(t_turn_allocs, t)
+		acc += turn(t)
 		ask <- t
 		_ := <-answer
 	}

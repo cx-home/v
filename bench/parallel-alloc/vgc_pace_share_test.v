@@ -172,7 +172,7 @@ fn test_a_small_second_allocator_keeps_the_one_thread_headroom() {
 			acct_over++
 		}
 	}
-	head := pace_lines(run_child('one', 'VGC_ACCT_SHARE_DIV=0'))
+	head := pace_lines(run_child('one', 'VGC_ACCT_SHARE_DIV=0 VGC_ACCT_PARKED=1'))
 	mut head_several := 0
 	for p in head {
 		if p.cycle >= 2 && p.one != 1 {
@@ -290,7 +290,7 @@ fn test_a_short_interval_beside_a_burst_keeps_the_one_thread_headroom() {
 			acct_over++
 		}
 	}
-	head := pace_lines(run_child('idle', 'VGC_ACCT_SHARE_DIV=0').all_after('IDLE-START'))
+	head := pace_lines(run_child('idle', 'VGC_ACCT_SHARE_DIV=0 VGC_ACCT_PARKED=1').all_after('IDLE-START'))
 	mut head_several := 0
 	for p in head {
 		if p.one != 1 {

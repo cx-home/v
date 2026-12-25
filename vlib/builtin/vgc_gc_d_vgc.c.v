@@ -623,11 +623,12 @@ fn vgc_gc_start() {
 			// before it (vgc_acct_two), so one short interval beside a helper's burst stays one
 			two := vgc_acct_two(stop_bytes, vgc_cache(ci).prev_bytes)
 			vgc_cache(ci).stop_bytes = two
+			vgc_cache(ci).stop_parked = C.vgc_atomic_load_u32(&vgc_cache(ci).safe) != 0
 			vgc_cache(ci).prev_bytes = stop_bytes
 			if stop_bytes >= vgc_acct_flush_min && vgc_acct_share(two, stop_top, vgc_acct_share_div) {
 				acct_threads++
 				fast_idx = ci
-				if C.vgc_atomic_load_u32(&vgc_cache(ci).safe) == 0 {
+				if !vgc_cache(ci).stop_parked {
 					acct_awake++
 				}
 			}
@@ -4727,11 +4728,12 @@ fn vgc_cm_finish(self_idx int) {
 			// before it (vgc_acct_two), so one short interval beside a helper's burst stays one
 			two := vgc_acct_two(stop_bytes, vgc_cache(ci).prev_bytes)
 			vgc_cache(ci).stop_bytes = two
+			vgc_cache(ci).stop_parked = C.vgc_atomic_load_u32(&vgc_cache(ci).safe) != 0
 			vgc_cache(ci).prev_bytes = stop_bytes
 			if stop_bytes >= vgc_acct_flush_min && vgc_acct_share(two, stop_top, vgc_acct_share_div) {
 				acct_threads++
 				fast_idx = ci
-				if C.vgc_atomic_load_u32(&vgc_cache(ci).safe) == 0 {
+				if !vgc_cache(ci).stop_parked {
 					acct_awake++
 				}
 			}
@@ -9532,15 +9534,20 @@ const vgc_overhead_shrink_div = u64(50)
 // alloc_gen stamp is this cycle's number; the world is stopped here).
 fn vgc_alloc_threads() int {
 	mut n := 0
+	mut awake := 0
 	for i in 0 .. vgc_heap.ncaches {
 		c := unsafe { vgc_cache(i) }
 		// https://github.com/cx-home/cx-core-code/issues/414: and a tenth of the largest thread's bytes
 		if c.registered && c.alloc_gen == u32(vgc_heap.gc_cycle)
 			&& vgc_acct_share(c.stop_bytes, vgc_acct_stop_top, vgc_acct_share_div) {
 			n++
+			if !c.stop_parked {
+				awake++
+			}
 		}
 	}
-	return n
+	// https://github.com/cx-home/cx-platform-agent/issues/117: threads that take turns are one
+	return vgc_acct_awake(n, awake, vgc_acct_parked)
 }
 
 // vgc_limit_step is the CPU limiter's next shift (cx-examples#403; vgc_update_trigger): at
