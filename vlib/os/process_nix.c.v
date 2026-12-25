@@ -37,6 +37,12 @@ fn (p &Process) unix_resolve_filename() !string {
 	return find_abs_path_of_executable_in_path_env(p.filename, path)
 }
 
+// unix_exec_filename is unix_resolve_filename with its error as a text, '' for none.
+fn (p &Process) unix_exec_filename() (string, string) {
+	name := p.unix_resolve_filename() or { return '', err.msg() }
+	return name, ''
+}
+
 fn (mut p Process) unix_spawn_process() int {
 	// A pipe is created only for the streams that were selected for redirection
 	// with p.set_redirect_pipe/p.set_redirect_stdio. The pairs stay at their
@@ -56,6 +62,23 @@ fn (mut p Process) unix_spawn_process() int {
 		dont_care := C.pipe(&pipeset[4]) // pipe read end 4 <- 5 pipe write end
 		_ = dont_care
 	}
+	// Everything the child hands to execve is made here, before the fork. The child
+	// has one thread of a process that had many: an allocation there can start a
+	// collection over the heap as the other threads left it, and the lists it was
+	// building came out empty (the program then ran with no environment at all). So
+	// between fork and execve the child allocates nothing.
+	filename, resolve_error := p.unix_exec_filename()
+	mut cargv := []&char{cap: p.args.len + 2}
+	cargv << &char(filename.str)
+	for arg in p.args {
+		cargv << &char(arg.str)
+	}
+	cargv << &char(unsafe { nil })
+	mut cenvs := []&char{cap: p.env.len + 1}
+	for entry in p.env {
+		cenvs << &char(entry.str)
+	}
+	cenvs << &char(unsafe { nil })
 	pid := fork()
 	if pid != 0 {
 		// This is the parent process after the fork.
@@ -111,17 +134,17 @@ fn (mut p Process) unix_spawn_process() int {
 			exit(127)
 		}
 	}
-	p.filename = p.unix_resolve_filename() or {
-		eprintln(err)
+	if resolve_error != '' {
+		eprintln(resolve_error)
 		exit(1)
 	}
 	if p.work_folder != '' {
-		chdir(p.work_folder) or {}
+		C.chdir(&char(p.work_folder.str))
 	}
-	execve(p.filename, p.args, p.env) or {
-		eprintln(err)
-		exit(1)
-	}
+	C.execve(&char(filename.str), cargv.data, cenvs.data)
+	// execve answers only when it failed
+	eprintln(error_posix())
+	exit(1)
 	return 0
 }
 
