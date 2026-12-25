@@ -141,7 +141,7 @@ fn C.vgc_real_sp() usize // actual SP register (see vgc_platform.h)
 fn C.vgc_captured_regs_contain(val usize) int // #58 forensic: parked-regs search
 fn C.vgc_slot_is_acked(idx int) int // #58 forensic: is this slot parked in the suspend handler?
 fn C.vgc_gctrace_line(cycle u64, marked u64, goal u64, narenas u64, nspans u64, lthreads u64, headroom_kb u64, pause_us u64, pool_kb u64, trimmed_kb u64, merged_kb u64) // VGC_GCTRACE=1 per-cycle line
-fn C.vgc_gctrace_pace(cycle u64, nt u64, acct u64, prev u64, live u64, one u64) // VGC_GCTRACE=2 pace line, stop-safe
+fn C.vgc_gctrace_pace(cycle u64, nt u64, acct u64, prev u64, live u64, cores u64, paced u64, one u64) // VGC_GCTRACE=2 pace line, stop-safe
 fn C.vgc_gctrace_unseen(cycle u64, kb u64, max_kb u64, flush_kb u64) // VGC_GCTRACE=2 unseen line, stop-safe
 fn C.vgc_gctrace_lfree(cycle u64, n u64, kb u64, pooled u64) // VGC_GCTRACE=2 lfree line, stop-safe
 fn C.vgc_gctrace_gate(cycle u64, probe u64, marked u64, live u64, goal u64) // VGC_GCTRACE=1 grow-gate line (cx-private#1916)

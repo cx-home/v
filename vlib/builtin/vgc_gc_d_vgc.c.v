@@ -4941,22 +4941,15 @@ fn vgc_gctrace_emit() {
 		vgc_heap.pool_bytes / 1024, vgc_heap.pool_trimmed_bytes / 1024, vgc_idle_defrag_merged_kb)
 	// cx-home/v#62: at VGC_GCTRACE=2, the cycle's pacing answer and its inputs — the threads the
 	// ~1 MB stamp counted, the threads over 64 KB at this stop and the stop before, the live
-	// mutators, one thread or several (level 1 keeps one line per collection)
+	// mutators, the process's CPU since the stop before in percent of a core and the threads the
+	// headroom is paced by (vgc_take_turns), one thread or several (level 1 keeps one line per
+	// collection)
 	if vgc_gctrace >= 2 {
 		// under the stop: the collector's own writer, never fprintf (a stopped mutator may hold
 		// libc's locale lock; vgc_gctrace_stop_safe_test)
 		C.vgc_gctrace_pace(u64(vgc_heap.gc_cycle), u64(vgc_trace_pace_nt), u64(vgc_acct_threads),
 			u64(vgc_acct_threads_prev), u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads)),
-			u64(if vgc_trace_pace_one { 1 } else { 0 }))
-		// the process's CPU since the stop before, in percent of a core, and the threads the headroom
-		// is paced by (vgc_take_turns)
-		C.vgc__ws(c'[gc ')
-		C.vgc__wdec(u64(vgc_heap.gc_cycle))
-		C.vgc__ws(c'] turns cores=')
-		C.vgc__wdec(vgc_trace_cores)
-		C.vgc__ws(c' paced=')
-		C.vgc__wdec(u64(vgc_pace_threads))
-		C.vgc__ws(c'\n')
+			vgc_trace_cores, u64(vgc_pace_threads), u64(if vgc_trace_pace_one { 1 } else { 0 }))
 	}
 	if vgc_gctrace >= 2 {
 		// cx-examples#249: what the trigger did not see in the interval this stop ended
