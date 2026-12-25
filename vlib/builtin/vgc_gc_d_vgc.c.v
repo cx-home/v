@@ -10713,6 +10713,18 @@ fn vgc_update_trigger() {
 			if vgc_one_thread_small(marked) {
 				f = vgc_one_thread_term(marked)
 			}
+		} else if vgc_several_small_goal > marked {
+			// https://github.com/cx-home/v/issues/95 S4 (issuecomment-8052353056): while the goal is
+			// under vgc_several_small_goal the several-thread base stays 200 % of marked (capped so
+			// that marked + base <= that goal), never under vgc_several_base_pct % of marked.
+			room := vgc_several_small_goal - marked
+			mut sg := marked * 2
+			if sg > room {
+				sg = room
+			}
+			if sg > f {
+				f = sg
+			}
 		}
 		if f < lo {
 			f = lo
