@@ -14,7 +14,8 @@ import os
 fn run(env string) string {
 	src := os.join_path(@DIR, 'young', 'range_bitmap.v')
 	exe := os.join_path(os.vtmp_dir(), 'vgc_range_bitmap_${os.getpid()}')
-	r := os.execute('${os.quoted_path(@VEXE)} -gc e -cc cc -o ${os.quoted_path(exe)} ${os.quoted_path(src)}')
+	r :=
+		os.execute('${os.quoted_path(@VEXE)} -gc e -cc cc -o ${os.quoted_path(exe)} ${os.quoted_path(src)}')
 	assert r.exit_code == 0, r.output
 	defer {
 		os.rm(exe) or {}
