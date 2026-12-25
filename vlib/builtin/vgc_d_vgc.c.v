@@ -2346,8 +2346,10 @@ __global vgc_minor_share_shift = u32(0)
 // string-of-page loop it passes the small-live bound (2 MB) where no full's set does, the
 // pacer's lifted floor doubles (1,024 -> 2,048 KB) and with 2 the run carried that room —
 // 1.5 MB more uncollected answers than the regime off ever holds (peak +10 %). 2: bounded
-// by the cost rule's vgc_minor_share_room_max alone.
-__global vgc_young_run_goal = 2
+// by the cost rule's vgc_minor_share_room_max alone. 3 is the default (ruling 11 on the
+// issue): on cx's loop the peak reads +0.7 % of the regime off's against +10.2 % at 2, with
+// the same one full in its first 50 calls.
+__global vgc_young_run_goal = 3
 
 // https://github.com/cx-home/v/issues/121 S6a: the data root scan's word loop tests its eight
 // words a pass in vector registers where the target has them (arm64: vgc_word_candidates_vec,

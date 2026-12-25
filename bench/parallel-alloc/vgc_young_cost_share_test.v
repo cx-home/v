@@ -213,7 +213,7 @@ fn test_a_runs_room_is_at_most_a_full_cycles() {
 		os.rm(exe) or {}
 	}
 	wide := read(exe, 'ROWS=6400 VGC_YOUNG=1 VGC_YOUNG_RUN_GOAL=2')
-	new := read(exe, 'ROWS=6400 VGC_YOUNG=1 VGC_YOUNG_RUN_GOAL=3')
+	new := read(exe, 'ROWS=6400 VGC_YOUNG=1')
 	off := read(exe, 'ROWS=6400 VGC_YOUNG=0')
 	println('page_loop 6400 x 400: room of a minor cycles=${wide.cycles} minors=${wide.minors} peak_kb=${wide.peak_kb}; room of a full cycles=${new.cycles} minors=${new.minors} peak_kb=${new.peak_kb}; regime off cycles=${off.cycles} peak_kb=${off.peak_kb}')
 	assert wide.minors > 0 && new.minors > 0
