@@ -2203,6 +2203,13 @@ fn vgc_minor_cards() {
 					plo += vgc_page_size
 					continue
 				}
+				// https://github.com/cx-home/v/issues/155 slice 1 (prototype): the page's bits, read
+				// before the clear — the old objects under a set bit alone are scanned
+				mut gbits := [8]u64{} // vgc_page_card_words is 2 (an 8 KB page)
+				cw := unsafe { &u64(voidptr(c)) }
+				for wi in 0 .. vgc_page_card_words {
+					gbits[wi] = unsafe { cw[wi] }
+				}
 				vgc_page_cards_zero(c)
 				pg_lo := plo
 				plo += vgc_page_size
@@ -2225,6 +2232,45 @@ fn vgc_minor_cards() {
 					spans++
 				}
 				elem := usize(span.elem_size)
+				if vgc_minor_cards_sel {
+					for wi in 0 .. vgc_page_card_words {
+						mut bits := gbits[wi]
+						for bits != 0 {
+							g := usize(C.vgc_ctz64(bits)) + usize(wi) * 64
+							bits &= bits - 1
+							glo := pg_lo + (g << vgc_wb_gran_shift)
+							if glo < span.base {
+								continue
+							}
+							mut glo_i := u32((glo - span.base) / elem)
+							if glo_i < done {
+								glo_i = done
+							}
+							mut ghi := u32((glo + (usize(1) << vgc_wb_gran_shift) - 1 - span.base) / elem)
+							if ghi >= span.nelems {
+								ghi = span.nelems - 1
+							}
+							if glo_i > ghi {
+								continue
+							}
+							for idx := glo_i; idx <= ghi; idx++ {
+								b := idx >> 3
+								m := u8(1) << (idx & 7)
+								if unsafe { span.alloc_bits[b] & span.mark_bits[b] & m } == 0 {
+									continue
+								}
+								olo := span.base + usize(idx) * elem
+								$if vgc_cm_verify ? {
+									vgc_cmv_shadow_obj(span, olo, olo + elem)
+								}
+								vgc_scan_range(olo, olo + elem, 0)
+								objs++
+							}
+							done = ghi + 1
+						}
+					}
+					continue
+				}
 				// the old objects overlapping the page: from the one holding its
 				// first byte to the one holding its last
 				mut lo := u32(0)
