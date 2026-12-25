@@ -5528,6 +5528,10 @@ pub fn vgc_init() {
 		if yrc_env != unsafe { nil } {
 			vgc_young_run_cap = C.atoll(yrc_env) != 0
 		}
+		// https://github.com/cx-home/v/issues/121 S5 (scratch): the parts of every cycle, trace off
+		if C.getenv(c'VGC_S5_PROBE') != unsafe { nil } {
+			vgc_s5_probe = true
+		}
 		// https://github.com/cx-home/v/issues/121 S2: 0 = a run's shares do not follow the cycles' cost
 		ycs_env := C.getenv(c'VGC_YOUNG_COST_SHARE')
 		if ycs_env != unsafe { nil } {

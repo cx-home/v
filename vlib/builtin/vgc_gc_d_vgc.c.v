@@ -152,7 +152,7 @@ __global vgc_instr_buf = &u64(unsafe { nil })
 
 @[noinline]
 fn vgc_instr_now() u64 {
-	if vgc_gctrace < 2 {
+	if vgc_gctrace < 2 && !vgc_s5_probe {
 		return vgc_instr_tag
 	}
 	$if macos {
@@ -3554,7 +3554,10 @@ fn vgc_stack_ref_one(a usize, young bool) u64 {
 // card walk and vgc_young_cards_test read.
 __global vgc_young_age_objs = &usize(unsafe { nil })
 __global vgc_young_age_cap = u64(0)
-__global vgc_s5 = [16]u64{} // S5 probe (scratch): instruction points inside the count part
+__global vgc_s5 = [16]u64{}
+// VGC_S5_PROBE=1 (scratch): the parts of every cycle in instructions on one line, with the trace off
+// (VGC_GCTRACE unset), so no part holds the trace's own writes
+__global vgc_s5_probe = false // S5 probe (scratch): instruction points inside the count part
 __global vgc_young_age_n = u64(0)
 // the objects the last cycle's end noted
 __global vgc_young_age_noted = u64(0)
@@ -4975,6 +4978,46 @@ fn vgc_cm_bg_main() {
 // test per cycle when off).
 @[markused]
 fn vgc_gctrace_emit() {
+	if vgc_s5_probe && vgc_gctrace < 2 {
+		e := vgc_instr_now()
+		C.vgc__ws(c'[s5p ')
+		C.vgc__wdec(u64(vgc_heap.gc_cycle))
+		C.vgc__ws(if vgc_minor_this_cycle { c'] minor clear=' } else { c'] full clear=' })
+		C.vgc__wdec(u64(vgc_phi[1] - vgc_phi[0]))
+		C.vgc__ws(c' susp=')
+		C.vgc__wdec(u64(vgc_phi[2] - vgc_phi[1]))
+		C.vgc__ws(c' data=')
+		C.vgc__wdec(u64(vgc_phi[3] - vgc_phi[2]))
+		C.vgc__ws(c' stacks=')
+		C.vgc__wdec(u64(vgc_phi[4] - vgc_phi[3]))
+		C.vgc__ws(c' mark=')
+		C.vgc__wdec(u64(vgc_phi[5] - vgc_phi[4]))
+		C.vgc__ws(c' count=')
+		C.vgc__wdec(u64(vgc_phi[6] - vgc_phi[5]))
+		C.vgc__ws(c' pre.perm=')
+		C.vgc__wdec(u64(vgc_s5[9] - vgc_s5[8]))
+		C.vgc__ws(c' walk=')
+		C.vgc__wdec(u64(vgc_s5[1] - vgc_s5[0]))
+		C.vgc__ws(c' cardsclear=')
+		C.vgc__wdec(u64(vgc_s5[3] - vgc_s5[2]))
+		C.vgc__ws(c' agenote=')
+		C.vgc__wdec(u64(vgc_s5[5] - vgc_s5[4]))
+		C.vgc__ws(c' wbset=')
+		C.vgc__wdec(u64(vgc_s5[6] - vgc_s5[5]))
+		C.vgc__ws(c' sweep=')
+		C.vgc__wdec(u64(vgc_phi[7] - vgc_phi[6]))
+		C.vgc__ws(c' end=')
+		C.vgc__wdec(u64(e - vgc_phi[7]))
+		C.vgc__ws(c' end.fixup=')
+		C.vgc__wdec(u64(vgc_s5[11] - vgc_s5[10]))
+		C.vgc__ws(c' end.trigger=')
+		C.vgc__wdec(u64(vgc_s5[12] - vgc_s5[11]))
+		C.vgc__ws(c' all=')
+		C.vgc__wdec(u64(e - vgc_phi[0]))
+		C.vgc__ws(c' point=')
+		C.vgc__wdec(u64(vgc_instr_now() - e))
+		C.vgc__ws(c'\n')
+	}
 	if vgc_gctrace == 0 {
 		return
 	}
