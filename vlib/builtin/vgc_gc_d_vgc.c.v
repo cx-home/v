@@ -4949,7 +4949,7 @@ fn vgc_gctrace_emit() {
 		// libc's locale lock; vgc_gctrace_stop_safe_test)
 		C.vgc_gctrace_pace(u64(vgc_heap.gc_cycle), u64(vgc_trace_pace_nt), u64(vgc_acct_threads),
 			u64(vgc_acct_threads_prev), u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads)),
-			vgc_trace_cores, u64(vgc_pace_threads), u64(if vgc_trace_pace_one { 1 } else { 0 }))
+			vgc_trace_cores, vgc_trace_run, u64(vgc_pace_threads), u64(if vgc_trace_pace_one { 1 } else { 0 }))
 	}
 	if vgc_gctrace >= 2 {
 		// cx-examples#249: what the trigger did not see in the interval this stop ended
@@ -9724,16 +9724,55 @@ fn vgc_acct_stop_max() u64 {
 // shared spans and the blocked rule read every allocating thread (vgc_acct_threads). A smaller
 // headroom costs collections, so such a program pays CPU for the memory.
 @[inline]
-fn vgc_take_turns(cpu_ns u64, interval_ns u64, pct u64) bool {
-	return pct > 0 && cpu_ns > 0 && interval_ns > 0 && cpu_ns * 100 < interval_ns * pct
+fn vgc_take_turns(run_pct u64, pct u64) bool {
+	return pct > 0 && run_pct < pct
 }
 
 // vgc_turns_busy says whether threads that take turns kept nine tenths of a core busy: one of them
 // always ran, so they were not blocked, however many wait for their turn (vgc_mutators_blocked asks
 // for a quarter of a core from each).
 @[inline]
-fn vgc_turns_busy(cpu_ns u64, interval_ns u64) bool {
-	return cpu_ns * 10 >= interval_ns * 9
+fn vgc_turns_busy(run_pct u64) bool {
+	return run_pct >= 90
+}
+
+// vgc_run_pct is the time the allocating threads (vgc_acct_threads' rule) were not parked in a
+// GC-safe wait over the interval from vgc_gc_last_end to vgc_gc_t0, summed and in percent of the interval.
+// World stopped.
+fn vgc_run_pct(floor u64) u64 {
+	if vgc_gc_t0 <= vgc_gc_last_end {
+		return 0
+	}
+	wall := i64((vgc_gc_t0 - vgc_gc_last_end) / 1000)
+	if wall < 1 {
+		return 0
+	}
+	t0 := u32(vgc_gc_t0 / 1000)
+	mut run := i64(0)
+	for i in 0 .. vgc_heap.ncaches {
+		c := unsafe { vgc_cache(i) }
+		if !c.registered || c.prev_bytes < floor
+			|| !vgc_acct_share(c.stop_bytes, vgc_acct_stop_top, vgc_acct_share_div) {
+			continue
+		}
+		mut p := i64(int(if c.parked_open { c.parked_us + t0 } else { c.parked_us }))
+		if p < 0 {
+			p = 0 // entered while this stop was being made
+		}
+		if p < wall {
+			run += wall - p
+		}
+	}
+	return u64(run * 100 / wall)
+}
+
+// vgc_run_reset starts the next interval's count at `now` (ns). World stopped.
+fn vgc_run_reset(now u64) {
+	for i in 0 .. vgc_heap.ncaches {
+		unsafe {
+			vgc_cache(i).parked_us = if vgc_cache(i).parked_open { u32(0) - u32(now / 1000) } else { u32(0) }
+		}
+	}
 }
 
 // vgc_turns_wait_next is the score, after one more stop, of stops that found the allocating
@@ -9755,19 +9794,17 @@ fn vgc_turns_wait_next(score int, waits bool) int {
 // vgc_take_turns_selftest checks the rules above (bench/parallel-alloc/vgc_pace_turns_test.v):
 // 0 = ok, else the number of the first failed case.
 pub fn vgc_take_turns_selftest() u32 {
-	ms := u64(1000 * 1000)
-	if !vgc_take_turns(103 * ms, 100 * ms, 115) || !vgc_take_turns(5 * ms, 100 * ms, 115) {
+	if !vgc_take_turns(103, 120) || !vgc_take_turns(5, 120) {
 		return 1
 	}
-	if vgc_take_turns(124 * ms, 100 * ms, 115) || vgc_take_turns(115 * ms, 100 * ms, 115) {
+	if vgc_take_turns(200, 120) || vgc_take_turns(120, 120) {
 		return 2
 	}
 	// off, no process clock, no interval
-	if vgc_take_turns(100 * ms, 100 * ms, 0) || vgc_take_turns(0, 100 * ms, 115)
-		|| vgc_take_turns(100 * ms, 0, 115) {
+	if vgc_take_turns(100, 0) {
 		return 3
 	}
-	if !vgc_turns_busy(95 * ms, 100 * ms) || vgc_turns_busy(82 * ms, 100 * ms) {
+	if !vgc_turns_busy(95) || vgc_turns_busy(82) {
 		return 4
 	}
 	// one stop in ten busy: over the line and staying there; six waits between two busy stops: never
@@ -10804,14 +10841,15 @@ fn vgc_update_trigger() {
 	if vgc_gc_t0 > vgc_gc_last_end {
 		turns_wall = vgc_gc_t0 - vgc_gc_last_end
 	}
+	run_pct := vgc_run_pct(vgc_acct_flush_min)
 	nt_all := nt
 	if nt_all > 1 || vgc_acct_threads > 1 {
 		all := if vgc_acct_threads > nt_all { vgc_acct_threads } else { nt_all }
 		vgc_turns_wait = vgc_turns_wait_next(vgc_turns_wait, vgc_mutators_blocked(turns_cpu,
-			turns_wall, all, true) && !vgc_turns_busy(turns_cpu, turns_wall))
+			turns_wall, all, true) && !vgc_turns_busy(run_pct))
 	}
 	turns := vgc_heap.gc_cycle > 0 && vgc_turns_wait < vgc_turns_wait_line
-		&& vgc_take_turns(turns_cpu, turns_wall, vgc_turns_pct)
+		&& vgc_take_turns(run_pct, vgc_turns_pct)
 	vgc_pace_threads_prev = vgc_pace_threads
 	vgc_pace_threads = vgc_acct_threads
 	if turns {
@@ -10848,6 +10886,7 @@ fn vgc_update_trigger() {
 	vgc_paced_one = one
 	vgc_trace_pace_nt = nt
 	vgc_trace_cores = if turns_wall > 0 { turns_cpu * 100 / turns_wall } else { u64(0) }
+	vgc_trace_run = run_pct
 	vgc_trace_pace_one = one
 	if vgc_headroom_adaptive_floor && !vgc_headroom_pinned && vgc_headroom_live_pct > 0 {
 		// cx-home/v#14, cx-private#1886: ONE allocating thread paces to Go's
@@ -10972,7 +11011,7 @@ fn vgc_update_trigger() {
 		}
 		// threads that take turns and keep a core busy between them (vgc_turns_busy) are not blocked:
 		// their dear reading holds hr where it is, and the one-thread lift below may take it
-		blocked_busy := blocked && turns && vgc_turns_busy(mut_cpu, interval)
+		blocked_busy := blocked && turns && vgc_turns_busy(run_pct)
 		expensive := over && !blocked
 		cheap := (blocked && !(blocked_busy && over)) || (!over && cost * vgc_overhead_shrink_div < interval)
 		if expensive {
@@ -11132,6 +11171,7 @@ fn vgc_update_trigger() {
 		vgc_headroom = hr
 	}
 	vgc_gc_last_end = now
+	vgc_run_reset(now)
 	vgc_gc_proc_cpu_end = C.vgc_process_cpu_ns()
 
 	// https://github.com/cx-home/cx-private/issues/2052: the marked bytes in large

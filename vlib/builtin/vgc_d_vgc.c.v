@@ -141,7 +141,7 @@ fn C.vgc_real_sp() usize // actual SP register (see vgc_platform.h)
 fn C.vgc_captured_regs_contain(val usize) int // #58 forensic: parked-regs search
 fn C.vgc_slot_is_acked(idx int) int // #58 forensic: is this slot parked in the suspend handler?
 fn C.vgc_gctrace_line(cycle u64, marked u64, goal u64, narenas u64, nspans u64, lthreads u64, headroom_kb u64, pause_us u64, pool_kb u64, trimmed_kb u64, merged_kb u64) // VGC_GCTRACE=1 per-cycle line
-fn C.vgc_gctrace_pace(cycle u64, nt u64, acct u64, prev u64, live u64, cores u64, paced u64, one u64) // VGC_GCTRACE=2 pace line, stop-safe
+fn C.vgc_gctrace_pace(cycle u64, nt u64, acct u64, prev u64, live u64, cores u64, run u64, paced u64, one u64) // VGC_GCTRACE=2 pace line, stop-safe
 fn C.vgc_gctrace_unseen(cycle u64, kb u64, max_kb u64, flush_kb u64) // VGC_GCTRACE=2 unseen line, stop-safe
 fn C.vgc_gctrace_lfree(cycle u64, n u64, kb u64, pooled u64) // VGC_GCTRACE=2 lfree line, stop-safe
 fn C.vgc_gctrace_gate(cycle u64, probe u64, marked u64, live u64, goal u64) // VGC_GCTRACE=1 grow-gate line (cx-private#1916)
@@ -455,6 +455,13 @@ mut:
 	tiny_allocs usize
 	// Thread info
 	registered bool
+	// https://github.com/cx-home/cx-platform-agent/issues/117: the microseconds this thread has
+	// spent in GC-safe waits since the last stop, modulo 2^32 (vgc_run_pct). While `parked_open`
+	// (inside a region) the entry's time is subtracted and the exit's not yet added. The owner writes
+	// both; the collector reads and resets them with the world stopped. In the padding: the slot
+	// is held to nine lines (vgc_thread_slot_size_test)
+	parked_open bool
+	parked_us   u32
 	stack_base usize // fixed stack boundary for this thread
 	stack_lo   usize // lowest stack address (for root scanning)
 	stack_hi   usize // highest stack address
@@ -5841,6 +5848,9 @@ fn vgc_register_thread_opt(wait bool) bool {
 		vgc_cache(idx).cov_req = false
 		vgc_cache(idx).cov_susp = false
 		vgc_cache(idx).finished = false
+		// the time before the thread's birth is no running time (vgc_run_pct)
+		vgc_cache(idx).parked_open = false
+		vgc_cache(idx).parked_us = u32(C.vgc_now_ns() / 1000) - u32(vgc_gc_last_end / 1000)
 		// cx #316: a reused slot must not inherit the previous owner's safe-region
 		// state — a stale safe==1 would exempt the NEW thread from suspension with
 		// a dead range; a stale snapshot would pin the old owner's objects.
@@ -11025,7 +11035,7 @@ __global vgc_acct_stop_top = u64(0)
 // https://github.com/cx-home/cx-platform-agent/issues/117: allocating threads that together used
 // under this percent of one core since the last stop take turns, and pace as one (vgc_take_turns
 // doc); 0 = they pace by their number alone, as before (VGC_TURNS_PCT)
-__global vgc_turns_pct = u64(115)
+__global vgc_turns_pct = u64(120)
 // vgc_acct_threads as the headroom is paced by it, at the last stop and the one before
 __global vgc_pace_threads = int(0)
 // the score of the stops that found the allocating threads mostly waiting (vgc_turns_wait_next)
@@ -11115,6 +11125,7 @@ pub fn vgc_pace_window_selftest() u32 {
 // cx-home/v#62: the last cycle's pacing answer and stamp count, for VGC_GCTRACE's pace line
 __global vgc_trace_pace_nt = int(0)
 __global vgc_trace_cores = u64(0)
+__global vgc_trace_run = u64(0)
 // cx-examples#249: the large objects freed explicitly since the last collection — their count,
 // their spans' bytes, and the spans the free pooled itself (VGC_GCTRACE=2's lfree line;
 // vgc_large_free_probe)
@@ -12662,6 +12673,8 @@ fn vgc_safe_region_enter_with(entry_regs voidptr) {
 	}
 	vgc_safe_cache_flush(cache_idx)
 	unsafe {
+		vgc_cache(cache_idx).parked_us -= u32(C.vgc_now_ns() / 1000)
+		vgc_cache(cache_idx).parked_open = true
 		C.vgc_safe_enter_spill(&vgc_cache(cache_idx).safe, &vgc_cache(cache_idx).stack_lo,
 			&vgc_cache(cache_idx).stack_hi, vgc_cache(cache_idx).stack_base, &usize(entry_regs),
 			&vgc_cache(cache_idx).safe_regs[0], vgc_safe_spill_words)
@@ -12837,6 +12850,10 @@ fn vgc_safe_region_exit() {
 	}
 	unsafe {
 		C.vgc_safe_exit_handshake(&vgc_cache(cache_idx).safe, &vgc_heap.gc_stop_flag)
+		if vgc_cache(cache_idx).parked_open {
+			vgc_cache(cache_idx).parked_us += u32(C.vgc_now_ns() / 1000)
+			vgc_cache(cache_idx).parked_open = false
+		}
 		for w in 0 .. vgc_safe_spill_words {
 			vgc_cache(cache_idx).safe_regs[w] = 0
 		}

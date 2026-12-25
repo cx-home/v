@@ -3855,13 +3855,14 @@ static void vgc_gctrace_line(uint64_t cycle, uint64_t marked, uint64_t goal,
 // formatter takes libc's locale lock, which a stopped mutator may hold (inet_ntop4's snprintf
 // in an HTTP handler), and the stop then waits on it for good.
 static void vgc_gctrace_pace(uint64_t cycle, uint64_t nt, uint64_t acct, uint64_t prev,
-                             uint64_t live, uint64_t cores, uint64_t paced, uint64_t one) {
+                             uint64_t live, uint64_t cores, uint64_t run, uint64_t paced, uint64_t one) {
     vgc__ws("[gc "); vgc__wdec(cycle);
     vgc__ws("] pace nt="); vgc__wdec(nt);
     vgc__ws(" acct="); vgc__wdec(acct);
     vgc__ws(" prev="); vgc__wdec(prev);
     vgc__ws(" live="); vgc__wdec(live);
     vgc__ws(" cores="); vgc__wdec(cores);
+    vgc__ws(" run="); vgc__wdec(run);
     vgc__ws(" paced="); vgc__wdec(paced);
     vgc__ws(" one="); vgc__wdec(one);
     vgc__ws("\n");
