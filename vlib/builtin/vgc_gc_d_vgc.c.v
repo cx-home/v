@@ -9749,7 +9749,8 @@ fn vgc_apart_stop(run_pct u64, cores_pct u64, counted int, pct u64) bool {
 		return true
 	}
 	few := 25 * u64(counted)
-	return cores_pct < 90 && cores_pct < few && (run_pct < few || run_pct >= pct)
+	in_turns := counted < 4 && run_pct >= few && run_pct < pct
+	return cores_pct < 90 && cores_pct < few && !in_turns
 }
 
 @[inline]
