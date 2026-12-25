@@ -1401,11 +1401,14 @@ __global vgc_headroom_adaptive_floor = true
 __global vgc_headroom_floor_lo = u64(2) * 1024 * 1024
 // The several-thread adaptive floor's scale, in percent of the marked set
 // (https://github.com/cx-home/v/issues/143 S3, DESIGN-143 part 2): clamp(pct x marked,
-// vgc_several_floor_lo, vgc_headroom_live_floor). It is the headroom a program with several
+// vgc_several_floor_lo, vgc_headroom_live_floor), with the small-goal term of
+// vgc_several_small_goal (below) under it. It is the headroom a program with several
 // allocating threads rests at while its collections are cheap, and the base the per-thread
 // scaling multiplies. cx-platform-xap 58's program (two threads, 58 % and 42 % of the bytes)
 // marks 0.7 to 2.8 MB: at 200 its goal is 3 x the marked set, 8.5 MB at the top, all of it
-// resident at the peak; at 100 it is 2 x, where GOGC=100 holds it anyway. A marked set at the
+// resident at the peak; at 100 it is 2 x, where GOGC=100 holds it anyway (since
+// https://github.com/cx-home/v/issues/95 S4 only at 2 MB marked and over: under it the
+// small-goal term keeps the goal at 3 x, then at 4 MB). A marked set at the
 // live floor (32 MB) or over reads the same floor at any percent of 100 or more.
 // Default 100 since design-v143b's judgment of the quiet 200 / 150 / 100 table
 // (https://github.com/cx-home/v/issues/143#issuecomment-8013276179): xap 58 at 40,000 acts
@@ -1416,12 +1419,15 @@ __global vgc_several_base_pct = u64(100)
 
 // vgc_several_small_goal (https://github.com/cx-home/v/issues/95 S4): a cycle paced as several
 // threads whose goal would be under this many bytes keeps the base at 200 % of marked (the rule
-// before S3), capped so that marked + base stays at or under it; above it the base is
-// vgc_several_base_pct % of marked. VGC_SEVERAL_SMALL_GOAL_KB=<n> overrides (0 = off).
+// before S3), capped so that marked + base stays at or under it, and never under
+// vgc_several_base_pct % of marked: base = max(pct % x marked, min(2 x marked, this - marked)).
+// At a marked set of this many bytes or more the base is vgc_several_base_pct % of marked alone.
+// It bounds the base, not the goal: the per-thread scaling still multiplies the base.
+// VGC_SEVERAL_SMALL_GOAL_KB=<n> overrides (0 = off).
 __global vgc_several_small_goal = u64(4 * 1024 * 1024)
 
 // vgc_several_floor_lo answers the low clamp of the several-thread adaptive floor
-// clamp(vgc_several_base_pct % of marked, lo, live_floor) for a cycle that marked `marked` bytes with `threads`
+// clamp(max(vgc_several_base_pct % of marked, the small-goal term), lo, live_floor) for a cycle that marked `marked` bytes with `threads`
 // allocating threads: up to vgc_small_live_threads over a live set under the small-live
 // bound (vgc_small_live) take half of vgc_headroom_floor_lo, never under the one-thread
 // clamp lo1 (https://github.com/cx-home/cx-examples/issues/249); more threads keep the
