@@ -8044,6 +8044,11 @@ fn vgc_mark_scan_obj(obj_addr usize, w int, mut cur VGC_ScanCur) {
 	last := hi - sizeof(usize) // a word at addr <= last ends by hi
 	alo := vgc_arena_lo
 	alen := vgc_arena_hi - alo
+	// https://github.com/cx-home/v/issues/121 S5b: no arena lies in the gap
+	glo := vgc_gap_lo
+	glen := vgc_arena_gap_len(glo)
+	g2lo := vgc_nursery_end
+	g2len := vgc_arena_gap2_len(vgc_gap_hi)
 	mut addr := (obj_addr + sizeof(usize) - 1) & ~(usize(sizeof(usize)) - 1)
 	for addr <= last {
 		mut val := C.vgc_load_word(addr)
@@ -8056,6 +8061,12 @@ fn vgc_mark_scan_obj(obj_addr usize, w int, mut cur VGC_ScanCur) {
 				val = vgc_closure_ctx_of(val)
 			}
 			if val - alo >= alen {
+				continue
+			}
+			if val - glo < glen || val - g2lo < g2len {
+				if tr >= 2 {
+					vgc_gap_skips++
+				}
 				continue
 			}
 			ai := vgc_find_arena(val)
