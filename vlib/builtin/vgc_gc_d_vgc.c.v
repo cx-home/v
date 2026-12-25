@@ -594,16 +594,23 @@ fn vgc_gc_start() {
 	C.vgc_atomic_store_u32(&vgc_force_full, 0)
 
 	// Compute live bytes from mark bits
+	vgc_s5[0] = vgc_instr_now()
 	marked := vgc_count_marked()
+	vgc_s5[1] = vgc_instr_now()
+	vgc_s5[2] = vgc_s5[1]
+	vgc_s5[3] = vgc_s5[1]
 	// cx-home/v#56 lever 12: a full cycle arms the young regime by its marked
 	// set (vgc_young_end), then the gate's range is set under the stop
 	if !vgc_minor_this_cycle {
 		vgc_young_end(marked)
 	}
+	vgc_s5[4] = vgc_instr_now()
 	if vgc_young_mode != 0 {
 		vgc_young_age_note() // cx-home/v#114: the next minor scans what it notes
 	}
+	vgc_s5[5] = vgc_instr_now()
 	vgc_wb_set(vgc_wb_regime())
+	vgc_s5[6] = vgc_instr_now()
 	vgc_ph[6] = C.vgc_now_ns()
 	vgc_phi[6] = vgc_instr_now()
 	vgc_mark_adapt(marked) // cx-home/v#16: the next cycle's marker count
@@ -2082,10 +2089,13 @@ fn vgc_young_end(marked u64) {
 	if vgc_young_mode == 0 {
 		return
 	}
+	vgc_s5[1] = vgc_instr_now()
 	if vgc_gctrace >= 2 {
 		vgc_young_cards_last = vgc_cards_count()
 	}
+	vgc_s5[2] = vgc_instr_now()
 	vgc_cards_clear()
+	vgc_s5[3] = vgc_instr_now()
 	// cx-home/v#56 lever 12: armed for the cycles after this full only while
 	// its marked set (the live set) reads under the bound (vgc_young_live_max)
 	vgc_young_on = if vgc_young_live_max == 0 || marked < vgc_young_live_max {
@@ -3565,6 +3575,7 @@ fn vgc_stack_ref_one(a usize, young bool) u64 {
 // card walk and vgc_young_cards_test read.
 __global vgc_young_age_objs = &usize(unsafe { nil })
 __global vgc_young_age_cap = u64(0)
+__global vgc_s5 = [8]u64{} // S5 probe (scratch): instruction points inside the count part
 __global vgc_young_age_n = u64(0)
 // the objects the last cycle's end noted
 __global vgc_young_age_noted = u64(0)
@@ -4734,12 +4745,19 @@ fn vgc_cm_finish(self_idx int) {
 	vgc_own_forced = C.vgc_atomic_load_u32(&vgc_force_full) != 0
 	C.vgc_atomic_store_u32(&vgc_force_full, 0)
 
+	vgc_s5[0] = vgc_instr_now()
 	marked := vgc_count_marked()
+	vgc_s5[1] = vgc_instr_now()
+	vgc_s5[2] = vgc_s5[1]
+	vgc_s5[3] = vgc_s5[1]
 	vgc_young_end(marked) // cx-home/v#56 lever 12: armed by the marked set
+	vgc_s5[4] = vgc_instr_now()
 	if vgc_young_mode != 0 {
 		vgc_young_age_note() // cx-home/v#114: the next minor scans what it notes
 	}
+	vgc_s5[5] = vgc_instr_now()
 	vgc_wb_set(vgc_wb_regime()) // cx-home/v#15: the permanent regime stays
+	vgc_s5[6] = vgc_instr_now()
 	// https://github.com/cx-home/v/issues/124: the middle's barrier set span.dirty with
 	// no card, and a barrier call a mutator was stopped in lands after this stop —
 	// the next re-scan visits every span (vgc_quiet_bits doc)
@@ -5141,6 +5159,23 @@ fn vgc_gctrace_emit() {
 		C.vgc__wdec(u64(vgc_phi[5] - vgc_phi[11]))
 		C.vgc__ws(c') count=')
 		C.vgc__wdec(u64(vgc_phi[6] - vgc_phi[5]))
+		C.vgc__ws(c' [s5 pre=')
+		C.vgc__wdec(u64(vgc_s5[0] - vgc_phi[5]))
+		C.vgc__ws(c' walk=')
+		C.vgc__wdec(u64(vgc_s5[1] - vgc_s5[0]))
+		C.vgc__ws(c' cardscount=')
+		C.vgc__wdec(u64(vgc_s5[2] - vgc_s5[1]))
+		C.vgc__ws(c' cardsclear=')
+		C.vgc__wdec(u64(vgc_s5[3] - vgc_s5[2]))
+		C.vgc__ws(c' yend=')
+		C.vgc__wdec(u64(vgc_s5[4] - vgc_s5[3]))
+		C.vgc__ws(c' agenote=')
+		C.vgc__wdec(u64(vgc_s5[5] - vgc_s5[4]))
+		C.vgc__ws(c' wbset=')
+		C.vgc__wdec(u64(vgc_s5[6] - vgc_s5[5]))
+		C.vgc__ws(c' post=')
+		C.vgc__wdec(u64(vgc_phi[6] - vgc_s5[6]))
+		C.vgc__ws(c']')
 		C.vgc__ws(c' sweep=')
 		C.vgc__wdec(u64(vgc_phi[7] - vgc_phi[6]))
 		C.vgc__ws(c' end=')
