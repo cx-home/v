@@ -2349,6 +2349,27 @@ __global vgc_minor_share_shift = u32(0)
 // by the cost rule's vgc_minor_share_room_max alone.
 __global vgc_young_run_goal = 2
 
+// https://github.com/cx-home/v/issues/121 S6a: the data root scan's word loop tests its eight
+// words a pass in vector registers where the target has them (arm64: vgc_word_candidates_vec,
+// vgc_platform.h); a pass with a candidate falls to the scalar pass, so the answers are the
+// same. VGC_DATA_VEC=0: the scalar pass alone, as before. vgc_word_candidates_test.v.
+__global vgc_data_vec = true
+
+// vgc_word_candidates_selftest: 0, or the number of the first case where the vector pass and
+// the scalar pass of the data root scan's word loop disagreed (vgc_word_candidates_test.v)
+pub fn vgc_word_candidates_selftest() int {
+	return C.vgc_word_candidates_selftest()
+}
+
+fn C.vgc_word_candidates_selftest() int
+
+// vgc_word_candidates_vector: whether this build has the vector pass
+pub fn vgc_word_candidates_vector() bool {
+	return C.vgc_word_candidates_has_vec() != 0
+}
+
+fn C.vgc_word_candidates_has_vec() int
+
 // vgc_run_room_full: the most headroom the pacer gives one allocating thread's full cycle
 // at this marked set — the lifted bound of vgc_update_trigger (clamp(vgc_one_lift_pct_at x
 // marked, vgc_one_lift_lo(marked), vgc_headroom_live_floor)). Pure.
@@ -5629,6 +5650,11 @@ pub fn vgc_init() {
 		// https://github.com/cx-home/v/issues/121 S5 (scratch): the parts of every cycle, trace off
 		if C.getenv(c'VGC_S5_PROBE') != unsafe { nil } {
 			vgc_s5_probe = true
+		}
+		// https://github.com/cx-home/v/issues/121 S6a: 0 = the data root scan's scalar pass alone
+		dvec_env := C.getenv(c'VGC_DATA_VEC')
+		if dvec_env != unsafe { nil } {
+			vgc_data_vec = C.atoll(dvec_env) != 0
 		}
 		// https://github.com/cx-home/v/issues/121 S2b: 0 = a run keeps the full goal its first cycle recorded,
 		// 2 = it follows the pacer, 3 = and stays inside a full cycle's room

@@ -4590,6 +4590,194 @@ VGC_NO_ASAN VGC_STACK_SCAN_FN int vgc_word_candidates(uintptr_t a, uintptr_t hi,
     *next = hi;
     return n;
 }
+// https://github.com/cx-home/v/issues/121 S6a: vgc_word_candidates_vec — vgc_word_candidates with the
+// eight-word pass tested in vector registers first (arm64: two words a vector, both ranges exactly as
+// the scalar test: v - alo < span, v - blo < bspan; the four results are or-ed, reduced once, and the
+// pass branches once). A pass with any hit is read again by the scalar code of vgc_word_candidates'
+// pass, so the addresses written, their order and the cap's *next are the same. On cx's
+// string-of-page loop a collection's data scan reads 20,588 words and 5.9 % are candidates: the scalar
+// pass is 71 instructions for 8 words whether or not one hits. Other targets: the scalar function.
+#if defined(__aarch64__) && defined(__ARM_NEON) && (defined(__clang__) || defined(__GNUC__)) && !defined(__TINYC__)
+  #include <arm_neon.h>
+  #define VGC_WORD_VEC 1
+#else
+  #define VGC_WORD_VEC 0
+#endif
+static inline int vgc_word_candidates_has_vec(void) {
+    return VGC_WORD_VEC;
+}
+#if VGC_WORD_VEC
+VGC_NO_ASAN VGC_STACK_SCAN_FN int vgc_word_candidates_vec(uintptr_t a, uintptr_t hi, uintptr_t alo, uintptr_t ahi,
+                                           uintptr_t blo, uintptr_t bhi, uintptr_t* out, int cap, uintptr_t* next) {
+    const uintptr_t W = sizeof(uintptr_t);
+    const uintptr_t span = ahi > alo ? ahi - alo : 0;
+    const uintptr_t bspan = bhi > blo ? bhi - blo : 0;
+    if (cap < 1) {
+        *next = a;
+        return 0;
+    }
+    if (hi < a || hi - a < W || (span == 0 && bspan == 0)) {
+        *next = hi;
+        return 0;
+    }
+    const uint64x2_t valo = vdupq_n_u64((uint64_t)alo), vspan = vdupq_n_u64((uint64_t)span);
+    const uint64x2_t vblo = vdupq_n_u64((uint64_t)blo), vbspan = vdupq_n_u64((uint64_t)bspan);
+    int n = 0;
+    while (hi - a >= 8 * W) {
+        const uint64_t* q = (const uint64_t*)a;
+        const uint64x2_t x0 = vld1q_u64(q), x1 = vld1q_u64(q + 2), x2 = vld1q_u64(q + 4), x3 = vld1q_u64(q + 6);
+        const uint64x2_t h0 = vorrq_u64(vcltq_u64(vsubq_u64(x0, valo), vspan), vcltq_u64(vsubq_u64(x0, vblo), vbspan));
+        const uint64x2_t h1 = vorrq_u64(vcltq_u64(vsubq_u64(x1, valo), vspan), vcltq_u64(vsubq_u64(x1, vblo), vbspan));
+        const uint64x2_t h2 = vorrq_u64(vcltq_u64(vsubq_u64(x2, valo), vspan), vcltq_u64(vsubq_u64(x2, vblo), vbspan));
+        const uint64x2_t h3 = vorrq_u64(vcltq_u64(vsubq_u64(x3, valo), vspan), vcltq_u64(vsubq_u64(x3, vblo), vbspan));
+        const uint64x2_t any = vorrq_u64(vorrq_u64(h0, h1), vorrq_u64(h2, h3));
+        if (vmaxvq_u32(vreinterpretq_u32_u64(any)) != 0) {
+            // a hit in these eight words: the scalar pass of vgc_word_candidates, word for word
+            const uintptr_t* p = (const uintptr_t*)a;
+            for (unsigned k = 0; k < 8; k++) {
+                const uintptr_t v = p[k];
+                if ((v - alo < span) | (v - blo < bspan)) {
+                    out[n++] = a + k * W;
+                    if (n == cap) {
+                        *next = a + (k + 1) * W;
+                        return n;
+                    }
+                }
+            }
+        }
+        a += 8 * W;
+    }
+    for (; hi - a >= W; a += W) {
+        const uintptr_t v = *(const uintptr_t*)a;
+        if ((v - alo < span) | (v - blo < bspan)) {
+            out[n++] = a;
+            if (n == cap) {
+                *next = a + W;
+                return n;
+            }
+        }
+    }
+    *next = hi;
+    return n;
+}
+#else
+static inline int vgc_word_candidates_vec(uintptr_t a, uintptr_t hi, uintptr_t alo, uintptr_t ahi,
+                                          uintptr_t blo, uintptr_t bhi, uintptr_t* out, int cap, uintptr_t* next) {
+    return vgc_word_candidates(a, hi, alo, ahi, blo, bhi, out, cap, next);
+}
+#endif
+// vgc_word_candidates_selftest: 0, or the number of the first case where vgc_word_candidates_vec and
+// vgc_word_candidates did not write the same out[] and *next (vgc_word_candidates_test.v). Cases: the
+// ranges' edges (lo - 1, lo, hi - 1, hi of both) among zeros at every place of a pass; 10,003 random
+// words (one in eight inside a range) at caps 1, 7 and 64, with and without the second range, from
+// every start of the first pass.
+static int vgc_word_candidates_same(const uintptr_t* buf, size_t words, uintptr_t alo, uintptr_t ahi,
+                                    uintptr_t blo, uintptr_t bhi, int cap) {
+    uintptr_t o1[64], o2[64];
+    uintptr_t a1 = (uintptr_t)buf, a2 = a1;
+    const uintptr_t hi = a1 + words * sizeof(uintptr_t);
+    size_t total = 0;
+    for (;;) {
+        uintptr_t n1 = hi, n2 = hi;
+        const int c1 = vgc_word_candidates(a1, hi, alo, ahi, blo, bhi, o1, cap, &n1);
+        const int c2 = vgc_word_candidates_vec(a2, hi, alo, ahi, blo, bhi, o2, cap, &n2);
+        if (c1 != c2 || n1 != n2) {
+            return 0;
+        }
+        for (int k = 0; k < c1; k++) {
+            if (o1[k] != o2[k]) {
+                return 0;
+            }
+        }
+        total += (size_t)c1;
+        if (n1 >= hi || n1 <= a1) {
+            break;
+        }
+        a1 = n1;
+        a2 = n2;
+    }
+    // the scalar function against the definition, so two wrong passes cannot agree
+    size_t want = 0;
+    const uintptr_t span = ahi > alo ? ahi - alo : 0, bspan = bhi > blo ? bhi - blo : 0;
+    for (size_t k = 0; k < words; k++) {
+        want += (buf[k] - alo < span) || (buf[k] - blo < bspan);
+    }
+    return total == want;
+}
+static int vgc_word_candidates_selftest_on(uintptr_t* buf, int words);
+static int vgc_word_candidates_selftest(void) {
+    enum { VGC_WCS_N = 10003 };
+    // not a static array: the data segments are the scan's own input
+    uintptr_t* buf = (uintptr_t*)malloc(VGC_WCS_N * sizeof(uintptr_t));
+    if (buf == NULL) {
+        return 9;
+    }
+    const int r = vgc_word_candidates_selftest_on(buf, VGC_WCS_N);
+    free(buf);
+    return r;
+}
+static int vgc_word_candidates_selftest_on(uintptr_t* buf, int words) {
+    const uintptr_t alo = (uintptr_t)0x100000000ULL, ahi = alo + (uintptr_t)0x4000000ULL;
+    const uintptr_t blo = (uintptr_t)0x700000000000ULL, bhi = blo + (uintptr_t)0x10000ULL;
+    const uintptr_t edges[8] = {alo - 1, alo, ahi - 1, ahi, blo - 1, blo, bhi - 1, bhi};
+    // the edges, one at a time at each place of two passes and a tail
+    for (int e = 0; e < 8; e++) {
+        for (int at = 0; at < 19; at++) {
+            for (int k = 0; k < 19; k++) {
+                buf[k] = 0;
+            }
+            buf[at] = edges[e];
+            if (!vgc_word_candidates_same(buf, 19, alo, ahi, blo, bhi, 64)) {
+                return 1;
+            }
+            // the second range empty: its edges are no candidates
+            if (!vgc_word_candidates_same(buf, 19, alo, ahi, 0, 0, 64)) {
+                return 2;
+            }
+        }
+    }
+    // all eight edges in one pass, at caps that end inside it
+    for (int k = 0; k < 19; k++) {
+        buf[k] = k < 8 ? edges[k] : (k < 16 ? edges[15 - k] : 0);
+    }
+    for (int cap = 1; cap <= 9; cap++) {
+        if (!vgc_word_candidates_same(buf, 19, alo, ahi, blo, bhi, cap)) {
+            return 3;
+        }
+    }
+    // random words
+    uint64_t x = 0x9E3779B97F4A7C15ULL;
+    for (int k = 0; k < words; k++) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        const uint64_t r = x >> 8;
+        switch (x & 15) {
+        case 0: buf[k] = alo + (uintptr_t)(r % (ahi - alo)); break;
+        case 1: buf[k] = blo + (uintptr_t)(r % (bhi - blo)); break;
+        case 2: buf[k] = 0; break;
+        case 3: buf[k] = (uintptr_t)(r & 0xffff); break;
+        case 4: buf[k] = alo - 1 - (uintptr_t)(r & 0xff); break;
+        case 5: buf[k] = ahi + (uintptr_t)(r & 0xff); break;
+        default: buf[k] = (uintptr_t)x; break;
+        }
+    }
+    const int caps[3] = {1, 7, 64};
+    for (int c = 0; c < 3; c++) {
+        for (int start = 0; start < 9; start++) {
+            if (!vgc_word_candidates_same(buf + start, words - start, alo, ahi, blo, bhi, caps[c])) {
+                return 4;
+            }
+            if (!vgc_word_candidates_same(buf + start, words - start, alo, ahi, 0, 0, caps[c])) {
+                return 5;
+            }
+            if (!vgc_word_candidates_same(buf + start, words - start, 0, 0, blo, bhi, caps[c])) {
+                return 6;
+            }
+        }
+    }
+    return 0;
+}
 // cx-home/v#105 R5: vgc_stack_candidates2 reads the words once for two ranges, [alo, ahi) (the arenas'
 // bounds) and [blo, bhi) (the closure range; empty when no closure exists), instead of a second byte
 // pass over every stack for the closure range: one more unsigned compare a word.
