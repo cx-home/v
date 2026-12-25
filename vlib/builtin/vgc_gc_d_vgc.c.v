@@ -9753,9 +9753,12 @@ fn vgc_acct_awake(counted int, awake int, seen int, parked bool) int {
 // others were parked, one fewer when the stop counted one thread or none, within 0 and
 // vgc_acct_seen_top. Threads awake together at more than two stops in three hold it up, others let it
 // fall. It starts at the line, so threads that run together from the start count at once;
-// after a stretch of turns, or of one thread, they count from the fourth stop.
-const vgc_acct_seen_several = 4
-const vgc_acct_seen_top = 8
+// after a stretch of turns, or of one thread, they count from the eighth stop. The line stands
+// that far up because overlaps come in runs: an http server and its client in one process, awake
+// together at four to five stops in ten, had runs of three to nine such stops, and a line at 4 let
+// 12 of 30 runs of the AI core program take the several-thread headroom at the end.
+const vgc_acct_seen_several = 8
+const vgc_acct_seen_top = 12
 
 @[inline]
 fn vgc_acct_seen_next(seen int, counted int, awake int) int {
@@ -9812,24 +9815,25 @@ pub fn vgc_acct_awake_selftest() u32 {
 			return 9
 		}
 	}
-	// from there threads that run together count from the fourth stop, and go on so with one stop
-	// in six that finds one parked
+	// from there threads that run together come to count, and go on so with one stop in six that
+	// finds one parked
 	seen = 0
 	for i in 0 .. 60 {
 		seen = vgc_acct_seen_next(seen, 2, if i % 6 == 5 { 1 } else { 2 })
-		if i >= 12 && seen < up {
+		if i >= 20 && seen < up {
 			return 10
 		}
 	}
-	// after stops that count one thread, three in a row that find two awake do not reach the line
+	// after stops that count one thread, seven in a row that find two awake do not reach the line and
+	// the eighth does
 	seen = up
 	for _ in 0 .. 10 {
 		seen = vgc_acct_seen_next(seen, 1, 1)
 	}
-	for _ in 0 .. 3 {
+	for _ in 0 .. 7 {
 		seen = vgc_acct_seen_next(seen, 2, 2)
 	}
-	if seen >= up || vgc_acct_seen_next(0, 0, 0) != 0 {
+	if seen >= up || vgc_acct_seen_next(seen, 2, 2) < up || vgc_acct_seen_next(0, 0, 0) != 0 {
 		return 11
 	}
 	return 0
