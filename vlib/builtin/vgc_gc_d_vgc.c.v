@@ -9816,9 +9816,11 @@ pub fn vgc_apart_selftest() u32 {
 	if !vgc_apart_stop(212, 4, 2, 150) {
 		return 3
 	}
-	// two and three that take turns on a box with no core free for them; three that mostly wait
+	// two and three that take turns on a box with no core free for them; three that mostly wait;
+	// four and six on such a box read as waiting, as before
 	if vgc_apart_stop(100, 15, 2, 150) || vgc_apart_stop(96, 37, 2, 150)
-		|| vgc_apart_stop(99, 4, 3, 150) || !vgc_apart_stop(43, 7, 3, 150) {
+		|| vgc_apart_stop(99, 4, 3, 150) || !vgc_apart_stop(43, 7, 3, 150)
+		|| !vgc_apart_stop(100, 20, 4, 150) || !vgc_apart_stop(130, 40, 6, 150) {
 		return 7
 	}
 	// four that sleep between steps; eight that pass a token
