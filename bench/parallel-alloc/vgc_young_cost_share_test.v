@@ -99,3 +99,38 @@ fn test_a_cheap_run_keeps_its_shares() {
 	assert slow.runs[slow.runs.len - 4..].all(it.all_after('shift=').int() == 0), slow.runs.join('\n')
 	assert slow.cycles + 4 >= base.cycles, 'cycles ${slow.cycles} against ${base.cycles}'
 }
+
+// DESIGN-121 (5) addendum 1's red for the closing rule: a program whose every minor
+// leaves garbage in the old part (young/old_grow.v: the last 4 answers stay alive, so
+// about 320 KB turns over into the old part between two cycles) still gets its full
+// cycles under the widened shares, and its heap does not grow with the number of
+// minors: the peak at N, 4 N and 16 N calls is one peak.
+fn test_an_old_part_that_grows_a_minor_still_gets_its_full() {
+	exe := build('young/old_grow.v')
+	defer {
+		os.rm(exe) or {}
+	}
+	mut peaks := []u64{}
+	for calls in [100, 400, 1600] {
+		r := read(exe, 'VGC_YOUNG=1 HOLD=4 CALLS=${calls}')
+		fulls := r.cycles - r.minors
+		println('old_grow 3200 x ${calls} hold 4: cycles=${r.cycles} minors=${r.minors} fulls=${fulls} peak_kb=${r.peak_kb}')
+		assert r.minors > 0
+		// the rule was at work: a widened share
+		assert r.runs.any(it.all_after('shift=').int() > 0), r.runs.join('\n')
+		// the fulls follow the calls: at least one for every 16 calls (1.3 MB of answers,
+		// 5 times the full cycle's headroom)
+		assert fulls * 16 >= calls, 'fulls ${fulls} in ${calls} calls'
+		// no trigger of a run past the full cycle's goal, unless it is the full that closes it
+		for l in r.runs {
+			assert num(l, 'next=') <= num(l, 'full_goal=') || l.contains('close=1 '), l
+		}
+		peaks << r.peak_kb
+	}
+	off := read(exe, 'VGC_YOUNG=0 HOLD=4 CALLS=1600')
+	// one peak: 16 times the minors add at most one answer and one span of slack
+	assert peaks[2] <= peaks[0] + 256, 'peak ${peaks[0]} KB at 100 calls, ${peaks[2]} KB at 1600'
+	assert peaks[1] <= peaks[0] + 256, 'peak ${peaks[0]} KB at 100 calls, ${peaks[1]} KB at 400'
+	// and it is the regime-off peak
+	assert peaks[2] <= off.peak_kb + off.peak_kb / 8 + 256, 'peak ${peaks[2]} KB against ${off.peak_kb} KB with the regime off'
+}
