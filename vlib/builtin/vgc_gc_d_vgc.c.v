@@ -555,6 +555,7 @@ fn vgc_gc_start() {
 	}
 	vgc_mark_work_from_cpu(mcpu0, mwait0)
 	vgc_watch_snapshot(5) // STAGE 5: post final drain (mark term)
+	vgc_s5[8] = vgc_instr_now()
 	$if vgc_concurrent ? {
 		// cx-home/v#15: the promotion cycle, and the verifier's full re-mark
 		if vgc_perm_mode != 0
@@ -588,6 +589,7 @@ fn vgc_gc_start() {
 	} else {
 		vgc_minor_count = 0
 	}
+	vgc_s5[9] = vgc_instr_now()
 	// cx-private#2040: an explicit or an OOM-retry collection leaves what it
 	// swept in the pool for the thread that asked (vgc_owner_stash_hand)
 	vgc_own_forced = C.vgc_atomic_load_u32(&vgc_force_full) != 0
@@ -715,7 +717,9 @@ fn vgc_gc_start() {
 	// tiny cursor). Must run while the world is still stopped, after sweep. Without
 	// this, threads resume holding pointers to freed/decommitted spans -> reuse breaks
 	// (unbounded arena growth) and the next alloc faults. See vgc_fixup_caches.
+	vgc_s5[10] = vgc_instr_now()
 	vgc_fixup_caches()
+	vgc_s5[11] = vgc_instr_now()
 
 	// Advance the cycle counter + recompute the next-GC trigger while the world is
 	// STILL STOPPED — BEFORE resume. gc_cycle is read by mutators to stamp a freshly
@@ -731,6 +735,7 @@ fn vgc_gc_start() {
 	// spans acquired during THIS cycle. Doing the bump here closes the window: every
 	// post-resume acquisition stamps exactly the cycle the next sweep checks against.
 	vgc_update_trigger()
+	vgc_s5[12] = vgc_instr_now()
 	$if vgc_concurrent ? {
 		// cx-private#1910: what the next concurrent cycle's stops are judged by
 		// — the last stop-the-world FULL's pause; cx-home/v#56 lever 11: a
@@ -3549,7 +3554,7 @@ fn vgc_stack_ref_one(a usize, young bool) u64 {
 // card walk and vgc_young_cards_test read.
 __global vgc_young_age_objs = &usize(unsafe { nil })
 __global vgc_young_age_cap = u64(0)
-__global vgc_s5 = [8]u64{} // S5 probe (scratch): instruction points inside the count part
+__global vgc_s5 = [16]u64{} // S5 probe (scratch): instruction points inside the count part
 __global vgc_young_age_n = u64(0)
 // the objects the last cycle's end noted
 __global vgc_young_age_noted = u64(0)
@@ -4713,6 +4718,8 @@ fn vgc_cm_finish(self_idx int) {
 	} else {
 		1
 	})
+	vgc_s5[8] = vgc_instr_now()
+	vgc_s5[9] = vgc_s5[8]
 	vgc_minor_count = 0 // cx-home/v#56 step 2: a concurrent cycle is a full one
 	// cx-private#2040: an explicit or an OOM-retry collection leaves what it
 	// swept in the pool for the thread that asked (vgc_owner_stash_hand)
@@ -4810,11 +4817,14 @@ fn vgc_cm_finish(self_idx int) {
 	vgc_phi[7] = vgc_instr_now()
 	vgc_walk_adapt((vgc_ph[1] - vgc_ph[0]) + (vgc_ph[6] - vgc_ph[5]) + vgc_ph_swalk_ns)
 	C.vgc_trace(10, self_idx, u64(vgc_heap.gc_cycle), 0) // SWEEP1
+	vgc_s5[10] = vgc_instr_now()
 	vgc_fixup_caches()
+	vgc_s5[11] = vgc_instr_now()
 	// The cycle and the trigger advance while the world is STILL stopped (see
 	// vgc_gc_start's note: a mutator resumed before the bump stamps a span it
 	// acquires with the old cycle). The trace line's pause is the two stops.
 	vgc_update_trigger()
+	vgc_s5[12] = vgc_instr_now()
 	vgc_cm_stop2_ns = vgc_gc_last_end - t_stop2
 	vgc_cm_pause_ns = vgc_cm_stop1_ns + vgc_cm_stop2_ns
 	// the feedback (vgc_cm_backoff): this cycle's stops against the last
@@ -5154,6 +5164,22 @@ fn vgc_gctrace_emit() {
 		C.vgc__wdec(u64(vgc_phi[7] - vgc_phi[6]))
 		C.vgc__ws(c' end=')
 		C.vgc__wdec(u64(vgc_phi[12] - vgc_phi[7]))
+		// https://github.com/cx-home/v/issues/121 S5c probe (scratch): 'pre' and 'end' in parts
+		C.vgc__ws(c' [s5c pre.head=')
+		C.vgc__wdec(u64(vgc_s5[8] - vgc_phi[5]))
+		C.vgc__ws(c' pre.perm=')
+		C.vgc__wdec(u64(vgc_s5[9] - vgc_s5[8]))
+		C.vgc__ws(c' pre.tail=')
+		C.vgc__wdec(u64(vgc_s5[0] - vgc_s5[9]))
+		C.vgc__ws(c' end.adapt=')
+		C.vgc__wdec(u64(vgc_s5[10] - vgc_phi[7]))
+		C.vgc__ws(c' end.fixup=')
+		C.vgc__wdec(u64(vgc_s5[11] - vgc_s5[10]))
+		C.vgc__ws(c' end.trigger=')
+		C.vgc__wdec(u64(vgc_s5[12] - vgc_s5[11]))
+		C.vgc__ws(c' end.rest=')
+		C.vgc__wdec(u64(vgc_phi[12] - vgc_s5[12]))
+		C.vgc__ws(c']')
 		C.vgc__ws(c' trace=')
 		C.vgc__wdec(u64(vgc_instr_now() - vgc_phi[12]))
 		C.vgc__ws(c'\n')
