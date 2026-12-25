@@ -8532,6 +8532,9 @@ fn vgc_drain_mark_work_n(budget int) int {
 			continue
 		}
 		obj_size := usize(span.elem_size)
+		$if vgc_cm_verify ? {
+			vgc_cmv_shadow_obj(span, obj_addr, obj_addr + obj_size)
+		}
 		vgc_scan_range(obj_addr, obj_addr + obj_size, 0)
 		done++
 	}
