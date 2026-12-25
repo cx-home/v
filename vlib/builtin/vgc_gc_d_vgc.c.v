@@ -9722,24 +9722,23 @@ fn vgc_acct_stop_max() u64 {
 // they were not parked, summed (vgc_run_pct), is pct percent of the interval or more. A thread
 // that waits for a core is not parked, so two side by side read 200 on a busy box too; the process
 // must have used half a core, for a thread that blocks outside a GC-safe region reads as running.
-// Or they mostly waited, for time or IO and not for each other: under a quarter of a core each,
-// and under nine tenths of one in all. Without a process clock every stop reads so.
+// Or they mostly waited: under a quarter of a core each, and under nine tenths of one in all.
+// Without a process clock every stop reads so, and so do threads that take turns on a box too busy
+// to run the next one at once: they pace by their number, as before.
 //
 // One stop is a sample, and the several-thread headroom lasts at least vgc_pace_exit_stops stops, so
 // the answer is a score: up by one for such a stop, down by two for another, and from
 // vgc_apart_line on the threads pace by their number, as before. In 155 runs of cx's agent program
 // (28 cores, load 13 to 40) such stops came at most three or six in a row, by the two ways; in
-// programs that run in parallel, 75 and more.
+// programs that run in parallel, 24 and more.
 //
 // Below the line the threads pace as one. What that changes: the headroom's thread counts
 // (vgc_pace_threads, nt and nts in vgc_update_trigger), the flush of the counted threads
 // (vgc_acct_flush_cur) and how the blocked rule reads them. The slow threads' flush, the stashes,
 // the shared spans and the lifts go by vgc_acct_threads. A smaller headroom costs collections: such
-// a program pays CPU for memory, near what one thread doing the work alone pays (a ring of eight
-// over 1 MB: 14 to 28 percent more instructions than one thread, 1.5 times those of the
-// several-thread headroom).
+// a program pays CPU for memory, as one thread doing the work alone does.
 const vgc_apart_line = 8
-const vgc_apart_start = 6 // two such stops from the start are enough
+const vgc_apart_start = 8 // at the line: threads apart from the start count at their first stop
 
 @[inline]
 fn vgc_apart_stop(run_pct u64, cores_pct u64, counted int, pct u64) bool {
