@@ -2575,12 +2575,8 @@ __global vgc_perm_slab_end = usize(0)
 __global vgc_perm_young_objs = u64(0)
 
 // vgc_perm_bits_alloc hands out one perm_bits + young_bits pair (STW, the collector).
-// -d vgc_cm_verify: eight more bytes, the span's shadow (vgc_cmv_shadow_of doc).
 fn vgc_perm_bits_alloc() &u8 {
-	mut nb := usize(272)
-	$if vgc_cm_verify ? {
-		nb = 280
-	}
+	nb := usize(272)
 	if vgc_perm_slab_cur + nb > vgc_perm_slab_end {
 		chunk := usize(64) * 1024
 		p := C.vgc_os_alloc(chunk)
@@ -2623,24 +2619,41 @@ fn vgc_perm_bits_alloc() &u8 {
 // before: one a store changed (a store no barrier covered among them), one
 // that named a young object at the scan, and every word of an object never
 // scanned (shadow 0; the teeth build of vgc_perm_test scans none).
-// The block hangs off the span's perm_bits buffer (the eight bytes after
-// young_bits): its size in bytes, then the mirror. From vgc_os_alloc (zero
-// pages), outside the heap and the data segments, never scanned. span_init
-// clears it with the buffer (vgc_cmv_shadow_reset).
+// https://github.com/cx-home/v/issues/150: under the young regime
+// (vgc_young_mode != 0) an old object that is not permanent is in the same
+// position — a minor cycle keeps its mark and reads it again only through a
+// card, the age list or the birth list, the re-mark traces it whole — so it
+// has a shadow too. Every scan a cycle makes of such an object writes it
+// (vgc_cmv_shadow_obj): the mark's own (vgc_mark_scan_obj_full), the minor's
+// card walk, the age scan, the birth scan and its overflow, the re-scan of a
+// dirty or born span; 1 stands for a word that names an allocated object,
+// permanent or not. The re-mark reads it by the same rule. With the regime off
+// nothing is written for these objects and the re-mark follows every word of
+// theirs.
+// The block is the span's own, named by vgc_cmv_shadows (one word per allspans
+// slot, reserved with the registry): its size in bytes, then the mirror. From
+// vgc_os_alloc (zero pages), outside the heap and the data segments, never
+// scanned. The initialisation of the span clears it (vgc_cmv_shadow_reset); a
+// slot's part is zeroed when the slot is freed (vgc_cmv_shadow_forget at an
+// explicit free, vgc_cmv_shadow_sweep), so its next occupant, whose memory may
+// still hold the old words (vgc_memdup does not zero-fill), starts with none.
+__global vgc_cmv_shadows = &usize(unsafe { nil })
+
 // vgc_cmv_shadow_of answers the shadow of the word at `a` in its span (nil:
-// the span has none, and make is false or no memory).
+// the span has none, and make is false or no memory). Two markers may make a
+// span's block at once: one compare-and-swap decides, the loser's is returned.
 fn vgc_cmv_shadow_of(span &VGC_Span, a usize, make bool) &usize {
 	$if vgc_cm_verify ? {
-		if span.perm_bits == unsafe { nil } || a < span.base {
+		if vgc_cmv_shadows == unsafe { nil } || a < span.base {
 			return unsafe { nil }
 		}
 		need := usize(span.npages) * vgc_page_size
 		if a - span.base >= need {
 			return unsafe { nil }
 		}
-		pp := unsafe { &&usize(voidptr(usize(span.perm_bits) + 272)) }
-		mut sh := unsafe { *pp }
-		if sh == unsafe { nil } || unsafe { sh[0] } < need {
+		pp := unsafe { &u64(voidptr(&vgc_cmv_shadows[span.slot])) }
+		mut sh := unsafe { &usize(voidptr(usize(C.vgc_atomic_load_u64(pp)))) }
+		if sh == unsafe { nil } {
 			if !make {
 				return unsafe { nil }
 			}
@@ -2649,26 +2662,87 @@ fn vgc_cmv_shadow_of(span &VGC_Span, a usize, make bool) &usize {
 				return unsafe { nil }
 			}
 			unsafe {
-				if sh != nil {
-					C.vgc_os_free(voidptr(sh), sh[0] + sizeof(usize))
-				}
 				nsh[0] = need
-				*pp = nsh
 			}
-			sh = nsh
+			mut none_ := u64(0)
+			if C.vgc_atomic_cas_u64(pp, &none_, u64(usize(voidptr(nsh)))) {
+				sh = nsh
+			} else {
+				C.vgc_os_free(voidptr(nsh), need + sizeof(usize))
+				sh = unsafe { &usize(voidptr(usize(C.vgc_atomic_load_u64(pp)))) }
+			}
+		}
+		if sh == unsafe { nil } || unsafe { sh[0] } < need {
+			return unsafe { nil }
 		}
 		return unsafe { &usize(voidptr(usize(sh) + sizeof(usize) + ((a - span.base) & ~(usize(sizeof(usize)) - 1)))) }
 	}
 	return unsafe { nil }
 }
 
-// vgc_cmv_shadow_forget (free, a permanent object leaves the generation): its
-// words' shadow is zeroed before the slot can be handed out again — the slot's
-// next occupant, promoted later, has no shadow until the collector scans it
-// (a shadow word of 0 matches no word the re-mark reads: it skips 0).
+// vgc_cmv_shadow_obj writes the shadow of the object [lo, hi) of span as a
+// cycle's own scan is about to read it (young regime, not a permanent object:
+// vgc_scan_perm_obj writes a permanent one's). A word a mutator changes between
+// this read and the scan's went through the barrier, and the termination's
+// re-scan writes the shadow again.
+fn vgc_cmv_shadow_obj(span &VGC_Span, lo usize, hi usize) {
+	$if vgc_cm_verify ? {
+		if vgc_young_mode == 0 || vgc_cmv_in_verify != 0 || vgc_bl_on != 0 || span.noscan
+			|| span.elem_size == 0 || lo < span.base {
+			return
+		}
+		if span.perm != 0 && span.perm_bits != unsafe { nil } {
+			oi := u32((lo - span.base) / usize(span.elem_size))
+			if oi >= span.nelems || C.vgc_bitmap_get(span.perm_bits, oi) != 0 {
+				return
+			}
+		}
+		mut a := (lo + sizeof(usize) - 1) & ~(usize(sizeof(usize)) - 1)
+		mut sh := vgc_cmv_shadow_of(span, a, true)
+		if sh == unsafe { nil } {
+			return
+		}
+		mut k := 0
+		for a + sizeof(usize) <= hi {
+			val := C.vgc_load_word(a)
+			unsafe {
+				sh[k] = if vgc_cmv_names_object(val) { usize(1) } else { val }
+			}
+			a += sizeof(usize)
+			k++
+		}
+	}
+}
+
+// vgc_cmv_names_object: vgc_shade's tests up to its allocation test — whether
+// a word of this value names an allocated object now.
+fn vgc_cmv_names_object(word usize) bool {
+	$if vgc_cm_verify ? {
+		mut val := word
+		if val - vgc_closure_lo < vgc_closure_len {
+			val = vgc_closure_ctx_of(val) // cx-home/v#105: a closure keeps its context
+		}
+		if val < vgc_arena_lo || val >= vgc_arena_hi {
+			return false
+		}
+		sp := vgc_find_span(voidptr(val))
+		if sp == unsafe { nil } || !sp.in_use || sp.elem_size == 0 {
+			return false
+		}
+		idx := u32((val - sp.base) / usize(sp.elem_size))
+		return idx < sp.nelems && sp.alloc_bits != unsafe { nil }
+			&& C.vgc_bitmap_get(sp.alloc_bits, idx) != 0
+	}
+	return false
+}
+
+// vgc_cmv_shadow_forget (an object is freed): its words' shadow is zeroed
+// before the slot can be handed out again — the slot's next occupant has no
+// shadow until the collector scans it (a shadow word of 0 matches no word the
+// re-mark reads: it skips 0).
 fn vgc_cmv_shadow_forget(span &VGC_Span, obj_idx u32) {
 	$if vgc_cm_verify ? {
-		if span.perm_bits == unsafe { nil } || span.elem_size == 0 || obj_idx >= span.nelems {
+		if span.elem_size == 0 || obj_idx >= span.nelems {
 			return
 		}
 		a := span.base + usize(obj_idx) * usize(span.elem_size)
@@ -2684,19 +2758,46 @@ fn vgc_cmv_shadow_forget(span &VGC_Span, obj_idx u32) {
 	}
 }
 
-// vgc_cmv_shadow_reset: the span is recycled, its perm_bits buffer zeroed; the
-// shadow of the objects it held goes with them.
-fn vgc_cmv_shadow_reset(span &VGC_Span) {
+// vgc_cmv_shadow_sweep (the head of the sweep, under the stop): the shadow of
+// every slot the sweep is about to free — allocated and not marked — is zeroed.
+// A slot in a span the sweep passes over keeps its object, which then has no
+// shadow: its words are followed.
+fn vgc_cmv_shadow_sweep() {
 	$if vgc_cm_verify ? {
-		if span.perm_bits == unsafe { nil } {
+		if vgc_young_mode == 0 || vgc_cmv_shadows == unsafe { nil } {
 			return
 		}
-		pp := unsafe { &&usize(voidptr(usize(span.perm_bits) + 272)) }
-		sh := unsafe { *pp }
+		for i in 0 .. vgc_heap.nspans {
+			if unsafe { vgc_cmv_shadows[i] } == 0 {
+				continue
+			}
+			span := unsafe { vgc_heap.allspans[i] }
+			if span == unsafe { nil } || !span.in_use || span.alloc_bits == unsafe { nil }
+				|| span.mark_bits == unsafe { nil } {
+				continue
+			}
+			for idx in 0 .. span.nelems {
+				if unsafe { span.alloc_bits[idx >> 3] & ~span.mark_bits[idx >> 3] & (u8(1) << (idx & 7)) } != 0 {
+					vgc_cmv_shadow_forget(span, idx)
+				}
+			}
+		}
+	}
+}
+
+// vgc_cmv_shadow_reset: the span is initialised anew; the shadow of the
+// objects it held goes. (A self-test's hand-made span is in no allspans slot.)
+fn vgc_cmv_shadow_reset(span &VGC_Span) {
+	$if vgc_cm_verify ? {
+		if vgc_cmv_shadows == unsafe { nil } || span.slot >= u32(vgc_heap.nspans)
+			|| voidptr(unsafe { vgc_heap.allspans[span.slot] }) != voidptr(span) {
+			return
+		}
+		sh := unsafe { &usize(voidptr(vgc_cmv_shadows[span.slot])) }
 		if sh != unsafe { nil } {
 			unsafe {
+				vgc_cmv_shadows[span.slot] = 0
 				C.vgc_os_free(voidptr(sh), sh[0] + sizeof(usize))
-				*pp = nil
 			}
 		}
 	}
@@ -8331,6 +8432,9 @@ fn vgc_new_span_desc() &VGC_Span {
 		vgc_settled_bits = &u8(C.vgc_os_alloc(usize(cap / 8 + 8))) // https://github.com/cx-home/v/issues/124
 		vgc_quiet_bits = &u8(C.vgc_os_alloc(usize(cap / 8 + 8))) // the re-scan's quiet spans (vgc_quiet_bits)
 		vgc_walk_tag = usize(C.vgc_os_alloc(usize(cap) + 8)) // cx-home/v#16: sweep verdicts
+		$if vgc_cm_verify ? {
+			vgc_cmv_shadows = unsafe { &usize(C.vgc_os_alloc(usize(sizeof(usize)) * usize(cap))) }
+		}
 		vgc_heap.allspans_cap = cap
 	}
 	// Track in allspans. Exceeding the (mmap-reserved) capacity is NOT silently
@@ -9621,8 +9725,10 @@ fn vgc_span_init(mut span VGC_Span, class_idx u8, noscan bool) {
 	// cx-home/v#15: a recycled span holds no permanent object (its buffer stays)
 	vgc_perm_unsettle(span) // https://github.com/cx-home/v/issues/124
 	span.perm = 0
+	$if vgc_cm_verify ? {
+		vgc_cmv_shadow_reset(span) // https://github.com/cx-home/v/issues/132
+	}
 	if span.perm_bits != unsafe { nil } {
-		vgc_cmv_shadow_reset(span) // -d vgc_cm_verify (https://github.com/cx-home/v/issues/132)
 		unsafe { C.memset(span.perm_bits, 0, 272) }
 	}
 	span.perm_cand = unsafe { nil } // born after the epoch: no candidate
@@ -11190,8 +11296,10 @@ fn vgc_alloc_large(n usize, noscan bool, zero_fill bool) voidptr {
 		span.dirty = 0 // concurrent mark: recycled large span starts clean
 		vgc_perm_unsettle(span) // https://github.com/cx-home/v/issues/124
 		span.perm = 0 // cx-home/v#15
+		$if vgc_cm_verify ? {
+			vgc_cmv_shadow_reset(span) // https://github.com/cx-home/v/issues/132
+		}
 		if span.perm_bits != nil {
-			vgc_cmv_shadow_reset(span) // -d vgc_cm_verify (https://github.com/cx-home/v/issues/132)
 			C.memset(span.perm_bits, 0, 272)
 		}
 		span.perm_cand = nil // born after the epoch: no candidate
@@ -11511,7 +11619,9 @@ fn vgc_free(ptr voidptr) {
 				_ = C.vgc_atomic_fetch_and_u8(&u8(voidptr(usize(span.perm_bits) + 136 +
 					usize(obj_idx >> 3))), ~mask)
 			}
-			vgc_cmv_shadow_forget(span, obj_idx) // -d vgc_cm_verify (https://github.com/cx-home/v/issues/132)
+		}
+		$if vgc_cm_verify ? {
+			vgc_cmv_shadow_forget(span, obj_idx) // https://github.com/cx-home/v/issues/132
 		}
 		// https://github.com/cx-home/v/issues/114 Y5: under the young regime a
 		// mark bit is the object's age, and a freed old object's stale bit made

@@ -1847,6 +1847,9 @@ fn vgc_rescan_walk(w int, n int) {
 							objs++
 							np_objs++
 							obj_addr := span.base + usize(idx) * usize(span.elem_size)
+							$if vgc_cm_verify ? {
+								vgc_cmv_shadow_obj(span, obj_addr, obj_addr + usize(span.elem_size))
+							}
 							vgc_scan_range(obj_addr, obj_addr + usize(span.elem_size), w)
 						}
 					}
@@ -2245,6 +2248,9 @@ fn vgc_minor_cards() {
 						continue
 					}
 					olo := span.base + usize(idx) * elem
+					$if vgc_cm_verify ? {
+						vgc_cmv_shadow_obj(span, olo, olo + elem)
+					}
 					vgc_scan_range(olo, olo + elem, 0)
 					objs++
 				}
@@ -2279,6 +2285,10 @@ fn vgc_scan_perm_obj(lo usize, hi usize, w int) bool {
 				hi_ := u32((lo - hsp.base) / usize(hsp.elem_size))
 				if hi_ < hsp.nelems && C.vgc_bitmap_get(hsp.perm_bits, hi_) != 0 {
 					sh = vgc_cmv_shadow_of(hsp, start, true)
+				} else {
+					// an old object beside the permanent ones
+					// (https://github.com/cx-home/v/issues/150)
+					vgc_cmv_shadow_obj(hsp, lo, hi)
 				}
 			}
 		}
@@ -3604,6 +3614,9 @@ fn vgc_young_born_overflow() {
 				continue
 			}
 			olo := span.base + usize(idx) * elem
+			$if vgc_cm_verify ? {
+				vgc_cmv_shadow_obj(span, olo, olo + elem)
+			}
 			vgc_scan_range(olo, olo + elem, 0)
 		}
 	}
@@ -3680,6 +3693,9 @@ fn vgc_young_age_scan() {
 		if unsafe { span.alloc_bits[idx >> 3] & span.mark_bits[idx >> 3] & (u8(1) << (idx & 7)) } == 0 {
 			continue
 		}
+		$if vgc_cm_verify ? {
+			vgc_cmv_shadow_obj(span, base, base + usize(span.elem_size))
+		}
 		vgc_scan_range(base, base + usize(span.elem_size), 0)
 	}
 	vgc_young_age_n = 0
@@ -3703,6 +3719,9 @@ fn vgc_young_age_scan() {
 		}
 		if unsafe { span.alloc_bits[idx >> 3] & span.mark_bits[idx >> 3] & (u8(1) << (idx & 7)) } == 0 {
 			continue
+		}
+		$if vgc_cm_verify ? {
+			vgc_cmv_shadow_obj(span, base, base + usize(span.elem_size))
 		}
 		vgc_scan_range(base, base + usize(span.elem_size), 0)
 	}
@@ -3880,6 +3899,10 @@ fn vgc_srl_flag_sum() u64 {
 // object it names when the cycle had not marked that object
 // (vgc_cmv_shadow_of doc, vgc_d_vgc.c.v); 0x191d: the number of such words the
 // re-mark left, when not 0 — each would have been a miss before.
+// https://github.com/cx-home/v/issues/150: under the young regime the same for
+// an old object's word. Each word left is named (the first 40 of a cycle):
+// 0x191e its holder's address, 0x191f its offset in the holder, 0x1925 the
+// holder's element size.
 // -d vgc_cm_verify, https://github.com/cx-home/v/issues/132: a miss names what
 // the re-mark followed (vgc_bl_run). With the world still stopped, every root
 // word and every word of every object the cycle's own mark had marked is read
@@ -8027,11 +8050,16 @@ fn vgc_mark_scan_obj_full(obj_addr usize, w int) {
 	$if vgc_cm_verify ? {
 		// https://github.com/cx-home/v/issues/132: the re-mark (one marker) at a
 		// permanent object with a shadow — a word equal to its shadow is followed
-		// only to a permanent object (vgc_cmv_shadow_of doc)
-		if vgc_cmv_in_verify != 0 && span.perm != 0 && span.perm_bits != unsafe { nil }
-			&& span.elem_size != 0 && obj_addr >= span.base {
+		// only to a permanent object or one the cycle marked (vgc_cmv_shadow_of
+		// doc); https://github.com/cx-home/v/issues/150: at any object with a
+		// shadow under the young regime. The cycle's own mark writes the shadow.
+		if vgc_cmv_in_verify == 0 {
+			vgc_cmv_shadow_obj(span, obj_addr, obj_addr + obj_size)
+		} else if span.elem_size != 0 && obj_addr >= span.base {
 			oi := u32((obj_addr - span.base) / usize(span.elem_size))
-			if oi < span.nelems && C.vgc_bitmap_get(span.perm_bits, oi) != 0 {
+			perm := span.perm != 0 && span.perm_bits != unsafe { nil } && oi < span.nelems
+				&& C.vgc_bitmap_get(span.perm_bits, oi) != 0
+			if perm || (vgc_young_mode != 0 && oi < span.nelems) {
 				start := (obj_addr + sizeof(usize) - 1) & ~(usize(sizeof(usize)) - 1)
 				sh := vgc_cmv_shadow_of(span, start, false)
 				if sh != unsafe { nil } {
@@ -8041,9 +8069,15 @@ fn vgc_mark_scan_obj_full(obj_addr usize, w int) {
 						val := C.vgc_load_word(a)
 						if val != 0 {
 							if val == unsafe { sh[k] } {
+								left := vgc_cmv_stale
 								vgc_cmv_perm_only = 1
 								vgc_shade(val, w)
 								vgc_cmv_perm_only = 0
+								if vgc_cmv_stale != left && left < 40 {
+									C.vgc_say(0x191e, u64(obj_addr))
+									C.vgc_say(0x191f, u64(a - obj_addr))
+									C.vgc_say(0x1925, u64(span.elem_size))
+								}
 							} else {
 								vgc_shade(val, w)
 							}
@@ -8703,6 +8737,9 @@ fn vgc_do_sweep() {
 		unsafe { C.memset(&vgc_ks_tab[0], 0, usize(sizeof(usize)) * usize(vgc_ks_cap)) }
 		vgc_ks_count = 0
 		vgc_ks_overflow = 0
+	}
+	$if vgc_cm_verify ? {
+		vgc_cmv_shadow_sweep() // https://github.com/cx-home/v/issues/150
 	}
 	// cx-home/v#16: the per-span bit work on the pool, then the verdicts
 	// (recycle / relink) applied here, by this thread, in slot order.
