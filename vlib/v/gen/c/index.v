@@ -121,6 +121,29 @@ fn (mut g Gen) index_operator_call(receiver ast.Expr, receiver_type ast.Type, in
 	g.write(')')
 }
 
+// index_left_type: the type of what `node` indexes, in the function being generated
+fn (mut g Gen) index_left_type(node ast.IndexExpr) ast.Type {
+	mut left_type := ast.Type(0)
+	if node.left is ast.Ident {
+		resolved_current_type := g.resolve_current_fn_generic_param_type(node.left.name)
+		if resolved_current_type != 0 {
+			left_type = g.unwrap_generic(g.recheck_concrete_type(resolved_current_type))
+		}
+	}
+	if left_type == 0 {
+		left_type = g.unwrap_generic(g.recheck_concrete_type(node.left_type))
+	}
+	if left_type == 0 || left_type.has_flag(.generic)
+		|| g.type_has_unresolved_generic_parts(left_type) {
+		left_type = g.unwrap_generic(g.recheck_concrete_type(g.resolved_expr_type(node.left,
+			node.left_type)))
+	}
+	if left_type == 0 {
+		left_type = g.unwrap_generic(g.type_resolver.get_type_or_default(node.left, node.left_type))
+	}
+	return left_type
+}
+
 fn (mut g Gen) index_expr(node ast.IndexExpr) {
 	if node.index is ast.RangeExpr {
 		g.index_range_expr(node, node.index)
@@ -130,25 +153,7 @@ fn (mut g Gen) index_expr(node ast.IndexExpr) {
 				ast.empty_expr, ast.void_type)
 			return
 		}
-		mut left_type := ast.Type(0)
-		if node.left is ast.Ident {
-			resolved_current_type := g.resolve_current_fn_generic_param_type(node.left.name)
-			if resolved_current_type != 0 {
-				left_type = g.unwrap_generic(g.recheck_concrete_type(resolved_current_type))
-			}
-		}
-		if left_type == 0 {
-			left_type = g.unwrap_generic(g.recheck_concrete_type(node.left_type))
-		}
-		if left_type == 0 || left_type.has_flag(.generic)
-			|| g.type_has_unresolved_generic_parts(left_type) {
-			left_type = g.unwrap_generic(g.recheck_concrete_type(g.resolved_expr_type(node.left,
-				node.left_type)))
-		}
-		if left_type == 0 {
-			left_type = g.unwrap_generic(g.type_resolver.get_type_or_default(node.left,
-				node.left_type))
-		}
+		left_type := g.index_left_type(node)
 		sym := g.table.final_sym(left_type)
 		if sym.kind == .array {
 			g.index_of_array(node, sym)
