@@ -790,8 +790,8 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 				g.cm_reason = 'stack'
 				return
 			}
-			if g.cm_is_pure_lvalue(left.left) {
-				base := g.expr_string(left.left)
+			if g.cm_is_pure_lvalue(left.left) || g.cm_base_index(left) >= 0 {
+				base := if g.cm_base_index(left) >= 0 { '' } else { g.expr_string(left.left) }
 				if left.is_array {
 					// a[i] = v : dirty the dynamic array's backing buffer. A shared
 					// array's is behind its wrapper (`a->val.data`, as index.v emits).
@@ -830,9 +830,16 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 					// The collector's own files index its metadata (vgc_os_alloc
 					// slabs, never a heap object): no gate there, as for a field of
 					// that metadata above.
+					// https://github.com/cx-home/v/issues/155: a young collection reads
+					// an old object from the lowest granule gated to its end, and a
+					// negative index stores below p. So the gate names the element,
+					// over the temporary the statement takes its address in
+					// (cm_impure_base, CmBase.deref); p only where no temporary is held.
 					if !(g.file.mod.name == 'builtin'
 						&& g.file.path.all_after_last('/').starts_with('vgc_')) {
-						g.writeln('vgc_wb_gate((voidptr)(${base}));')
+						bi := g.cm_base_index(left)
+						at := if bi >= 0 { g.cm_bases[bi].tmp } else { base }
+						g.writeln('vgc_wb_gate((voidptr)(${at}));')
 					} else {
 						g.cm_reason = 'meta'
 					}
@@ -1004,6 +1011,12 @@ fn (mut g Gen) cm_impure_base(left ast.Expr) ?(ast.Expr, ast.Type) {
 			return none
 		}
 		ast.IndexExpr {
+			if elem := g.cm_ptr_element_type(left) {
+				// `p[i] = v`, `p[i].f = v` through a raw pointer: the temporary
+				// holds the element's address, whatever i is and however often
+				// the right side changes it
+				return whole, elem
+			}
 			if g.cm_is_pure_lvalue(left.left) {
 				return none
 			}
@@ -1028,6 +1041,23 @@ fn (mut g Gen) cm_impure_base(left ast.Expr) ?(ast.Expr, ast.Type) {
 			return none
 		}
 	}
+}
+
+// cm_ptr_element_type: the type of `p[i]` when p is a raw pointer, not an array, a
+// fixed array, a map or a type with an index operator (index_expr writes `p[i]`)
+fn (mut g Gen) cm_ptr_element_type(e ast.IndexExpr) ?ast.Type {
+	if e.is_index_operator || e.is_array || e.is_farray || e.is_map || e.index is ast.RangeExpr {
+		return none
+	}
+	left_type := g.index_left_type(e)
+	if !left_type.is_ptr()
+		|| g.table.final_sym(left_type).kind in [.array, .array_fixed, .map, .aggregate] {
+		return none
+	}
+	if g.cur_concrete_types.len == 0 {
+		return e.typ
+	}
+	return left_type.deref()
 }
 
 // The census of -d vgc_wb_audit (https://github.com/cx-home/v/issues/151 S2):
@@ -1252,11 +1282,12 @@ fn (mut g Gen) assign_stmt(node_ ast.AssignStmt) {
 			// https://github.com/cx-home/v/issues/151: the gates of this left
 			// side are written over the temporary and run where the statement
 			// evaluates the base (cm_base_expr)
+			is_elem := base is ast.IndexExpr && g.cm_ptr_element_type(base) != none
 			g.cm_bases << CmBase{
 				key:   cm_expr_key(base)
 				tmp:   g.new_tmp_var()
 				styp:  g.styp(base_type)
-				deref: !base_type.is_ptr()
+				deref: is_elem || !base_type.is_ptr()
 			}
 			at := g.out.len
 			g.cm_reason = ''
