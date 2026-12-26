@@ -26,6 +26,7 @@ struct Row {
 	mode    int
 	arms    int
 	disarms int
+	tail    int
 	peak_kb int
 }
 
@@ -59,6 +60,7 @@ fn run(exe string, env string) Row {
 		mode:    field(d, 'mode')
 		arms:    field(d, 'arms')
 		disarms: field(d, 'disarms')
+		tail:    field(d, 'tail_calls')
 		peak_kb: peak
 	}
 }
@@ -97,6 +99,20 @@ fn test_the_rule_disarms_when_the_minors_promote_what_they_read() {
 	r := run(exe, 'REQS=8000 KEEP_FROM=1000')
 	assert r.bad == 0, r.line
 	assert r.arms >= 1 && r.disarms >= 1, r.line
+}
+
+// Leaving is free: after the disarm the mode goes off, and the stores of the requests that follow
+// call the barrier as often as in a process that never armed.
+fn test_a_process_that_left_the_regime_pays_no_barrier() {
+	exe := build('-d vgc_wb_count')
+	defer {
+		os.rm(exe) or {}
+	}
+	env := 'REQS=8000 KEEP_FROM=1000 TAIL=1500'
+	built := run(exe, 'VGC_YOUNG=0 ${env}')
+	left := run(exe, env)
+	assert left.disarms >= 1 && left.mode == 0 && left.bad == 0, left.line
+	assert left.tail <= built.tail + built.tail / 50 + 5000, '${left.line} against ${built.line}'
 }
 
 // The births a stop finds in flight: -d vgc_young_born_spin holds each in the alloc-black hook, so

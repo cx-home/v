@@ -8,8 +8,8 @@
 // RING children a thread are kept live and replaced round by round, each made by a literal whose
 // second field allocates after the child itself (born_window.v's shape): the births a stop finds in
 // flight. Prints kept=, bad= (records, leaves or children that do not read as
-// written: 0), minors=, missed= (-d vgc_cm_verify), and the arming rule's mode=, on=, arms= and
-// disarms=.
+// written: 0), minors=, missed= (-d vgc_cm_verify), and the arming rule's mode=, on=, arms=,
+// disarms= and tail_calls=.
 module main
 
 import os
@@ -246,6 +246,22 @@ fn main() {
 	}
 	gate.close()
 	parked.wait()
+	// TAIL more requests a thread once the pool is gone and the kept records are dropped: what a
+	// process that left the regime pays from then on (-d vgc_wb_count: tail_calls=)
+	tail := env_int('TAIL', 0)
+	mut calls := vgc_wb_calls_count()
+	if tail > 0 {
+		keep_from = 0
+		for w in 0 .. t {
+			kept_heads[w] = &Block{}
+		}
+		mut tails := []thread{}
+		for w in 0 .. t {
+			tails << spawn worker(w, tail)
+		}
+		tails.wait()
+	}
+	calls = vgc_wb_calls_count() - calls
 	mode, on, arms, disarms := vgc_young_arm_state()
-	println('done t=${t} reqs=${reqs} kept=${kept} bad=${bad} minors=${vgc_minor_cycles_count()} missed=${vgc_cm_verify_missed_count()} mode=${mode} on=${int(on)} arms=${arms} disarms=${disarms}')
+	println('done t=${t} reqs=${reqs} kept=${kept} bad=${bad} minors=${vgc_minor_cycles_count()} missed=${vgc_cm_verify_missed_count()} mode=${mode} on=${int(on)} arms=${arms} disarms=${disarms} tail_calls=${calls}')
 }

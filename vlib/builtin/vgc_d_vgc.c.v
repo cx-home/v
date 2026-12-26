@@ -2225,12 +2225,17 @@ __global vgc_young_live_max = u64(32) * 1024 * 1024
 // It disarms at a full cycle's end after two runs of minors in a row that promoted over an eighth of
 // the bytes allocated (the door: 0.06 to 0.08; binary-trees 18: 0.25 to 0.45) or whose mean mark
 // work reached the full's. It then waits 8 full cycles before it may arm again, twice as many each
-// time. A disarmed process keeps the mode, so it keeps the nursery and pays the wider permanent gate.
+// time. Leaving is free: the disarming stop closes the gate to the permanent range, the next full's end
+// clears vgc_young_mode, and from there the process runs as built: fresh spans come off the general
+// arenas (the nursery's stay ordinary arenas, their free spans in the pool), objects are born permanent
+// again. A shape lost between the two arming stops clears the mode at that stop: no minor ran.
+// VGC_YOUNG_ANY=1 leaves the thread counts out of the shape (a test's way to arm any program).
 // These words count KB, never bytes: a byte count passes through the arenas' addresses
 // and would root what lies there (the doc in vgc_scan_data_range).
 __global vgc_young_auto = true
 const vgc_young_arm_live = u64(8)
 const vgc_young_arm_min = u64(16) * 1024 * 1024
+__global vgc_young_any = false
 __global vgc_young_shape_runs = int(0)
 __global vgc_young_wait = u64(0)
 __global vgc_young_wait_next = u64(8)
@@ -2315,7 +2320,7 @@ fn vgc_wb_set(mode u32) {
 	// cx-home/v#56 lever 7: the young range — the nursery above its bump as
 	// of this stop; empty in a concurrent middle (every store dirties its
 	// span there) and without a nursery
-	if (mode & 1) != 0 || vgc_nursery_base == 0 {
+	if (mode & 1) != 0 || vgc_nursery_base == 0 || vgc_young_mode == 0 {
 		vgc_young_len = 0
 	} else {
 		mut bump := vgc_nursery_next
@@ -3501,8 +3506,8 @@ fn vgc_pborn_alloc(n usize, noscan bool, zero_fill bool) voidptr {
 		if vgc_pborn_on < 0 {
 			vgc_pborn_init()
 		}
-		if vgc_pborn_on == 0 || vgc_perm_mode == 0 || vgc_nursery_base != 0
-			|| vgc_young_mode != 0 || n == 0 || n > usize(vgc_max_small_size) {
+		if vgc_pborn_on == 0 || vgc_perm_mode == 0 || vgc_young_mode != 0 || n == 0
+			|| n > usize(vgc_max_small_size) {
 			return unsafe { nil }
 		}
 		class_idx := C.vgc_size_class(u32(n))
@@ -5625,6 +5630,10 @@ pub fn vgc_init() {
 				vgc_young_mode = int(yv)
 				vgc_young_auto = false // https://github.com/cx-home/v/issues/155: the operator's choice stands
 			}
+		}
+		yany_env := C.getenv(c'VGC_YOUNG_ANY')
+		if yany_env != unsafe { nil } {
+			vgc_young_any = C.atoll(yany_env) != 0
 		}
 		// cx-home/v#56 lever 7: the nursery's range, under the young regime
 		if vgc_young_mode == 1 {
@@ -10474,7 +10483,7 @@ fn vgc_central_get_fresh(span_class int) &VGC_Span {
 	if new_span != unsafe { nil } {
 		vgc_span_recycled_ready(mut new_span, cold, npages)
 	} else {
-		if vgc_nursery_base != 0 {
+		if vgc_nursery_base != 0 && vgc_young_mode != 0 {
 			new_span = vgc_nursery_alloc(npages)
 		}
 		if new_span == unsafe { nil } {
