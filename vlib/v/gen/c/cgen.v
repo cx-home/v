@@ -4334,7 +4334,9 @@ fn (mut g Gen) stmts_with_tmp_var(stmts []ast.Stmt, tmp_var string) bool {
 								g.writeln(';')
 							} else {
 								g.write('builtin___option_ok(&(${styp}[]) { ')
+								ctx := g.leave_wrap_ctx()
 								g.expr_with_cast(stmt.expr, stmt.typ, ret_typ)
+								g.restore_wrap_ctx(ctx)
 								g.writeln(' }, (${option_name}*)(&${tmp_var}), sizeof(${styp}));')
 							}
 						}
@@ -4381,7 +4383,9 @@ fn (mut g Gen) stmts_with_tmp_var(stmts []ast.Stmt, tmp_var string) bool {
 								g.writeln(';')
 							} else {
 								g.write('builtin___result_ok(&(${styp}[]) { ')
+								ctx := g.leave_wrap_ctx()
 								g.expr_with_cast(stmt.expr, stmt.typ, ret_typ)
+								g.restore_wrap_ctx(ctx)
 								g.writeln(' }, (${result_name}*)(&${tmp_var}), sizeof(${styp}));')
 							}
 						}
@@ -4471,7 +4475,9 @@ fn (mut g Gen) stmts_with_tmp_var(stmts []ast.Stmt, tmp_var string) bool {
 					g.writeln(';')
 				}
 			}
+			ctx := g.leave_wrap_ctx()
 			g.stmt(stmt)
+			g.restore_wrap_ctx(ctx)
 			if g.inside_ternary == 0 && stmt is ast.ExprStmt && (g.inside_if_option
 				|| g.inside_if_result || g.inside_match_option
 				|| g.inside_match_result || (stmt.expr is ast.IndexExpr

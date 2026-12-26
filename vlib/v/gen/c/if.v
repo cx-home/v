@@ -701,6 +701,41 @@ fn (mut g Gen) needs_conds_order(node ast.IfExpr) bool {
 	return false
 }
 
+// WrapCtx — whether the last value of a branch is written as the option or result of the if or match around it
+struct WrapCtx {
+	if_option    bool
+	match_option bool
+	if_result    bool
+	match_result bool
+}
+
+// leave_wrap_ctx: what is written until restore_wrap_ctx is no value of the if or match around it, so an if or match in it
+// is not written as that one's option or result (https://github.com/cx-home/v/issues/158)
+fn (mut g Gen) leave_wrap_ctx() WrapCtx {
+	prev := WrapCtx{
+		if_option:    g.inside_if_option
+		match_option: g.inside_match_option
+		if_result:    g.inside_if_result
+		match_result: g.inside_match_result
+	}
+	g.restore_wrap_ctx(WrapCtx{})
+	return prev
+}
+
+fn (mut g Gen) restore_wrap_ctx(ctx WrapCtx) {
+	g.inside_if_option = ctx.if_option
+	g.inside_match_option = ctx.match_option
+	g.inside_if_result = ctx.if_result
+	g.inside_match_result = ctx.match_result
+}
+
+// own_expr writes `expr`, a condition or a guard's value of an if or a match, out of that context
+fn (mut g Gen) own_expr(expr ast.Expr) {
+	ctx := g.leave_wrap_ctx()
+	g.expr(expr)
+	g.restore_wrap_ctx(ctx)
+}
+
 fn (mut g Gen) if_expr(node ast.IfExpr) {
 	use_outer_tmp := g.outer_tmp_var != ''
 	saved_outer_tmp_var := g.outer_tmp_var
@@ -842,7 +877,7 @@ fn (mut g Gen) if_expr(node ast.IfExpr) {
 				g.write(' : ')
 			}
 			if i < node.branches.len - 1 || !node.has_else {
-				g.expr(branch.cond)
+				g.own_expr(branch.cond)
 				g.write(' ? ')
 			}
 			prev_expected_cast_type := g.expected_cast_type
@@ -989,7 +1024,7 @@ fn (mut g Gen) if_expr(node ast.IfExpr) {
 				g.write('if (${var_name} = ')
 				if !(guard_expr_type.has_flag(.option)
 					&& g.write_option_wrapper_if_assignment_smartcast(branch.cond.expr)) {
-					g.expr(branch.cond.expr)
+					g.own_expr(branch.cond.expr)
 				}
 				if guard_expr_type.has_flag(.option) {
 					dot_or_ptr := if !guard_expr_type.has_flag(.option_mut_param_t) {
@@ -1020,19 +1055,19 @@ fn (mut g Gen) if_expr(node ast.IfExpr) {
 					if g.table.sym(branch.cond.expr_type).kind == .array_fixed {
 						g.writeln('\t${base_type} ${cond_var_name} = {0};')
 						g.write('\tmemcpy((${base_type}*)${cond_var_name}, &')
-						g.expr(branch.cond.expr)
+						g.own_expr(branch.cond.expr)
 						g.writeln(', sizeof(${base_type}));')
 						g.write_if_guard_gc_pin(branch.scope, branch.cond.vars[0].name,
 							cond_var_name)
 					} else if short_opt_is_auto_heap {
 						g.write('\t${base_type}* ${cond_var_name} = HEAP(${base_type}, ')
-						g.expr(branch.cond.expr)
+						g.own_expr(branch.cond.expr)
 						g.writeln(');')
 						g.write_if_guard_gc_pin(branch.scope, branch.cond.vars[0].name,
 							cond_var_name)
 					} else {
 						g.write('\t${base_type} ${cond_var_name} = ')
-						g.expr(branch.cond.expr)
+						g.own_expr(branch.cond.expr)
 						g.writeln(';')
 						g.write_if_guard_gc_pin(branch.scope, branch.cond.vars[0].name,
 							cond_var_name)
@@ -1121,7 +1156,7 @@ fn (mut g Gen) if_expr(node ast.IfExpr) {
 				line := g.go_before_last_stmt().trim_space()
 				g.empty_line = true
 				g.write('bool ${cond_var_name} = ')
-				g.expr(branch.cond)
+				g.own_expr(branch.cond)
 				g.writeln(';')
 				branch_cond_var_names << cond_var_name
 				g.set_current_pos_as_last_stmt_pos()
@@ -1138,7 +1173,7 @@ fn (mut g Gen) if_expr(node ast.IfExpr) {
 				g.write('${cond_var_name} = ')
 				prev_is_autofree := g.is_autofree
 				g.is_autofree = false
-				g.expr(branch.cond)
+				g.own_expr(branch.cond)
 				g.is_autofree = prev_is_autofree
 				g.writeln(';')
 				g.indent--
@@ -1165,7 +1200,7 @@ fn (mut g Gen) if_expr(node ast.IfExpr) {
 				} else {
 					g.write('if (')
 				}
-				g.expr(branch.cond)
+				g.own_expr(branch.cond)
 				if no_needs_par {
 					g.writeln(' {')
 				} else {
