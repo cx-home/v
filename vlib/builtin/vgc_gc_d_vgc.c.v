@@ -486,7 +486,9 @@ fn vgc_gc_start() {
 			vgc_phi[9] = vgc_instr_now()
 		}
 		if vgc_minor_this_cycle {
+			vgc_phi[13] = vgc_instr_now()
 			vgc_minor_cards()
+			vgc_phi[14] = vgc_instr_now()
 			if vgc_young_age_n != 0 || C.vgc_atomic_load_u64(&vgc_young_born_n) != 0 {
 				vgc_young_age_scan() // cx-home/v#114 (Y2 list, Y5 births)
 			}
@@ -1655,9 +1657,11 @@ fn vgc_rescan_walk(w int, n int) {
 	term := vgc_rescan_term
 	// cx-core-code#392 K1: the object-grain selection runs only where the
 	// cycle is stop-the-world from end to end (no concurrent middle, so no
-	// black young object exists) and is not a minor one; VGC_PERM_OBJ_DIRTY=0
-	// keeps the whole-span selection on the same bit table
-	plain := vgc_perm_obj_dirty == 1 && !term && !vgc_minor_this_cycle && !vgc_cm_this_cycle
+	// black young object exists); VGC_PERM_OBJ_DIRTY=0 keeps the whole-span
+	// selection on the same bit table. At a minor cycle too
+	// (https://github.com/cx-home/v/issues/155; VGC_MINOR_SEL=0: the whole span)
+	plain := vgc_perm_obj_dirty == 1 && !term && !vgc_cm_this_cycle
+		&& (!vgc_minor_this_cycle || vgc_minor_sel)
 	nb := u32((vgc_heap.nspans + 7) / 8)
 	quiet_on := vgc_rescan_quiet // https://github.com/cx-home/v/issues/124
 	quiet_set := vgc_quiet_bits != unsafe { nil }
@@ -1745,7 +1749,15 @@ fn vgc_rescan_walk(w int, n int) {
 						// span's flags clear — its permanent objects that overlap a
 						// set granule, and those young_bits names
 						mut dsel := [vgc_perm_sel_bytes]u8{}
-						vgc_cards_take_sel(span, &dsel[0])
+						mut tsel := [vgc_perm_sel_bytes]u8{}
+						vgc_cards_take_sel(span, &dsel[0], if vgc_minor_this_cycle {
+							&tsel[0]
+						} else {
+							unsafe { &u8(nil) }
+						})
+						if vgc_minor_this_cycle {
+							vgc_rescan_perm_tails(span, &dsel[0], &tsel[0], w)
+						}
 						ps, po, py := vgc_rescan_perm_span_sel(span, &dsel[0], w)
 						spans += ps
 						objs += po
@@ -1961,8 +1973,10 @@ fn vgc_young_nbytes(span &VGC_Span) u32 {
 // object that overlaps a set granule: the gate is given an address inside
 // the object stored into (its base or an interior address — the page's card
 // relied on the same), so that object is selected. A one-object span: any
-// bit selects the object.
-fn vgc_cards_take_sel(span &VGC_Span, dsel &u8) bool {
+// bit selects the object. tsel, when not nil (a minor cycle): an object that
+// overlaps the granule with its end alone, the next object beginning there, is
+// named in tsel instead (vgc_rescan_perm_tails).
+fn vgc_cards_take_sel(span &VGC_Span, dsel &u8, tsel &u8) bool {
 	mut any := false
 	elem := usize(span.elem_size)
 	nel := usize(span.nelems)
@@ -2003,7 +2017,16 @@ fn vgc_cards_take_sel(span &VGC_Span, dsel &u8) bool {
 				if hi >= nel {
 					hi = nel - 1
 				}
-				for idx := lo; idx <= hi; idx++ {
+				mut from := lo
+				if tsel != unsafe { nil } && lo < hi && span.base + lo * elem < glo {
+					// https://github.com/cx-home/v/issues/155 slice 1: the object ends in this
+					// granule and the next begins in it (vgc_minor_cards' rule)
+					unsafe {
+						tsel[lo >> 3] = tsel[lo >> 3] | (u8(1) << (lo & 7))
+					}
+					from++
+				}
+				for idx := from; idx <= hi; idx++ {
 					unsafe {
 						dsel[idx >> 3] = dsel[idx >> 3] | (u8(1) << (idx & 7))
 					}
@@ -2174,13 +2197,29 @@ fn vgc_minor_next(marked u64) bool {
 // cards were taken by the permanent rescan before this (vgc_rescan_walk:
 // at a minor cycle it scans a dirty permanent span's old objects beside its
 // permanent ones, vgc_rescan_perm_span), so they read clean here.
+//
+// https://github.com/cx-home/v/issues/155 slice 1: of a dirty page's old objects only those a set
+// granule names are scanned. New objects are placed in the free slots of old spans, and a store
+// into a young object sets its granule as a store into an old one does (the barrier does not know
+// ages), so most dirty pages hold old objects nothing was stored into: the MCP server of that
+// issue re-scanned 51,000 old objects a minor to find 2,100 survivors. Two rules:
+//   - an old object is scanned when a granule it overlaps is set: the gate is given an address
+//     inside the object stored into (the object's base, a struct or an element inside it, a
+//     slice's first element), so that object overlaps the granule set for it;
+//   - it is read from the lowest of its granules set to its end. A store lands at the address its
+//     gate was given or after it (a field of the struct, an element of the buffer), so no store
+//     went before that granule. An 80- or 112-byte object mostly ends in a granule the next one
+//     begins in: a young neighbour's store there costs the few words between the granule's start
+//     and the object's end, not the object. Those read in part are tails, the others old_objs.
+// VGC_MINOR_SEL=0: every old object of a dirty page, whole. vgc_young_old_neighbours_test.v.
 fn vgc_minor_cards() {
 	mut spans := u64(0)
 	mut objs := u64(0)
 	mut visited := u64(0)
+	mut tails := u64(0)
+	mut nbytes := u64(0)
 	// cx-core-code#392 K1: a page's cards are vgc_page_card_bytes (a bit for 64 B), read
-	// as two words; a page is dirty when any bit is set, and the old objects
-	// overlapping it are scanned whole as before. The walk reads the arenas'
+	// as two words; a page is dirty when any bit is set. The walk reads the arenas'
 	// carved extent by chunk piece (vgc_cards_piece), not whole tables.
 	for ai in 0 .. vgc_arenas_count() {
 		abase := unsafe { vgc_heap.arenas[ai].base }
@@ -2202,6 +2241,12 @@ fn vgc_minor_cards() {
 				if !vgc_page_cards_any(c) {
 					plo += vgc_page_size
 					continue
+				}
+				// the page's bits, taken before they are cleared
+				mut gbits := [2]u64{} // vgc_page_card_words of them (an 8 KB page)
+				cw := unsafe { &u64(voidptr(c)) }
+				for wi in 0 .. vgc_page_card_words {
+					gbits[wi] = if vgc_minor_sel { unsafe { cw[wi] } } else { ~u64(0) }
 				}
 				vgc_page_cards_zero(c)
 				pg_lo := plo
@@ -2225,8 +2270,8 @@ fn vgc_minor_cards() {
 					spans++
 				}
 				elem := usize(span.elem_size)
-				// the old objects overlapping the page: from the one holding its
-				// first byte to the one holding its last
+				// the old objects overlapping the page: from the one holding its first byte to the
+				// one holding its last, those a set granule names
 				mut lo := u32(0)
 				if pg_lo > span.base {
 					lo = u32((pg_lo - span.base) / elem)
@@ -2241,20 +2286,46 @@ fn vgc_minor_cards() {
 				if lo > hi {
 					continue
 				}
-				for idx := lo; idx <= hi; idx++ {
-					b := idx >> 3
-					m := u8(1) << (idx & 7)
-					if unsafe { span.alloc_bits[b] & span.mark_bits[b] & m } == 0 {
-						continue
+				for b := lo >> 3; b <= hi >> 3; b++ {
+					mut old := u32(unsafe { span.alloc_bits[b] & span.mark_bits[b] })
+					if b == lo >> 3 {
+						old &= u32(0xff) << (lo & 7)
 					}
-					olo := span.base + usize(idx) * elem
-					$if vgc_cm_verify ? {
-						vgc_cmv_shadow_obj(span, olo, olo + elem)
+					if b == hi >> 3 {
+						old &= u32(0xff) >> (7 - (hi & 7))
 					}
-					vgc_scan_range(olo, olo + elem, 0)
-					objs++
+					for old != 0 {
+						idx := (b << 3) + u32(C.vgc_ctz64(u64(old)))
+						old &= old - 1
+						olo := span.base + usize(idx) * elem
+						// the object's granules in this page
+						g0 := if olo > pg_lo { (olo - pg_lo) >> vgc_wb_gran_shift } else { usize(0) }
+						mut g1 := (olo + elem - 1 - pg_lo) >> vgc_wb_gran_shift
+						if g1 >= vgc_page_grans {
+							g1 = vgc_page_grans - 1
+						}
+						g := vgc_grans_first(&gbits[0], g0, g1)
+						if g > g1 {
+							continue
+						}
+						// from the lowest granule set to the object's end (the doc above)
+						mut from := pg_lo + (g << vgc_wb_gran_shift)
+						if from < olo {
+							from = olo
+						}
+						$if vgc_cm_verify ? {
+							vgc_cmv_shadow_obj(span, from, olo + elem)
+						}
+						vgc_scan_old_words(from, olo + elem)
+						if from == olo {
+							objs++
+						} else {
+							tails++
+						}
+						nbytes += u64(olo + elem - from)
+						done = idx + 1
+					}
 				}
-				done = hi + 1
 			}
 			a = pe
 		}
@@ -2262,6 +2333,52 @@ fn vgc_minor_cards() {
 	vgc_minor_last_spans = spans
 	vgc_minor_last_objs = objs
 	vgc_minor_last_visited = visited
+	vgc_minor_last_tails = tails
+	vgc_minor_last_bytes = nbytes
+}
+
+// vgc_scan_old_words shades what the words of an old object name, as vgc_scan_range does, on the
+// collecting thread: the words that need nothing — zero, or outside the arenas and the closure
+// range — are passed in one tight loop (vgc_perm_words_skip), and a word into a page of a settled
+// permanent span names a permanent object or a free slot (vgc_scan_perm_obj's rule), so it is
+// dropped before the span is looked up.
+fn vgc_scan_old_words(lo usize, hi usize) {
+	$if vgc_cm_verify ? || vgc_rootdiag ? {
+		vgc_scan_range(lo, hi, 0)
+		return
+	}
+	alo := vgc_arena_lo
+	alen := vgc_arena_hi - alo
+	mut addr := (lo + sizeof(usize) - 1) & ~(usize(sizeof(usize)) - 1)
+	for {
+		addr = C.vgc_perm_words_skip(addr, hi, alo, alen, vgc_closure_lo, vgc_closure_len)
+		if addr + sizeof(usize) > hi {
+			return
+		}
+		val := C.vgc_load_word(addr)
+		addr += sizeof(usize)
+		if val - alo < alen && C.vgc_spage_in(val) != 0 {
+			continue
+		}
+		vgc_shade(val, 0)
+	}
+}
+
+// vgc_grans_first: the lowest of the granules g0..g1 set in the page's card words at gb, or one
+// past g1 when none is
+@[inline]
+fn vgc_grans_first(gb &u64, g0 usize, g1 usize) usize {
+	mut wi := g0 >> 6
+	mut w := unsafe { gb[wi] } & (~u64(0) << (g0 & 63))
+	for w == 0 {
+		wi++
+		if wi > g1 >> 6 {
+			return g1 + 1
+		}
+		w = unsafe { gb[wi] }
+	}
+	g := (wi << 6) + usize(C.vgc_ctz64(w))
+	return if g <= g1 { g } else { g1 + 1 }
 }
 
 // vgc_scan_perm_obj scans one object's words as vgc_scan_range does (every
@@ -2436,6 +2553,12 @@ fn vgc_rescan_perm_span_sel(span &VGC_Span, dsel &u8, w int) (u64, u64, u64) {
 		pbyte := unsafe { span.perm_bits[b] }
 		d := unsafe { dsel[b] }
 		mut sel := unsafe { span.alloc_bits[b] } & pbyte & (d | unsafe { yb[b] })
+		if vgc_minor_this_cycle && span.mark_bits != unsafe { nil } {
+			// https://github.com/cx-home/v/issues/155 slice 1: at a minor cycle the old objects
+			// beside the permanent ones are not traced either (sticky marks), so those a set
+			// granule names are read with them
+			sel |= unsafe { span.alloc_bits[b] & span.mark_bits[b] } & d
+		}
 		if rnb != unsafe { nil } {
 			// https://github.com/cx-home/v/issues/134 slice V5: read in full at
 			// this stop already (vgc_pborn_read_bits); its young_bits bit stays
@@ -2468,7 +2591,7 @@ fn vgc_rescan_perm_span_sel(span &VGC_Span, dsel &u8, w int) (u64, u64, u64) {
 				continue
 			}
 			obj_addr := span.base + usize(idx) * usize(span.elem_size)
-			if vgc_scan_perm_obj(obj_addr, obj_addr + usize(span.elem_size), w) {
+			if vgc_scan_perm_obj(obj_addr, obj_addr + usize(span.elem_size), w) && (pbyte & m) != 0 {
 				nyb |= m
 				young++
 			}
@@ -2481,6 +2604,35 @@ fn vgc_rescan_perm_span_sel(span &VGC_Span, dsel &u8, w int) (u64, u64, u64) {
 		}
 	}
 	return spans, objs, young
+}
+
+// vgc_rescan_perm_tails (https://github.com/cx-home/v/issues/155 slice 1, a minor cycle) reads the
+// old and permanent objects whose only set granule is the last one, which the next object begins in
+// (tsel & ~dsel): a store into such an object through an address in that granule lands at or after
+// it, so its words from there to its end are read. A permanent one found to name a young object
+// gets its young_bits bit; the bit is not cleared here (its other words were not read), and an
+// object that has it is read whole after this (vgc_rescan_perm_span_sel).
+fn vgc_rescan_perm_tails(span &VGC_Span, dsel &u8, tsel &u8, w int) {
+	if span.alloc_bits == unsafe { nil } || span.mark_bits == unsafe { nil } {
+		return
+	}
+	yb := vgc_young_bits(span)
+	elem := usize(span.elem_size)
+	for b in 0 .. (span.nelems + 7) / 8 {
+		pbyte := unsafe { span.perm_bits[b] }
+		mut t := u32(unsafe { tsel[b] & ~dsel[b] & span.alloc_bits[b] & (pbyte | span.mark_bits[b]) & ~yb[b] })
+		for t != 0 {
+			bit := u32(C.vgc_ctz64(u64(t)))
+			t &= t - 1
+			hi := span.base + usize(u32(b) * 8 + bit) * elem + elem
+			lo := (hi - 1) & ~(vgc_wb_gran - 1)
+			if vgc_scan_perm_obj(lo, hi, w) && (pbyte & (u8(1) << bit)) != 0 {
+				unsafe {
+					yb[b] = yb[b] | (u8(1) << bit)
+				}
+			}
+		}
+	}
 }
 
 // vgc_pborn_meter: VGC_GCTRACE=2 counts a born object read at its hold drop
@@ -3679,6 +3831,7 @@ fn vgc_young_age_note() {
 // vgc_young_age_scan (STW, a minor's mark, beside vgc_minor_cards) scans
 // whole every object the last cycle's end noted that is still old.
 fn vgc_young_age_scan() {
+	vgc_age_bytes = 0
 	for i in 0 .. vgc_young_age_n {
 		base := unsafe { vgc_young_age_objs[i] }
 		span := vgc_find_span(voidptr(base))
@@ -3696,7 +3849,8 @@ fn vgc_young_age_scan() {
 		$if vgc_cm_verify ? {
 			vgc_cmv_shadow_obj(span, base, base + usize(span.elem_size))
 		}
-		vgc_scan_range(base, base + usize(span.elem_size), 0)
+		vgc_age_bytes += u64(span.elem_size)
+		vgc_scan_old_words(base, base + usize(span.elem_size))
 	}
 	vgc_young_age_n = 0
 	// Y5: the births marked since the last cycle's end
@@ -3723,7 +3877,8 @@ fn vgc_young_age_scan() {
 		$if vgc_cm_verify ? {
 			vgc_cmv_shadow_obj(span, base, base + usize(span.elem_size))
 		}
-		vgc_scan_range(base, base + usize(span.elem_size), 0)
+		vgc_age_bytes += u64(span.elem_size)
+		vgc_scan_old_words(base, base + usize(span.elem_size))
 	}
 }
 
@@ -5117,6 +5272,20 @@ fn vgc_gctrace_emit() {
 				// cx-home/v#56 step 2: the minor cycle's shape
 				C.vgc_gctrace_minor(u64(vgc_heap.gc_cycle), vgc_minor_count, vgc_minor_last_spans,
 					vgc_minor_last_objs, vgc_cm_verify_missed)
+				// https://github.com/cx-home/v/issues/155: what the card scan read
+				C.vgc__ws(c'[gc ')
+				C.vgc__wdec(u64(vgc_heap.gc_cycle))
+				C.vgc__ws(c'] cards tails=')
+				C.vgc__wdec(vgc_minor_last_tails)
+				C.vgc__ws(c' KB=')
+				C.vgc__wdec(vgc_minor_last_bytes / 1024)
+				C.vgc__ws(c' instr=')
+				C.vgc__wdec(u64(vgc_phi[14] - vgc_phi[13]))
+				C.vgc__ws(c' age_KB=')
+				C.vgc__wdec(vgc_age_bytes / 1024)
+				C.vgc__ws(c' age_instr=')
+				C.vgc__wdec(u64(vgc_phi[10] - vgc_phi[14]))
+				C.vgc__ws(c'\n')
 			} else if vgc_young_on != 0 {
 				C.vgc_gctrace_young(u64(vgc_heap.gc_cycle), vgc_young_cards_last)
 			}
@@ -8503,10 +8672,13 @@ pub fn vgc_wb_store(obj voidptr) {
 // minor cycle's vgc_minor_cards), and a plain stop-the-world cycle re-scans
 // only the permanent objects that overlap a set bit (vgc_cards_take_sel).
 const vgc_wb_gran_shift = 6
+const vgc_wb_gran = usize(1) << vgc_wb_gran_shift
 const vgc_wb_card_shift = vgc_wb_gran_shift + 3
 // the card bytes of one 8 KB page, and the words they make
 const vgc_page_card_bytes = usize(1) << (vgc_page_shift - vgc_wb_card_shift)
 const vgc_page_card_words = int(vgc_page_card_bytes / 8)
+// the granules of one page
+const vgc_page_grans = vgc_page_size >> vgc_wb_gran_shift
 
 // vgc_page_cards_any: any bit set in the page's cards at c (8-aligned)
 @[inline]

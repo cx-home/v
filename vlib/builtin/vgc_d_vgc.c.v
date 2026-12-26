@@ -2220,6 +2220,15 @@ __global vgc_full_goal = u64(0)
 // vgc_young_minor_test.v (test_no_cycle_of_a_run_triggers_past_the_full_cycles_goal).
 __global vgc_young_run_cap = true
 __global vgc_run_close = false
+// https://github.com/cx-home/v/issues/155 slice 1: a minor cycle reads the old objects a set
+// 64-byte granule names (vgc_minor_cards, vgc_rescan_walk); VGC_MINOR_SEL=0: every old object of a
+// dirty page and of a dirty permanent span
+__global vgc_minor_sel = true
+// the old objects of which the last minor's card scan read the last granule's words alone, and the
+// bytes it read in all
+__global vgc_minor_last_tails = u64(0)
+__global vgc_minor_last_bytes = u64(0)
+__global vgc_age_bytes = u64(0)
 __global vgc_minor_last_spans = u64(0)
 __global vgc_minor_last_objs = u64(0)
 // cx-home/v#56 lever 9: the spans whose cards the last minor cycle read
@@ -5585,6 +5594,10 @@ pub fn vgc_init() {
 		yrc_env := C.getenv(c'VGC_YOUNG_RUN_CAP')
 		if yrc_env != unsafe { nil } {
 			vgc_young_run_cap = C.atoll(yrc_env) != 0
+		}
+		msel_env := C.getenv(c'VGC_MINOR_SEL')
+		if msel_env != unsafe { nil } {
+			vgc_minor_sel = C.atoll(msel_env) != 0
 		}
 		// cx-home/v#56 lever 12: the live set the minors serve (0 = no bound)
 		ylive_env := C.getenv(c'VGC_YOUNG_LIVE_MB')
