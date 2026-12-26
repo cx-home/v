@@ -12,7 +12,8 @@
 // disarms= and tail_calls=; and of the minors: the KB their two scans outside the drain read, by the
 // collecting thread (scan_own_kb=) and in all (scan_kb=), the spans their counts and sweeps read
 // (counted=, swept=), the heap's spans in use now (in_use=), and the spans -d vgc_cm_verify found
-// passed by in error (oq_bad=).
+// passed by in error (oq_bad=). HALVED sets the walks' back-off when the requests begin; backoff= is
+// what is left of it.
 module main
 
 import os
@@ -210,6 +211,12 @@ fn main() {
 		warms << spawn warm(w, env_int('WARM_MB', 24) * 1024 / 280 / t + 1)
 	}
 	warms.wait()
+	// HALVED cycles of the walks' back-off are owed when the requests begin (vgc_walk_adapt)
+	halved := env_int('HALVED', 0)
+	if halved > 0 {
+		vgc_walk_n_target = 1
+		vgc_walk_backoff = halved
+	}
 	mut ths := []thread{}
 	for w in 0 .. t {
 		ths << spawn worker(w, reqs / t)
@@ -268,5 +275,5 @@ fn main() {
 	mode, on, arms, disarms := vgc_young_arm_state()
 	own, all := vgc_minor_scan_share()
 	counted, swept, oq_bad := vgc_minor_walk_spans()
-	println('done t=${t} reqs=${reqs} kept=${kept} bad=${bad} minors=${vgc_minor_cycles_count()} missed=${vgc_cm_verify_missed_count()} mode=${mode} on=${int(on)} arms=${arms} disarms=${disarms} hr_arm=${vgc_young_arm_headroom / 1024} hr_left=${vgc_young_left_headroom / 1024} tail_calls=${calls} scan_own_kb=${own / 1024} scan_kb=${all / 1024} counted=${counted} swept=${swept} in_use=${vgc_spans_in_use()} oq_bad=${oq_bad}')
+	println('done t=${t} reqs=${reqs} kept=${kept} bad=${bad} minors=${vgc_minor_cycles_count()} missed=${vgc_cm_verify_missed_count()} mode=${mode} on=${int(on)} arms=${arms} disarms=${disarms} hr_arm=${vgc_young_arm_headroom / 1024} hr_left=${vgc_young_left_headroom / 1024} tail_calls=${calls} scan_own_kb=${own / 1024} scan_kb=${all / 1024} counted=${counted} swept=${swept} in_use=${vgc_spans_in_use()} oq_bad=${oq_bad} backoff=${vgc_walk_backoff}')
 }

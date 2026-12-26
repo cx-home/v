@@ -8226,9 +8226,6 @@ fn vgc_walk_plan() int {
 // then the plan's count is tried again (the mark's rule, vgc_mark_adapt, on
 // the walks' own clock).
 fn vgc_walk_adapt(walked_ns u64) {
-	if vgc_minor_this_cycle && vgc_oq_on != 0 {
-		return // https://github.com/cx-home/v/issues/155: its walks do not read the table the rate divides by
-	}
 	rate := walked_ns / (u64(vgc_heap.nspans) + 1)
 	// cx-home/v#52: as the mark's (vgc_mark_adapt) — the back-off counts down
 	// on every cycle, so one halved to a single walker ends too
@@ -8237,6 +8234,9 @@ fn vgc_walk_adapt(walked_ns u64) {
 		if vgc_walk_backoff == 0 {
 			vgc_walk_n_target = 0
 		}
+	}
+	if vgc_minor_this_cycle && vgc_oq_on != 0 {
+		return // https://github.com/cx-home/v/issues/155: its walks do not read the table the rate divides by
 	}
 	if vgc_walk_nworkers_cur <= 1 {
 		vgc_walk_rate1 = if vgc_walk_rate1 == 0 { rate } else { (vgc_walk_rate1 * 7 + rate) / 8 }
