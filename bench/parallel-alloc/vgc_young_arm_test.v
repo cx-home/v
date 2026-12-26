@@ -169,9 +169,9 @@ fn trace(exe string, env string) ([]Hold, int, string) {
 	mut minored := false
 	mut done := ''
 	for l in r.output.split_into_lines() {
-		if l.contains('] young shape held=') {
+		if l.contains('] young shape hold_on=') {
 			holds << Hold{
-				held:    field(l.replace('] young shape', ''), 'held') == 1
+				held:    field(l.replace('] young shape', ''), 'hold_on') == 1
 				marked:  field(l, 'marked_KB')
 				room:    field(l, 'room_KB')
 				goal:    field(l, 'goal_KB')

@@ -2303,14 +2303,15 @@ fn vgc_young_hold(marked u64, goal u64, hr_min u64) u64 {
 		}
 	}
 	vgc_young_held = held
+	// names of its own: a test reads the first ' held=' of an output, its program's
 	if vgc_gctrace >= 2 {
 		C.vgc__ws(c'[gc ')
 		C.vgc__wdec(u64(vgc_heap.gc_cycle))
-		C.vgc__ws(c'] young shape held=')
+		C.vgc__ws(c'] young shape hold_on=')
 		C.vgc__wdec(u64(int(held)))
-		C.vgc__ws(c' runs=')
+		C.vgc__ws(c' shape_runs=')
 		C.vgc__wdec(u64(vgc_young_shape_runs))
-		C.vgc__ws(c' mode=')
+		C.vgc__ws(c' young_mode=')
 		C.vgc__wdec(u64(vgc_young_mode))
 		C.vgc__ws(c' marked_KB=')
 		C.vgc__wdec(marked / 1024)
