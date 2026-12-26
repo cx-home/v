@@ -2313,6 +2313,8 @@ __global vgc_minor_scan_sum = [vgc_walk_sum_len]u64{} // a marker's counts, one 
 // the bytes the scans read in minors that had two markers or more, by the collecting thread and in all
 __global vgc_minor_scan_own = u64(0)
 __global vgc_minor_scan_all = u64(0)
+// the minors' recorded mark work (vgc_minor_mark_last_work_ns), summed: what their plan reads
+__global vgc_minor_work_sum = u64(0)
 // https://github.com/cx-home/v/issues/155 slice 5: the spans a minor's count and sweep pass by, by
 // slot (beside inuse_bits). A sweep that ends with the young regime armed sets the bit of every span
 // it leaves with no allocated object unmarked and that no thread allocates from (no stamp of this
@@ -2540,6 +2542,11 @@ pub fn vgc_minor_last_walk() (u64, u64, u64) {
 // by the collecting thread, and in all.
 pub fn vgc_minor_scan_share() (u64, u64) {
 	return vgc_minor_scan_own, vgc_minor_scan_all
+}
+
+// vgc_minor_work_us reports the mark work the minors recorded so far, in one marker's time.
+pub fn vgc_minor_work_us() u64 {
+	return vgc_minor_work_sum / 1000
 }
 
 // vgc_minor_walk_spans reports the spans the minors' counts and sweeps read so far

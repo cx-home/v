@@ -81,6 +81,23 @@ fn test_a_minor_counts_the_walks_back_off_down() {
 	assert field(r, 'backoff') == 0, r
 }
 
+// The next minor's markers are planned from the last one's recorded work. One marker runs the scans
+// before the drain: left out of the record, the plan reads a small mark and keeps to one marker (the
+// MCP door at one client: 97 of 97 minors at 758 us in one run, 64 of 96 on four markers at 287 us in
+// another). VGC_MINOR_PAR=0 records the drain alone.
+fn test_a_minors_recorded_work_holds_its_scans() {
+	exe := build('')
+	defer {
+		os.rm(exe) or {}
+	}
+	env := 'WARM_MB=60 REQS=3000 VGC_MARK_WORKERS=1'
+	drain := run(exe, '${env} VGC_MINOR_PAR=0')
+	whole := run(exe, env)
+	d := field(drain, 'work_us') / field(drain, 'minors')
+	w := field(whole, 'work_us') / field(whole, 'minors')
+	assert w * 2 >= d * 3, 'a minor recorded ${w} us with its scans, ${d} us without'
+}
+
 fn test_the_verifier_finds_no_miss_and_no_span_passed_by_in_error() {
 	exe := build('-d vgc_cm_verify')
 	defer {
