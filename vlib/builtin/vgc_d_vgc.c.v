@@ -2223,8 +2223,10 @@ __global vgc_young_live_max = u64(32) * 1024 * 1024
 // vgc_young_arm_test.v).
 //
 // It disarms at a full cycle's end after two runs of minors in a row that promoted over an eighth of
-// the bytes allocated (the door: 0.06 to 0.08; binary-trees 18: 0.25 to 0.45) or whose mean mark
-// work reached the full's. It then waits 8 full cycles before it may arm again, twice as many each
+// the bytes allocated (the door: 0.06 to 0.11; binary-trees 18: 0.25 to 0.45) or whose mean mark
+// work reached the full's. A promotion is read against the count of the stop before, not against
+// heap_marked: a concurrent full takes its middle's births out of that one, and the next minor would
+// read them as promoted (the door at 75 MB marked: 0.17 for 0.07). It then waits 8 full cycles before it may arm again, twice as many each
 // time. Leaving is free: the disarming stop closes the gate to the permanent range, the next full's end
 // clears vgc_young_mode, and from there the process runs as built: fresh spans come off the general
 // arenas (the nursery's stay ordinary arenas, their free spans in the pool), objects are born permanent
@@ -2244,6 +2246,7 @@ __global vgc_young_arms = u64(0)
 __global vgc_young_disarms = u64(0)
 __global vgc_young_full_alloc_kb = u64(0) // allocated by the process at the last full cycle's end
 __global vgc_young_stop_alloc_kb = u64(0) // the same at the last cycle's end
+__global vgc_young_stop_marked_kb = u64(0) // the marked set there, a concurrent middle's births in it
 __global vgc_young_run_n = u64(0) // this run's minors, their promotions, allocation and mark work
 __global vgc_young_run_promoted_kb = u64(0)
 __global vgc_young_run_alloc_kb = u64(0)
