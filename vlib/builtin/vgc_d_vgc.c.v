@@ -2251,6 +2251,10 @@ __global vgc_pace_stood_down = u64(0)
 // counts the calls made under -d vgc_wb_count (vgc_wb_calls_count).
 __global vgc_wb_cards = unsafe { nil }
 __global vgc_wb_calls = u64(0)
+// -d vgc_wb_where (a reading knob, https://github.com/cx-home/v/issues/155): vgc_wb_store's calls
+// by where the address lies: 0 the permanent range outside the nursery, 1 the nursery below the
+// permanent range's top, 2 the nursery above it, 3 elsewhere. Printed a cycle at VGC_GCTRACE=2.
+__global vgc_wb_where_n = [4]u64{}
 // the calls that went off the hint record to vgc_wb_store_slow (lever 6)
 __global vgc_wb_slow_calls = u64(0)
 

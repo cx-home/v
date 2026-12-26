@@ -5258,6 +5258,25 @@ fn vgc_gctrace_emit() {
 			u64(vgc_mark_nworkers_cur), u64(vgc_walk_nworkers_cur), vgc_ph_swalk_ns / 1000,
 			vgc_ph_sapply_ns / 1000, mshare)
 		$if vgc_concurrent ? {
+			$if vgc_wb_where ? {
+				C.vgc__ws(c'[gc ')
+				C.vgc__wdec(u64(vgc_heap.gc_cycle))
+				C.vgc__ws(c'] where perm_lo_KB=')
+				C.vgc__wdec(u64(vgc_perm_lo) / 1024)
+				C.vgc__ws(c' perm_hi_KB=')
+				C.vgc__wdec(u64(vgc_perm_hi) / 1024)
+				C.vgc__ws(c' nursery_KB=')
+				C.vgc__wdec(u64(vgc_nursery_base) / 1024)
+				C.vgc__ws(c' bump_KB=')
+				C.vgc__wdec(u64(vgc_nursery_next) / 1024)
+				C.vgc__ws(c' arena_hi_KB=')
+				C.vgc__wdec(u64(vgc_arena_hi) / 1024)
+				for k in 0 .. 4 {
+					C.vgc__ws(c' calls=')
+					C.vgc__wdec(vgc_wb_where_n[k])
+				}
+				C.vgc__ws(c'\n')
+			}
 			// cx-home/v#15: the permanent generation's share of the cycle
 			if vgc_perm_on != 0 {
 				C.vgc_gctrace_perm(u64(vgc_heap.gc_cycle), vgc_perm_spans, vgc_perm_bytes / 1024,
@@ -8630,6 +8649,19 @@ pub fn vgc_wb_store(obj voidptr) {
 	$if vgc_concurrent ? {
 		$if vgc_wb_count ? {
 			C.vgc_atomic_add_u64(&vgc_wb_calls, 1)
+		}
+		$if vgc_wb_where ? {
+			// READING KNOB (https://github.com/cx-home/v/issues/155 slice 2): the calls by where
+			// the address lies (vgc_wb_where_n's doc)
+			ad := usize(obj)
+			w := if vgc_nursery_base != 0 && ad >= vgc_nursery_base && ad < vgc_nursery_end {
+				if ad < vgc_perm_hi { 1 } else { 2 }
+			} else if ad >= vgc_perm_lo && ad < vgc_perm_hi {
+				0
+			} else {
+				3
+			}
+			C.vgc_atomic_add_u64(unsafe { &vgc_wb_where_n[w] }, 1)
 		}
 		mode := C.vgc_atomic_load_u32(&vgc_heap.wb_enabled)
 		if mode == 0 {
