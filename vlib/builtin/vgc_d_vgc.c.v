@@ -382,6 +382,9 @@ mut:
 	perm_settled  u32
 	settled_cycle u32
 	settled_n     u32
+	// https://github.com/cx-home/v/issues/155 slice 5: the marked bytes while the span's vgc_oq_bits
+	// bit is set
+	oq_bytes u64
 	// Linked list pointers — SHARED between the central partial/full lists and the
 	// free_spans recycle list (a span is on at most one at a time).
 	next &VGC_Span = unsafe { nil }
@@ -2281,6 +2284,39 @@ __global vgc_minor_sel = true
 // the old objects of which the last minor's card scan read the last granule's words alone, and the
 // bytes it read in all
 __global vgc_minor_last_tails = u64(0)
+// https://github.com/cx-home/v/issues/155 slice 5: a minor's two scans outside the drain (the old
+// objects under a set card, vgc_minor_cards; the objects the last cycle's end noted, those a stack
+// names among them, vgc_young_age_scan) are claimed piece by piece by every marker of the mark
+// phase, before it drains (vgc_minor_scan). VGC_MINOR_PAR=0: the collecting thread alone, as
+// before.
+__global vgc_minor_par = true
+__global vgc_minor_scan_on = false // this mark phase begins with the scans
+__global vgc_minor_card_cursor = u32(0) // the next piece of the arenas' carved extent
+__global vgc_minor_age_cursor = u32(0) // the next group of the noted objects
+__global vgc_minor_born_n = u64(0) // the births this minor scans
+__global vgc_minor_scan_sum = [vgc_walk_sum_len]u64{} // a marker's counts, one stride each
+// the bytes the scans read in minors that had two markers or more, by the collecting thread and in all
+__global vgc_minor_scan_own = u64(0)
+__global vgc_minor_scan_all = u64(0)
+// https://github.com/cx-home/v/issues/155 slice 5: the spans a minor's count and sweep pass by, by
+// slot (beside inuse_bits). A sweep that ends with the young regime armed sets the bit of every span
+// it leaves with no allocated object unmarked and that no thread allocates from (no stamp of this
+// cycle, not in flight), and keeps the span's marked bytes in the span (oq_bytes) and in the sum
+// vgc_oq_bytes. Until the next stop nothing can be born in such a span or die in it but through an
+// event that calls vgc_perm_unsettle before it changes the span (the list at vgc_settled_bits), which
+// drops the bit here too; so the next minor would count oq_bytes and free nothing. A full cycle
+// drops every bit before it clears the marks. VGC_MINOR_SKIP=0: no bit is set.
+__global vgc_minor_skip = true
+__global vgc_oq_bits = &u8(unsafe { nil })
+__global vgc_oq_on = u32(0) // a bit may be set
+__global vgc_oq_bytes = u64(0)
+__global vgc_oq_bad = u64(0) // -d vgc_cm_verify: the spans whose bit did not hold (vgc_oq_verify)
+// the spans the last minor's count and sweep read, over all minors, and the spans in use at them
+__global vgc_minor_count_spans = u64(0)
+__global vgc_minor_sweep_spans = u64(0)
+__global vgc_minor_walk_last = u64(0) // the spans the last minor's sweep read (vgc_walk_plan)
+__global vgc_minor_cards_instr = u64(0) // VGC_GCTRACE=2: the collecting thread's instructions in each
+__global vgc_minor_age_instr = u64(0)
 __global vgc_minor_last_bytes = u64(0)
 __global vgc_age_bytes = u64(0)
 __global vgc_minor_last_spans = u64(0)
@@ -2482,6 +2518,20 @@ pub fn vgc_young_arm_state() (int, bool, u64, u64) {
 // it read, the spans a card was set in and the old objects it scanned.
 pub fn vgc_minor_last_walk() (u64, u64, u64) {
 	return vgc_minor_last_visited, vgc_minor_last_spans, vgc_minor_last_objs
+}
+
+// vgc_minor_scan_share reports the bytes the minors' two scans read outside the drain
+// (https://github.com/cx-home/v/issues/155 slice 5), over the minors that had two markers or more:
+// by the collecting thread, and in all.
+pub fn vgc_minor_scan_share() (u64, u64) {
+	return vgc_minor_scan_own, vgc_minor_scan_all
+}
+
+// vgc_minor_walk_spans reports the spans the minors' counts and sweeps read so far
+// (https://github.com/cx-home/v/issues/155 slice 5), and those -d vgc_cm_verify found with a bit
+// that did not hold.
+pub fn vgc_minor_walk_spans() (u64, u64, u64) {
+	return vgc_minor_count_spans, vgc_minor_sweep_spans, vgc_oq_bad
 }
 
 // vgc_spans_in_use reports the heap's spans in use (the walk's bound before
@@ -5664,6 +5714,14 @@ pub fn vgc_init() {
 		if msel_env != unsafe { nil } {
 			vgc_minor_sel = C.atoll(msel_env) != 0
 		}
+		mskip_env := C.getenv(c'VGC_MINOR_SKIP')
+		if mskip_env != unsafe { nil } {
+			vgc_minor_skip = C.atoll(mskip_env) != 0
+		}
+		mpar_env := C.getenv(c'VGC_MINOR_PAR')
+		if mpar_env != unsafe { nil } {
+			vgc_minor_par = C.atoll(mpar_env) != 0
+		}
 		// cx-home/v#56 lever 12: the live set the minors serve (0 = no bound)
 		ylive_env := C.getenv(c'VGC_YOUNG_LIVE_MB')
 		if ylive_env != unsafe { nil } {
@@ -8780,6 +8838,7 @@ fn vgc_new_span_desc() &VGC_Span {
 		vgc_heap.inuse_bits = &u8(C.vgc_os_alloc(usize(cap / 8 + 8)))
 		vgc_settled_bits = &u8(C.vgc_os_alloc(usize(cap / 8 + 8))) // https://github.com/cx-home/v/issues/124
 		vgc_quiet_bits = &u8(C.vgc_os_alloc(usize(cap / 8 + 8))) // the re-scan's quiet spans (vgc_quiet_bits)
+		vgc_oq_bits = &u8(C.vgc_os_alloc(usize(cap / 8 + 8))) // https://github.com/cx-home/v/issues/155
 		vgc_walk_tag = usize(C.vgc_os_alloc(usize(cap) + 8)) // cx-home/v#16: sweep verdicts
 		$if vgc_cm_verify ? {
 			vgc_cmv_shadows = unsafe { &usize(C.vgc_os_alloc(usize(sizeof(usize)) * usize(cap))) }
