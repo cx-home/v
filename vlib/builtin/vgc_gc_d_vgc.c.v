@@ -2149,12 +2149,12 @@ fn vgc_young_run_bad(n u64, promoted u64, alloc u64, work u64, full_work u64) bo
 // vgc_young_minor_note (STW, a minor's end, before its marked set is stored) adds the minor to its
 // run's record.
 fn vgc_young_minor_note(marked u64) {
-	prev := C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
 	now := vgc_young_alloc_kb()
 	vgc_young_run_n++
-	if marked > prev {
-		vgc_young_run_promoted_kb += (marked - prev) / 1024
+	if marked / 1024 > vgc_young_stop_marked_kb {
+		vgc_young_run_promoted_kb += marked / 1024 - vgc_young_stop_marked_kb
 	}
+	vgc_young_stop_marked_kb = marked / 1024
 	if now > vgc_young_stop_alloc_kb {
 		vgc_young_run_alloc_kb += now - vgc_young_stop_alloc_kb
 	}
@@ -2171,12 +2171,28 @@ fn vgc_young_rule(marked u64) bool {
 	n, promoted, run_alloc, work := vgc_young_run_n, vgc_young_run_promoted_kb, vgc_young_run_alloc_kb, vgc_young_run_work_us
 	vgc_young_full_alloc_kb = now
 	vgc_young_stop_alloc_kb = now
+	vgc_young_stop_marked_kb = marked / 1024
 	vgc_young_run_n = 0
 	vgc_young_run_promoted_kb = 0
 	vgc_young_run_alloc_kb = 0
 	vgc_young_run_work_us = 0
 	if vgc_young_minors <= 0 {
 		return false
+	}
+	if vgc_gctrace >= 2 && n > 0 {
+		C.vgc__ws(c'[gc ')
+		C.vgc__wdec(u64(vgc_heap.gc_cycle))
+		C.vgc__ws(c'] young run n=')
+		C.vgc__wdec(n)
+		C.vgc__ws(c' promoted_KB=')
+		C.vgc__wdec(promoted)
+		C.vgc__ws(c' alloc_KB=')
+		C.vgc__wdec(run_alloc)
+		C.vgc__ws(c' work_us=')
+		C.vgc__wdec(work)
+		C.vgc__ws(c' full_work_us=')
+		C.vgc__wdec(vgc_mark_last_work_ns / 1000)
+		C.vgc__ws(c'\n')
 	}
 	if vgc_young_on != 0 {
 		if n > 0 {
