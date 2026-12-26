@@ -35,7 +35,8 @@ fn field(line string, name string) int {
 
 // run runs exe with the VGC_ knobs of env alone, at trace level 1 for the committed peak
 fn run(exe string, env string) Row {
-	r := os.execute('env -u VGC_YOUNG -u VGC_YOUNG_LIVE_MB -u VGC_YOUNG_MINORS VGC_GCTRACE=1 ${env} ${os.quoted_path(exe)}')
+	r :=
+		os.execute('env -u VGC_YOUNG -u VGC_YOUNG_LIVE_MB -u VGC_YOUNG_MINORS VGC_GCTRACE=1 ${env} ${os.quoted_path(exe)}')
 	assert r.exit_code == 0, '${env}: ${r.output#[-2000..]}'
 	lines := r.output.split_into_lines()
 	done := lines.filter(it.starts_with('done t='))
