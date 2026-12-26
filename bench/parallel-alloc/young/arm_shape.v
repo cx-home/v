@@ -13,7 +13,7 @@
 // collecting thread (scan_own_kb=) and in all (scan_kb=), the spans their counts and sweeps read
 // (counted=, swept=), the heap's spans in use now (in_use=), and the spans -d vgc_cm_verify found
 // passed by in error (oq_bad=). HALVED sets the walks' back-off when the requests begin; backoff= is
-// what is left of it.
+// what is left of it. work_us= is the mark work the minors recorded, which plans their markers.
 module main
 
 import os
@@ -275,5 +275,5 @@ fn main() {
 	mode, on, arms, disarms := vgc_young_arm_state()
 	own, all := vgc_minor_scan_share()
 	counted, swept, oq_bad := vgc_minor_walk_spans()
-	println('done t=${t} reqs=${reqs} kept=${kept} bad=${bad} minors=${vgc_minor_cycles_count()} missed=${vgc_cm_verify_missed_count()} mode=${mode} on=${int(on)} arms=${arms} disarms=${disarms} hr_arm=${vgc_young_arm_headroom / 1024} hr_left=${vgc_young_left_headroom / 1024} tail_calls=${calls} scan_own_kb=${own / 1024} scan_kb=${all / 1024} counted=${counted} swept=${swept} in_use=${vgc_spans_in_use()} oq_bad=${oq_bad} backoff=${vgc_walk_backoff}')
+	println('done t=${t} reqs=${reqs} kept=${kept} bad=${bad} minors=${vgc_minor_cycles_count()} missed=${vgc_cm_verify_missed_count()} mode=${mode} on=${int(on)} arms=${arms} disarms=${disarms} hr_arm=${vgc_young_arm_headroom / 1024} hr_left=${vgc_young_left_headroom / 1024} tail_calls=${calls} scan_own_kb=${own / 1024} scan_kb=${all / 1024} counted=${counted} swept=${swept} in_use=${vgc_spans_in_use()} oq_bad=${oq_bad} backoff=${vgc_walk_backoff} work_us=${vgc_minor_work_us()}')
 }

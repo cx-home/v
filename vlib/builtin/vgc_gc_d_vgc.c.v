@@ -473,6 +473,8 @@ fn vgc_gc_start() {
 		}
 	}
 	vgc_watch_snapshot(3) // STAGE 3: post spawn-root shade
+	mut mcpu0 := u64(0)
+	mut mwait0 := u64(0)
 	$if vgc_concurrent ? {
 		// cx-home/v#15: the permanent spans written since the last cycle (their
 		// objects are black from the clear; what they point to is found here)
@@ -490,6 +492,11 @@ fn vgc_gc_start() {
 		}
 		if vgc_minor_this_cycle {
 			// the cards, cx-home/v#114's lists (Y2, Y5), cx-home/v#155: here, or on the markers
+			if vgc_minor_par {
+				// the scans are the mark's work wherever they run: left out when one marker ran
+				// them here, the next minor's plan read the drain alone and kept to one marker
+				mcpu0, mwait0 = vgc_mark_cpu_begin()
+			}
 			vgc_minor_scan_begin()
 		}
 	}
@@ -505,7 +512,9 @@ fn vgc_gc_start() {
 	// optimization that must come with alloc-black + a correct barrier.)
 
 	// Parallel mark: drain the work queue (workers only; mutators are stopped)
-	mcpu0, mwait0 := vgc_mark_cpu_begin()
+	if mcpu0 == 0 {
+		mcpu0, mwait0 = vgc_mark_cpu_begin()
+	}
 	vgc_phi[10] = vgc_instr_now()
 	vgc_mtr_ph = 2
 	vgc_parallel_mark()
@@ -551,6 +560,9 @@ fn vgc_gc_start() {
 		vgc_mark_last_work_ns = work_ns
 	}
 	vgc_mark_work_from_cpu(mcpu0, mwait0)
+	if vgc_minor_this_cycle {
+		vgc_minor_work_sum += vgc_minor_mark_last_work_ns
+	}
 	vgc_watch_snapshot(5) // STAGE 5: post final drain (mark term)
 	$if vgc_concurrent ? {
 		// cx-home/v#15: the promotion cycle, and the verifier's full re-mark
