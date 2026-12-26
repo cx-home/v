@@ -109,17 +109,19 @@ fn test_the_rule_disarms_when_the_minors_promote_what_they_read() {
 }
 
 // Leaving is free: after the disarm the mode goes off, and the stores of the requests that follow
-// call the barrier as often as in a process that never armed.
+// call the barrier exactly as often as in a process that never armed. VGC_CM=0: every store under a
+// concurrent mark calls it, and how long those marks run is the box's load (as built, 17.3 to 18.4
+// million calls), not the regime's. A process that kept the mode reads 4 % fewer, one still armed 0.3 %.
 fn test_a_process_that_left_the_regime_pays_no_barrier() {
 	exe := build('-d vgc_wb_count')
 	defer {
 		os.rm(exe) or {}
 	}
-	env := 'REQS=8000 KEEP_FROM=1000 TAIL=1500'
+	env := 'VGC_CM=0 REQS=8000 KEEP_FROM=1000 TAIL=1500'
 	built := run(exe, 'VGC_YOUNG=0 ${env}')
 	left := run(exe, env)
 	assert left.disarms >= 1 && left.mode == 0 && left.bad == 0, left.line
-	assert left.tail <= built.tail + built.tail / 50 + 5000, '${left.line} against ${built.line}'
+	assert built.tail > 0 && left.tail == built.tail, '${left.line} against ${built.line}'
 }
 
 // The births a stop finds in flight: -d vgc_young_born_spin holds each in the alloc-black hook, so
