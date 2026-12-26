@@ -156,6 +156,8 @@ mut:
 	cm_mode                              CmBaseMode
 	cm_reason                            string
 	cm_second_gate                       bool
+	cm_map_tmp                           string // the entry temporary of this statement's `m[k] = v` (cm_map_entry_store), '' = none or taken
+	cm_map_gated                         bool   // that store was written with its entry's own gate
 	inside_smartcast                     bool
 	inside_ternary                       int  // ?: comma separated statements on a single line
 	inside_map_postfix                   bool // inside map++/-- postfix expr

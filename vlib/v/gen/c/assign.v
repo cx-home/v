@@ -1230,12 +1230,19 @@ fn (mut g Gen) assign_stmt(node_ ast.AssignStmt) {
 	// this one's right side (an if expression's branch, a closure) has its own
 	old_bases := g.cm_bases
 	old_mode := g.cm_mode
+	old_map_tmp := g.cm_map_tmp
+	old_map_gated := g.cm_map_gated
+	g.cm_map_tmp = ''
+	g.cm_map_gated = false
+	mut map_tmp := ''
 	g.cm_bases = []CmBase{}
 	g.cm_mode = .name
 	mut epoch := ''
 	// which base of the list, if any, each left side stores through
 	mut base_of := []int{len: node_.left.len, init: -1}
 	pos := g.out.len
+	mut map_decl := ''
+	mut map_front := '' // the temporary's declaration and the gate on the buffer behind it
 	for i, lx in node_.left {
 		lt := if i < node_.left_types.len { node_.left_types[i] } else { ast.void_type }
 		if lt == 0 || !g.contains_ptr(lt) {
@@ -1269,6 +1276,9 @@ fn (mut g Gen) assign_stmt(node_ ast.AssignStmt) {
 			g.cm_reason = ''
 			g.gen_cm_write_barrier(lx, lt)
 			g.cm_census(g.out.len > at, lx)
+			if g.out.len > at && node_.left.len == 1 && g.cm_map_entry_store(lx) {
+				map_tmp = g.new_tmp_var()
+			}
 		}
 	}
 	if g.out.len > pos || g.cm_bases.len > 0 {
@@ -1279,13 +1289,33 @@ fn (mut g Gen) assign_stmt(node_ ast.AssignStmt) {
 		for b in g.cm_bases {
 			g.writeln('void* ${b.tmp} = 0;')
 		}
-		g.write(gates)
+		if map_tmp != '' {
+			decl_pos := g.out.len
+			g.writeln('void* ${map_tmp} = 0;')
+			map_decl = g.out.after(decl_pos)
+			g.write(gates)
+			map_front = g.out.after(decl_pos)
+		} else {
+			g.write(gates)
+		}
 	}
+	g.cm_map_tmp = map_tmp
 	g.cm_mode = if g.cm_bases.len > 0 { CmBaseMode.wrap } else { CmBaseMode.off }
 	g.assign_stmt_body(node_)
 	g.cm_mode = .name
 	g.cm_second_gate = true
-	if epoch != '' {
+	map_gated := map_tmp != '' && g.cm_map_gated
+	g.cm_map_tmp = old_map_tmp
+	g.cm_map_gated = old_map_gated
+	if map_gated {
+		// the statement gates the entry it stores into: the gate on the whole
+		// value buffer in front of it goes. Found by its text: what the right side
+		// hoists in front of the statement (an `or` block) moves its position
+		stmt := g.out.cut_to(pos)
+		g.out.write_string(stmt.replace_once(map_front, map_decl))
+		g.empty_line = stmt.ends_with('\n')
+		g.writeln('if (vgc_wb_epoch_moved(${epoch})) { if (${map_tmp}) { vgc_wb_gate_again((voidptr)(${map_tmp})); } }')
+	} else if epoch != '' {
 		g.writeln('if (vgc_wb_epoch_moved(${epoch})) {')
 		g.indent++
 		// cx-home/v#56 lever 14: the second gate is a call (vgc_wb_gate_again), not
@@ -1321,6 +1351,31 @@ fn (mut g Gen) assign_stmt(node_ ast.AssignStmt) {
 	g.cm_reason = ''
 	g.cm_bases = old_bases
 	g.cm_mode = old_mode
+}
+
+// cm_map_entry_store reports whether left is `m[k]` of a map named by a pure
+// lvalue, whose store the statement can gate at the entry it writes
+// (https://github.com/cx-home/v/issues/155). The gate gen_cm_write_barrier writes
+// for it names the value buffer's base, the only address known in front of the
+// statement; a young collection reads an old buffer from the lowest granule set
+// in it, so that gate made one insert into a large map cost the whole buffer.
+// `*map_get_and_set(&m, &k, &zero) = v` is written over a temporary instead:
+//
+//   size_t _t1 = vgc_wb_epoch_now();
+//   void* _t2 = 0;
+//   (*(T*)(_t2 = (void*)map_get_and_set(&m, &k, &zero), vgc_wb_gate(_t2), _t2)) = v;
+//   if (vgc_wb_epoch_moved(_t1)) { if (_t2) { vgc_wb_gate_again(_t2); } }
+//
+// and `map_set(&m, &k, &v)` carries no gate of the statement's: map.set gates the
+// entry itself, before and after (_t2 stays 0). A statement the index writer
+// generates in any other form keeps the gates on the buffer.
+fn (g &Gen) cm_map_entry_store(left ast.Expr) bool {
+	return match left {
+		ast.IndexExpr { left.is_map && !left.left_type.has_flag(.shared_f) }
+		ast.ParExpr { g.cm_map_entry_store(left.expr) }
+		ast.UnsafeExpr { g.cm_map_entry_store(left.expr) }
+		else { false }
+	}
 }
 
 fn (mut g Gen) assign_stmt_body(node_ ast.AssignStmt) {
