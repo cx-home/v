@@ -770,6 +770,11 @@ fn (mut g Gen) index_of_map(node ast.IndexExpr, sym ast.TypeSymbol) {
 		if g.assign_op == .assign || val_type == ast.string_type {
 			g.cur_indexexpr << node.pos.pos
 			g.is_arraymap_set = true
+			if g.cm_map_tmp != '' {
+				// map.set gates the entry it writes, before and after
+				g.cm_map_tmp = ''
+				g.cm_map_gated = true
+			}
 			g.write('builtin__map_set(')
 		} else {
 			if use_get_and_set {
@@ -809,7 +814,14 @@ fn (mut g Gen) index_of_map(node ast.IndexExpr, sym ast.TypeSymbol) {
 		|| g.inside_map_index || g.inside_array_index || g.inside_left_shift
 		|| (g.is_assign_lhs && !g.is_arraymap_set && get_and_set_types)) {
 		zero := g.type_default(val_type)
-		if use_get_and_set {
+		entry := if use_get_and_set && g.is_assign_lhs { g.cm_map_tmp } else { '' }
+		if entry != '' {
+			// https://github.com/cx-home/v/issues/155: the store's gate is on the
+			// entry get_and_set answers (assign_stmt, cm_map_entry_store)
+			g.cm_map_tmp = ''
+			g.cm_map_gated = true
+			g.write('(*(${val_type_str}*)(${entry} = (void*)builtin__map_get_and_set((map*)')
+		} else if use_get_and_set {
 			g.write('(*(${val_type_str}*)builtin__map_get_and_set((map*)')
 		} else {
 			g.write('(*(${val_type_str}*)builtin__map_get((map*)')
@@ -826,7 +838,12 @@ fn (mut g Gen) index_of_map(node ast.IndexExpr, sym ast.TypeSymbol) {
 		g.is_assign_lhs = false
 		g.write_map_key_arg(node.index, key_type)
 		g.is_assign_lhs = old_is_assign_lhs
-		g.write(', &(${val_type_str}[]){ ${zero} }))')
+		g.write(', &(${val_type_str}[]){ ${zero} })')
+		if entry == '' {
+			g.write(')')
+		} else {
+			g.write(', vgc_wb_gate((voidptr)(${entry})), ${entry}))')
+		}
 	} else {
 		zero := g.type_default(val_type)
 		is_gen_or_and_assign_rhs := gen_or && !g.discard_or_result
