@@ -4,6 +4,7 @@ struct Box {
 }
 
 struct Cell {
+mut:
 	tag int
 	box &Box = unsafe { nil }
 }
@@ -25,6 +26,51 @@ fn store_cell(p &Cell, i int, b &Box) {
 	}
 }
 
+// a field of the element: the element is gated, not p
+@[noinline]
+fn store_field(p &Cell, i int, b &Box) {
+	unsafe {
+		p[i].box = b
+	}
+}
+
+// the index is evaluated once, and it may lie below p
+@[noinline]
+fn store_call(p &&Box, mut at []int, b &Box) {
+	unsafe {
+		p[prev(mut at)] = b
+	}
+}
+
+@[noinline]
+fn prev(mut at []int) int {
+	at[0]--
+	return at[0]
+}
+
+@[noinline]
+fn store_generic[T](p &T, i int, v T) {
+	unsafe {
+		p[i] = v
+	}
+}
+
+// two left sides: each element is gated
+@[noinline]
+fn store_two(p &&Box, i int, b &Box, c &Box) {
+	unsafe {
+		p[i], p[i + 1] = b, c
+	}
+}
+
+// a `mut` array of references in a generic function: its buffer is gated
+@[noinline]
+fn copy_all[T](mut dst []T, src []T) {
+	for i in 0 .. src.len {
+		dst[i] = src[i]
+	}
+}
+
 @[noinline]
 fn store_ints(p &int, i int, v int) {
 	unsafe {
@@ -43,4 +89,24 @@ fn main() {
 	store_cell(unsafe { &Cell(c.data) }, 2, b)
 	store_ints(unsafe { &int(n.data) }, 3, 7)
 	println('${a[1].v} ${c[2].box.v} ${n[3]}')
+	two := &Box{
+		v: 2
+	}
+	mut at := [0]
+	unsafe {
+		store_field(&Cell(c.data), 1, two)
+		store_call(&&Box(a.data) + 3, mut at, two) // a[2]
+		store_cell(&Cell(c.data), 3, two)
+		store_generic[&Box](&&Box(a.data) + 3, -3, two) // a[0]
+		store_generic[Cell](&Cell(c.data) + 3, -3, Cell{
+			tag: 9
+			box: b
+		})
+		store_two(&&Box(a.data), 0, b, two)
+	}
+	a[3] = two
+	mut d := []&Box{len: 4, init: b}
+	copy_all(mut d, a)
+	println(d.map(it.v))
+	println('${a[0].v} ${a[1].v} ${a[2].v} ${at[0]} ${c[0].tag} ${c[0].box.v} ${c[1].box.v} ${c[3].tag} ${c[3].box.v}')
 }
