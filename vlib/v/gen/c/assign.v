@@ -795,7 +795,13 @@ fn (mut g Gen) gen_cm_write_barrier(left ast.Expr, left_type ast.Type) {
 				if left.is_array {
 					// a[i] = v : dirty the dynamic array's backing buffer. A shared
 					// array's is behind its wrapper (`a->val.data`, as index.v emits).
-					arrow := if left.left_type.is_ptr() { '->' } else { '.' }
+					// A `mut` array of a generic function is a pointer its type does
+					// not say (arrays.copy of references did not compile).
+					arrow := if left.left_type.is_ptr() || left.left.is_auto_deref_var() {
+						'->'
+					} else {
+						'.'
+					}
 					val := if left.left_type.has_flag(.shared_f) { 'val.' } else { '' }
 					g.writeln('vgc_wb_gate((voidptr)((${base})${arrow}${val}data));')
 				} else if left.is_farray {
