@@ -115,6 +115,9 @@ fn C.vgc__ws(s &char) // the collector's own writer: write(2), no lock (vgc_plat
 fn C.vgc__wdec(v u64) // a decimal through vgc__ws
 
 __global vgc_phi = [16]u64{}
+
+// the clock at the count's end (VGC_GCTRACE=2's note_us=)
+__global vgc_note_t0 = u64(0)
 // 0 drain objs, 1 drain bytes, 2 drain perm objs, 3 drain perm bytes, 4 drain
 // large objs, 5 drain large bytes
 __global vgc_mtr = [8]u64{}
@@ -589,6 +592,8 @@ fn vgc_gc_start() {
 
 	// Compute live bytes from mark bits
 	marked := vgc_count_marked()
+	vgc_note_t0 = C.vgc_now_ns() // https://github.com/cx-home/v/issues/155: the count's end
+	vgc_phi[13] = vgc_instr_now()
 	// cx-home/v#56 lever 12: a full cycle arms the young regime by its marked
 	// set (vgc_young_end), then the gate's range is set under the stop
 	if !vgc_minor_this_cycle {
@@ -5131,6 +5136,8 @@ fn vgc_cm_finish(self_idx int) {
 	C.vgc_atomic_store_u32(&vgc_force_full, 0)
 
 	marked := vgc_count_marked()
+	vgc_note_t0 = C.vgc_now_ns() // https://github.com/cx-home/v/issues/155: the count's end
+	vgc_phi[13] = vgc_instr_now()
 	vgc_young_end(marked) // cx-home/v#56 lever 12: armed by the marked set
 	if vgc_young_mode != 0 {
 		vgc_young_age_note() // cx-home/v#114: the next minor scans what it notes
@@ -5545,6 +5552,11 @@ fn vgc_gctrace_emit() {
 		C.vgc__wdec(u64(vgc_phi[12] - vgc_phi[7]))
 		C.vgc__ws(c' trace=')
 		C.vgc__wdec(u64(vgc_instr_now() - vgc_phi[12]))
+		// https://github.com/cx-home/v/issues/155: count='s part after the count (vgc_young_age_note)
+		C.vgc__ws(c' note=')
+		C.vgc__wdec(u64(vgc_phi[6] - vgc_phi[13]))
+		C.vgc__ws(c' note_us=')
+		C.vgc__wdec(u64(vgc_ph_us(vgc_note_t0, vgc_ph[6])))
 		C.vgc__ws(c'\n')
 		C.vgc_gctrace_phases(u64(vgc_heap.gc_cycle), vgc_ph_us(vgc_gc_t0, vgc_ph[0]), vgc_ph_us(vgc_ph[0],
 			vgc_ph[1]), vgc_ph_us(vgc_ph[1], vgc_ph[2]), vgc_ph_us(vgc_ph[2], vgc_ph[3]), vgc_ph_us(vgc_ph[3],
