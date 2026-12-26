@@ -592,6 +592,8 @@ fn vgc_gc_start() {
 	// set (vgc_young_end), then the gate's range is set under the stop
 	if !vgc_minor_this_cycle {
 		vgc_young_end(marked)
+	} else if vgc_young_auto {
+		vgc_young_minor_note(marked)
 	}
 	if vgc_young_mode != 0 {
 		vgc_young_age_note() // cx-home/v#114: the next minor scans what it notes
@@ -2096,6 +2098,10 @@ fn vgc_cards_clear() {
 // so the cards are counted for the trace and cleared; from the first cycle on
 // the regime is armed, and vgc_wb_set opens the gate over the arenas.
 fn vgc_young_end(marked u64) {
+	mut arm := false
+	if vgc_young_auto {
+		arm = vgc_young_rule(marked)
+	}
 	if vgc_young_mode == 0 {
 		return
 	}
@@ -2105,11 +2111,128 @@ fn vgc_young_end(marked u64) {
 	vgc_cards_clear()
 	// cx-home/v#56 lever 12: armed for the cycles after this full only while
 	// its marked set (the live set) reads under the bound (vgc_young_live_max)
-	vgc_young_on = if vgc_young_live_max == 0 || marked < vgc_young_live_max {
+	// (https://github.com/cx-home/v/issues/155: or, with no knob, while the rule holds)
+	vgc_young_on = if (vgc_young_auto && arm) || (!vgc_young_auto
+		&& (vgc_young_live_max == 0 || marked < vgc_young_live_max)) {
 		u32(1)
 	} else {
 		u32(0)
 	}
+}
+
+// vgc_young_alloc_kb: the KB the process allocated up to this stop (STW), what its threads have not
+// flushed yet included.
+fn vgc_young_alloc_kb() u64 {
+	mut n := C.vgc_atomic_load_u64(&vgc_heap.total_alloc)
+	for ci in 0 .. vgc_heap.ncaches {
+		n += unsafe { vgc_cache(ci).alloc_delta }
+	}
+	return n / 1024
+}
+
+// vgc_young_shape answers whether a full cycle's end reads the shape the young regime serves (the doc
+// at vgc_young_auto). marked, grew (the marked set's growth since the full before), alloc (allocated
+// since then) and room (that full's headroom and the pool) in KB; live and allocating threads.
+fn vgc_young_shape(marked u64, grew u64, alloc u64, room u64, live u64, allocating u64) bool {
+	return live >= vgc_young_arm_live && live >= 2 * allocating && marked >= vgc_young_arm_min / 1024
+		&& room * 2 >= marked && alloc > 0 && grew * 8 <= alloc
+}
+
+// vgc_young_run_bad answers whether a run of n minors cost more than it saved (the doc at
+// vgc_young_auto): promoted and alloc in KB, the minors' mark work and the full's in us.
+fn vgc_young_run_bad(n u64, promoted u64, alloc u64, work u64, full_work u64) bool {
+	return n >= 2 && (promoted * 8 > alloc || (full_work > 0 && work >= n * full_work))
+}
+
+// vgc_young_minor_note (STW, a minor's end, before its marked set is stored) adds the minor to its
+// run's record.
+fn vgc_young_minor_note(marked u64) {
+	prev := C.vgc_atomic_load_u64(&vgc_heap.heap_marked)
+	now := vgc_young_alloc_kb()
+	vgc_young_run_n++
+	if marked > prev {
+		vgc_young_run_promoted_kb += (marked - prev) / 1024
+	}
+	if now > vgc_young_stop_alloc_kb {
+		vgc_young_run_alloc_kb += now - vgc_young_stop_alloc_kb
+	}
+	vgc_young_run_work_us += vgc_minor_mark_last_work_ns / 1000
+	vgc_young_stop_alloc_kb = now
+}
+
+// vgc_young_rule (STW, a full cycle's end, before its marked set and goal are stored) decides whether
+// minors run after this full (the doc at vgc_young_auto), and sets the mode at the first of the two
+// arming stops.
+fn vgc_young_rule(marked u64) bool {
+	now := vgc_young_alloc_kb()
+	alloc := if now > vgc_young_full_alloc_kb { now - vgc_young_full_alloc_kb } else { u64(0) }
+	n, promoted, run_alloc, work := vgc_young_run_n, vgc_young_run_promoted_kb, vgc_young_run_alloc_kb, vgc_young_run_work_us
+	vgc_young_full_alloc_kb = now
+	vgc_young_stop_alloc_kb = now
+	vgc_young_run_n = 0
+	vgc_young_run_promoted_kb = 0
+	vgc_young_run_alloc_kb = 0
+	vgc_young_run_work_us = 0
+	if vgc_young_minors <= 0 {
+		return false
+	}
+	if vgc_young_on != 0 {
+		if n > 0 {
+			if vgc_young_run_bad(n, promoted, run_alloc, work, vgc_mark_last_work_ns / 1000) {
+				vgc_young_bad_runs++
+			} else {
+				vgc_young_bad_runs = 0
+			}
+		}
+		if vgc_young_bad_runs < 2 {
+			return true
+		}
+		vgc_young_bad_runs = 0
+		vgc_young_shape_runs = 0
+		vgc_young_disarms++
+		vgc_young_wait = vgc_young_wait_next
+		if vgc_young_wait_next < 1024 {
+			vgc_young_wait_next *= 2
+		}
+		return false
+	}
+	// a forced cycle (gc_collect, an OOM retry) reads no interval of the program's own
+	if vgc_own_forced {
+		return false
+	}
+	if vgc_young_wait > 0 {
+		vgc_young_wait--
+		return false
+	}
+	grew := if marked > vgc_full_marked { (marked - vgc_full_marked) / 1024 } else { u64(0) }
+	mut room := vgc_heap.pool_bytes / 1024
+	if vgc_full_goal > vgc_full_marked {
+		room += (vgc_full_goal - vgc_full_marked) / 1024
+	}
+	allocating := if vgc_acct_threads > vgc_acct_threads_prev {
+		vgc_acct_threads
+	} else {
+		vgc_acct_threads_prev
+	}
+	if !vgc_young_shape(marked / 1024, grew, alloc, room,
+		u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads)), u64(allocating)) {
+		vgc_young_shape_runs = 0
+		return false
+	}
+	vgc_young_shape_runs++
+	if vgc_young_shape_runs < 2 {
+		return false
+	}
+	if vgc_young_mode == 0 {
+		// the first arming stop: the hooks run from here on, no minor yet
+		vgc_young_mode = 1
+		vgc_nursery_reserve_range()
+		$if !vgc_young_arm_one_stop ? {
+			return false
+		}
+	}
+	vgc_young_arms++
+	return true
 }
 
 // vgc_minor_plan decides whether the cycle about to start is minor
