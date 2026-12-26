@@ -2248,6 +2248,7 @@ __global vgc_young_disarms = u64(0)
 // the headroom at the last arming stop, and what the last disarming stop left (given back to the first)
 __global vgc_young_arm_headroom = u64(0)
 __global vgc_young_left_headroom = u64(0)
+__global vgc_young_left = false // a disarming stop: its trigger gives the headroom back
 __global vgc_young_full_alloc_kb = u64(0) // allocated by the process at the last full cycle's end
 __global vgc_young_stop_alloc_kb = u64(0) // the same at the last cycle's end
 __global vgc_young_stop_marked_kb = u64(0) // the marked set there, a concurrent middle's births in it

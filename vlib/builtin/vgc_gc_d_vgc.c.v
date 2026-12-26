@@ -2208,15 +2208,7 @@ fn vgc_young_rule(marked u64) bool {
 		vgc_young_bad_runs = 0
 		vgc_young_shape_runs = 0
 		vgc_young_disarms++
-		// the minors' stops are read as the process's collections cost, so the headroom climbs under
-		// them (binary-trees 18 armed by force: 87 MB at the arming stop, 128 from the first minor
-		// on): what it climbed by is given back here, else the heap keeps it for the rest of the run
-		$if !vgc_young_keep_headroom ? {
-			if vgc_headroom > vgc_young_arm_headroom {
-				vgc_headroom = vgc_young_arm_headroom
-			}
-		}
-		vgc_young_left_headroom = vgc_headroom
+		vgc_young_left = true // this stop's trigger gives the headroom back (vgc_update_trigger)
 		vgc_young_wait = vgc_young_wait_next
 		if vgc_young_wait_next < 1024 {
 			vgc_young_wait_next *= 2
@@ -11518,6 +11510,18 @@ fn vgc_update_trigger() {
 		}
 		if hr > hr_max {
 			hr = hr_max
+		}
+		// https://github.com/cx-home/v/issues/155: the stop that leaves the young regime. The band above
+		// read the minors' stops as what this process's collections cost and climbed on them, at this
+		// stop too: the headroom goes back to the arming stop's (vgc_young_arm_headroom)
+		if vgc_young_left {
+			vgc_young_left = false
+			$if !vgc_young_keep_headroom ? {
+				if hr > vgc_young_arm_headroom && vgc_young_arm_headroom >= hr_min {
+					hr = vgc_young_arm_headroom
+				}
+			}
+			vgc_young_left_headroom = hr
 		}
 		vgc_headroom = hr
 	}
