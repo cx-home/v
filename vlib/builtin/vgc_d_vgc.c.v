@@ -2202,6 +2202,47 @@ __global vgc_young_minors = int(8)
 // json-codec 1 KB at 1–4 MB marked, the issue's rows. VGC_YOUNG_LIVE_MB sets
 // it in MB (0 = no bound: minors at any size).
 __global vgc_young_live_max = u64(32) * 1024 * 1024
+// https://github.com/cx-home/v/issues/155 slice 2: the young regime armed with no knob. VGC_YOUNG
+// unset, a process starts as built (vgc_young_mode 0: no nursery, the gate on the permanent range),
+// and a full cycle's end (vgc_young_rule, STW) turns the regime on for the shape it serves: a server
+// whose garbage up to the goal and free pool stand well over its marked set. VGC_YOUNG=0 or 1 in the
+// environment leaves the rule out (0: never on; 1: on from the start, under vgc_young_live_max).
+//
+// The shape, read at a full cycle's end (vgc_young_shape): at least vgc_young_arm_live live threads
+// and twice as many live as allocated since the last two stops (a pool that mostly waits: the MCP
+// door reads 27 to 31 live and 1 to 7 allocating at 1, 100 and 1,000 clients, binary-trees 18 reads
+// 10 and 8); vgc_young_arm_min marked or more; the last headroom and the pool together over half the
+// marked set; and the marked set grown by an eighth at most of the bytes allocated since the full
+// before.
+//
+// It arms in TWO stops. The second full in a row with the shape sets vgc_young_mode and reserves the
+// nursery; the next one with it sets vgc_young_on. Between the two the hooks the regime needs already
+// run: a birth beside a concurrent middle writes its thread's young_born_last, and a free clears the
+// mark bit. With both set at one stop, a birth in flight across it would be old, on no list and with
+// no card, and the next minor would free what it holds (-d vgc_young_arm_one_stop, the teeth build of
+// vgc_young_arm_test.v).
+//
+// It disarms at a full cycle's end after two runs of minors in a row that promoted over an eighth of
+// the bytes allocated (the door: 0.06 to 0.08; binary-trees 18: 0.25 to 0.45) or whose mean mark
+// work reached the full's. It then waits 8 full cycles before it may arm again, twice as many each
+// time. A disarmed process keeps the mode, so it keeps the nursery and pays the wider permanent gate.
+// These words count KB, never bytes: a byte count passes through the arenas' addresses
+// and would root what lies there (the doc in vgc_scan_data_range).
+__global vgc_young_auto = true
+const vgc_young_arm_live = u64(8)
+const vgc_young_arm_min = u64(16) * 1024 * 1024
+__global vgc_young_shape_runs = int(0)
+__global vgc_young_wait = u64(0)
+__global vgc_young_wait_next = u64(8)
+__global vgc_young_bad_runs = int(0)
+__global vgc_young_arms = u64(0)
+__global vgc_young_disarms = u64(0)
+__global vgc_young_full_alloc_kb = u64(0) // allocated by the process at the last full cycle's end
+__global vgc_young_stop_alloc_kb = u64(0) // the same at the last cycle's end
+__global vgc_young_run_n = u64(0) // this run's minors, their promotions, allocation and mark work
+__global vgc_young_run_promoted_kb = u64(0)
+__global vgc_young_run_alloc_kb = u64(0)
+__global vgc_young_run_work_us = u64(0)
 __global vgc_minor_this_cycle = false
 __global vgc_minor_count = u64(0)
 __global vgc_minor_cycles = u64(0)
@@ -2415,6 +2456,12 @@ fn vgc_wb_regime() u32 {
 // step 2; 0 with the young regime off).
 pub fn vgc_minor_cycles_count() u64 {
 	return vgc_minor_cycles
+}
+
+// vgc_young_arm_state reports the arming rule (https://github.com/cx-home/v/issues/155 slice 2): the
+// mode, whether minors run now, how often the rule armed the regime and how often it disarmed it.
+pub fn vgc_young_arm_state() (int, bool, u64, u64) {
+	return vgc_young_mode, vgc_young_on != 0, vgc_young_arms, vgc_young_disarms
 }
 
 // vgc_minor_last_walk reports the last minor cycle's card scan as the
@@ -5576,6 +5623,7 @@ pub fn vgc_init() {
 			yv := C.atoll(young_env)
 			if yv >= 0 && yv <= 1 {
 				vgc_young_mode = int(yv)
+				vgc_young_auto = false // https://github.com/cx-home/v/issues/155: the operator's choice stands
 			}
 		}
 		// cx-home/v#56 lever 7: the nursery's range, under the young regime
@@ -5610,6 +5658,7 @@ pub fn vgc_init() {
 	} $else {
 		vgc_perm_mode = 0
 		vgc_young_mode = 0
+		vgc_young_auto = false
 	}
 	ww_env := C.getenv(c'VGC_WALK_WORKERS')
 	if ww_env != unsafe { nil } {
@@ -10206,7 +10255,9 @@ fn vgc_alloc_black_hook(span &VGC_Span, obj_idx u32) {
 				// Y6): the birth stays in flight — marked and listed, its address
 				// not yet computed by the allocation — long enough for a stop to
 				// land here, which is the case vgc_young_born_test's spin arm reads
-				if vgc_young_on != 0 && !span.noscan {
+				// (vgc_young_auto: the arming rule's stops as well, before the regime runs;
+				// vgc_young_arm_test.v)
+				if (vgc_young_on != 0 || vgc_young_auto) && !span.noscan {
 					mut spin := u64(0)
 					for _ in 0 .. 20000 {
 						spin += C.vgc_atomic_load_u64(&vgc_young_born_n)
@@ -11952,8 +12003,10 @@ fn vgc_free(ptr voidptr) {
 		// the slot's next occupant old at birth with the phase off — no stop
 		// names it, the hook never sees it, its initialising stores carry no
 		// card. The bit goes with the free (as the permanent bit above): the next
-		// occupant is born young. The regime off: one compare.
-		if vgc_young_on != 0 && span.mark_bits != unsafe { nil } {
+		// occupant is born young. The regime off: one compare. The guard is the mode, as
+		// the birth hook's: a free in the concurrent middle of the full cycle that arms the
+		// regime leaves the same stale bit (https://github.com/cx-home/v/issues/155).
+		if vgc_young_mode != 0 && span.mark_bits != unsafe { nil } {
 			unsafe {
 				_ = C.vgc_atomic_fetch_and_u8(&u8(voidptr(usize(span.mark_bits) +
 					usize(obj_idx >> 3))), ~mask)
