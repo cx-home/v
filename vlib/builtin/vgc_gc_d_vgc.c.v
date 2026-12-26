@@ -2103,6 +2103,7 @@ fn vgc_young_end(marked u64) {
 		arm = vgc_young_rule(marked)
 	}
 	if vgc_young_mode == 0 {
+		vgc_young_on = 0
 		return
 	}
 	if vgc_gctrace >= 2 {
@@ -2134,7 +2135,8 @@ fn vgc_young_alloc_kb() u64 {
 // at vgc_young_auto). marked, grew (the marked set's growth since the full before), alloc (allocated
 // since then) and room (that full's headroom and the pool) in KB; live and allocating threads.
 fn vgc_young_shape(marked u64, grew u64, alloc u64, room u64, live u64, allocating u64) bool {
-	return live >= vgc_young_arm_live && live >= 2 * allocating && marked >= vgc_young_arm_min / 1024
+	waiting := vgc_young_any || (live >= vgc_young_arm_live && live >= 2 * allocating)
+	return waiting && marked >= vgc_young_arm_min / 1024
 		&& room * 2 >= marked && alloc > 0 && grew * 8 <= alloc
 }
 
@@ -2196,6 +2198,9 @@ fn vgc_young_rule(marked u64) bool {
 		}
 		return false
 	}
+	if vgc_young_wait > 0 {
+		vgc_young_mode = 0 // a full after the disarming stop: as built from here on
+	}
 	// a forced cycle (gc_collect, an OOM retry) reads no interval of the program's own
 	if vgc_own_forced {
 		return false
@@ -2217,6 +2222,7 @@ fn vgc_young_rule(marked u64) bool {
 	if !vgc_young_shape(marked / 1024, grew, alloc, room,
 		u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads)), u64(allocating)) {
 		vgc_young_shape_runs = 0
+		vgc_young_mode = 0
 		return false
 	}
 	vgc_young_shape_runs++
@@ -2226,7 +2232,9 @@ fn vgc_young_rule(marked u64) bool {
 	if vgc_young_mode == 0 {
 		// the first arming stop: the hooks run from here on, no minor yet
 		vgc_young_mode = 1
-		vgc_nursery_reserve_range()
+		if vgc_nursery_base == 0 {
+			vgc_nursery_reserve_range()
+		}
 		$if !vgc_young_arm_one_stop ? {
 			return false
 		}
