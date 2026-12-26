@@ -486,10 +486,8 @@ fn vgc_gc_start() {
 			vgc_phi[9] = vgc_instr_now()
 		}
 		if vgc_minor_this_cycle {
-			vgc_phi[13] = vgc_instr_now()
-			vgc_minor_cards()
-			vgc_phi[14] = vgc_instr_now()
-			vgc_young_age_scan() // cx-home/v#114 (Y2 list, Y5 births), cx-home/v#155
+			// the cards, cx-home/v#114's lists (Y2, Y5), cx-home/v#155: here, or on the markers
+			vgc_minor_scan_begin()
 		}
 	}
 	vgc_roots_par_n = 1
@@ -508,6 +506,9 @@ fn vgc_gc_start() {
 	vgc_phi[10] = vgc_instr_now()
 	vgc_mtr_ph = 2
 	vgc_parallel_mark()
+	if vgc_minor_this_cycle {
+		vgc_minor_scan_end()
+	}
 	vgc_mtr_ph = 0
 	vgc_phi[11] = vgc_instr_now()
 	vgc_watch_snapshot(4) // STAGE 4: post parallel-mark drain
@@ -1356,6 +1357,9 @@ fn vgc_stop_claim_slot(mut span VGC_Span, idx u32) {
 		C.memset(voidptr(span.base + usize(idx) * usize(span.elem_size)), 0, span.elem_size)
 	}
 	vgc_stop_quar_claimed++
+	if vgc_oq_on != 0 {
+		vgc_oq_drop(span) // https://github.com/cx-home/v/issues/155: its marks changed after the count
+	}
 }
 
 // vgc_stw_resume releases the locks vgc_stw_stop took (reverse order), lets the
@@ -2395,7 +2399,7 @@ fn vgc_minor_next(marked u64) bool {
 	return true
 }
 
-// vgc_minor_cards scans, on the collecting thread, the old objects of every
+// vgc_minor_cards scans, on every marker (slice 5, below), the old objects of every
 // page a card was set in since the last stop (STW, cx-home/v#56 step 2): an
 // old object's pointer to a young one lies in a page whose card the barrier
 // set, and the young object is shaded like a root's referent. Lever 9: the
@@ -2430,7 +2434,75 @@ fn vgc_minor_next(marked u64) bool {
 //     begins in: a young neighbour's store there costs the few words between the granule's start
 //     and the object's end, not the object. Those read in part are tails, the others old_objs.
 // VGC_MINOR_SEL=0: every old object of a dirty page, whole. vgc_young_old_neighbours_test.v.
-fn vgc_minor_cards() {
+//
+// https://github.com/cx-home/v/issues/155 slice 5: marker w's share. The carved extent is claimed in
+// pieces of vgc_minor_piece bytes from one cursor. A piece begins and ends at a span's edge
+// (vgc_minor_edge): both sides of a cut ask the same question of the same address, so every page is
+// one marker's, a span is never read by two, and a large span belongs to the piece it begins in.
+fn vgc_minor_cards(w int) {
+	nar := vgc_arenas_count()
+	mut ai := 0
+	mut first := u32(0) // the number of arena ai's first piece
+	for {
+		k := C.vgc_atomic_add_u32(&vgc_minor_card_cursor, 1) - 1
+		mut np := u32(0)
+		for ai < nar {
+			np = u32((unsafe { vgc_heap.arenas[ai].used } + vgc_minor_piece - 1) / vgc_minor_piece)
+			if k < first + np {
+				break
+			}
+			first += np
+			ai++
+		}
+		if ai >= nar {
+			return
+		}
+		abase := unsafe { vgc_heap.arenas[ai].base }
+		aend := abase + unsafe { vgc_heap.arenas[ai].used }
+		mut lo := abase + usize(k - first) * vgc_minor_piece
+		mut hi := aend
+		if k + 1 < first + np {
+			hi = vgc_minor_edge(lo + vgc_minor_piece, aend)
+		}
+		if k > first {
+			lo = vgc_minor_edge(lo, aend)
+		}
+		if lo < hi {
+			vgc_minor_cards_range(lo, hi, w)
+		}
+		vgc_minor_scan_share_work(w)
+	}
+}
+
+const vgc_minor_piece = usize(512) * 1024
+
+// vgc_minor_edge answers where the piece that begins at page address a begins: at a, or past the
+// span in use that a page of lies before a and a page of lies at it.
+@[inline]
+fn vgc_minor_edge(a usize, aend usize) usize {
+	span := vgc_find_span(voidptr(a))
+	if span == unsafe { nil } || !span.in_use || span.base >= a {
+		return a
+	}
+	send := span.base + usize(span.npages) * vgc_page_size
+	if send <= a {
+		return a
+	}
+	return if send < aend { send } else { aend }
+}
+
+// vgc_minor_scan_share_work gives half of a scanning marker's grey buffer to the markers that have
+// none, as the drain does between two objects (vgc_drain_mark_parallel).
+@[inline]
+fn vgc_minor_scan_share_work(w int) {
+	if vgc_minor_scan_on && C.vgc_atomic_load_u32(&vgc_mark_idle) > 0
+		&& unsafe { voidptr(vgc_heap.work_full) } == unsafe { nil } {
+		vgc_work_balance(w)
+	}
+}
+
+// vgc_minor_cards_range scans the pages [from_, to) of one arena (vgc_minor_cards).
+fn vgc_minor_cards_range(from_ usize, to usize, w int) {
 	mut spans := u64(0)
 	mut objs := u64(0)
 	mut visited := u64(0)
@@ -2439,130 +2511,197 @@ fn vgc_minor_cards() {
 	// cx-core-code#392 K1: a page's cards are vgc_page_card_bytes (a bit for 64 B), read
 	// as two words; a page is dirty when any bit is set. The walk reads the arenas'
 	// carved extent by chunk piece (vgc_cards_piece), not whole tables.
-	for ai in 0 .. vgc_arenas_count() {
-		abase := unsafe { vgc_heap.arenas[ai].base }
-		aend := abase + unsafe { vgc_heap.arenas[ai].used }
-		mut a := abase
-		for a < aend {
-			pe := vgc_cards_piece(a, aend)
-			cards := C.vgc_chunk_cards_of(a)
-			if cards == unsafe { nil } {
-				a = pe
+	mut a := from_
+	for a < to {
+		pe := vgc_cards_piece(a, to)
+		cards := C.vgc_chunk_cards_of(a)
+		if cards == unsafe { nil } {
+			a = pe
+			continue
+		}
+		mut prev := &VGC_Span(unsafe { nil })
+		mut counted := false
+		mut done := u32(0)
+		mut plo := a & ~(vgc_page_size - 1)
+		for plo < pe {
+			c := unsafe { &u8(voidptr(usize(cards) + ((plo >> vgc_wb_card_shift) & (vgc_chunk_cards_n - 1)))) }
+			if !vgc_page_cards_any(c) {
+				plo += vgc_page_size
 				continue
 			}
-			mut prev := &VGC_Span(unsafe { nil })
-			mut counted := false
-			mut done := u32(0)
-			mut plo := a & ~(vgc_page_size - 1)
-			for plo < pe {
-				c := unsafe { &u8(voidptr(usize(cards) + ((plo >> vgc_wb_card_shift) & (vgc_chunk_cards_n - 1)))) }
-				if !vgc_page_cards_any(c) {
-					plo += vgc_page_size
-					continue
+			// the page's bits, taken before they are cleared
+			mut gbits := [2]u64{} // vgc_page_card_words of them (an 8 KB page)
+			cw := unsafe { &u64(voidptr(c)) }
+			for wi in 0 .. vgc_page_card_words {
+				gbits[wi] = if vgc_minor_sel { unsafe { cw[wi] } } else { ~u64(0) }
+			}
+			vgc_page_cards_zero(c)
+			pg_lo := plo
+			plo += vgc_page_size
+			mut span := vgc_find_span(voidptr(pg_lo))
+			if span == unsafe { nil } || !span.in_use {
+				continue
+			}
+			if span != prev {
+				prev = span
+				counted = false
+				done = 0
+				visited++
+			}
+			if span.noscan || span.alloc_bits == unsafe { nil } || span.mark_bits == unsafe { nil }
+				|| span.elem_size == 0 {
+				continue
+			}
+			if !counted {
+				counted = true
+				spans++
+			}
+			elem := usize(span.elem_size)
+			// the old objects overlapping the page: from the one holding its first byte to the
+			// one holding its last, those a set granule names
+			mut lo := u32(0)
+			if pg_lo > span.base {
+				lo = u32((pg_lo - span.base) / elem)
+			}
+			if lo < done {
+				lo = done
+			}
+			mut hi := u32((pg_lo + vgc_page_size - 1 - span.base) / elem)
+			if hi >= span.nelems {
+				hi = span.nelems - 1
+			}
+			if lo > hi {
+				continue
+			}
+			for b := lo >> 3; b <= hi >> 3; b++ {
+				mut old := u32(unsafe { span.alloc_bits[b] & span.mark_bits[b] })
+				if b == lo >> 3 {
+					old &= u32(0xff) << (lo & 7)
 				}
-				// the page's bits, taken before they are cleared
-				mut gbits := [2]u64{} // vgc_page_card_words of them (an 8 KB page)
-				cw := unsafe { &u64(voidptr(c)) }
-				for wi in 0 .. vgc_page_card_words {
-					gbits[wi] = if vgc_minor_sel { unsafe { cw[wi] } } else { ~u64(0) }
+				if b == hi >> 3 {
+					old &= u32(0xff) >> (7 - (hi & 7))
 				}
-				vgc_page_cards_zero(c)
-				pg_lo := plo
-				plo += vgc_page_size
-				mut span := vgc_find_span(voidptr(pg_lo))
-				if span == unsafe { nil } || !span.in_use {
-					continue
-				}
-				if span != prev {
-					prev = span
-					counted = false
-					done = 0
-					visited++
-				}
-				if span.noscan || span.alloc_bits == unsafe { nil } || span.mark_bits == unsafe { nil }
-					|| span.elem_size == 0 {
-					continue
-				}
-				if !counted {
-					counted = true
-					spans++
-				}
-				elem := usize(span.elem_size)
-				// the old objects overlapping the page: from the one holding its first byte to the
-				// one holding its last, those a set granule names
-				mut lo := u32(0)
-				if pg_lo > span.base {
-					lo = u32((pg_lo - span.base) / elem)
-				}
-				if lo < done {
-					lo = done
-				}
-				mut hi := u32((pg_lo + vgc_page_size - 1 - span.base) / elem)
-				if hi >= span.nelems {
-					hi = span.nelems - 1
-				}
-				if lo > hi {
-					continue
-				}
-				for b := lo >> 3; b <= hi >> 3; b++ {
-					mut old := u32(unsafe { span.alloc_bits[b] & span.mark_bits[b] })
-					if b == lo >> 3 {
-						old &= u32(0xff) << (lo & 7)
+				for old != 0 {
+					idx := (b << 3) + u32(C.vgc_ctz64(u64(old)))
+					old &= old - 1
+					olo := span.base + usize(idx) * elem
+					// the object's granules in this page
+					g0 := if olo > pg_lo { (olo - pg_lo) >> vgc_wb_gran_shift } else { usize(0) }
+					mut g1 := (olo + elem - 1 - pg_lo) >> vgc_wb_gran_shift
+					if g1 >= vgc_page_grans {
+						g1 = vgc_page_grans - 1
 					}
-					if b == hi >> 3 {
-						old &= u32(0xff) >> (7 - (hi & 7))
+					g := vgc_grans_first(&gbits[0], g0, g1)
+					if g > g1 {
+						continue
 					}
-					for old != 0 {
-						idx := (b << 3) + u32(C.vgc_ctz64(u64(old)))
-						old &= old - 1
-						olo := span.base + usize(idx) * elem
-						// the object's granules in this page
-						g0 := if olo > pg_lo { (olo - pg_lo) >> vgc_wb_gran_shift } else { usize(0) }
-						mut g1 := (olo + elem - 1 - pg_lo) >> vgc_wb_gran_shift
-						if g1 >= vgc_page_grans {
-							g1 = vgc_page_grans - 1
-						}
-						g := vgc_grans_first(&gbits[0], g0, g1)
-						if g > g1 {
-							continue
-						}
-						// from the lowest granule set to the object's end (the doc above)
-						mut from := pg_lo + (g << vgc_wb_gran_shift)
-						if from < olo {
-							from = olo
-						}
-						$if vgc_cm_verify ? {
-							vgc_cmv_shadow_obj(span, from, olo + elem)
-						}
-						vgc_scan_old_words(from, olo + elem)
-						if from == olo {
-							objs++
-						} else {
-							tails++
-						}
-						nbytes += u64(olo + elem - from)
-						done = idx + 1
+					// from the lowest granule set to the object's end (the doc above)
+					mut from := pg_lo + (g << vgc_wb_gran_shift)
+					if from < olo {
+						from = olo
 					}
+					$if vgc_cm_verify ? {
+						vgc_cmv_shadow_obj(span, from, olo + elem)
+					}
+					vgc_scan_old_words(from, olo + elem, w)
+					if from == olo {
+						objs++
+					} else {
+						tails++
+					}
+					nbytes += u64(olo + elem - from)
+					done = idx + 1
 				}
 			}
-			a = pe
 		}
+		a = pe
 	}
-	vgc_minor_last_spans = spans
-	vgc_minor_last_objs = objs
-	vgc_minor_last_visited = visited
-	vgc_minor_last_tails = tails
-	vgc_minor_last_bytes = nbytes
+	o := w * 16
+	vgc_minor_scan_sum[o] += spans
+	vgc_minor_scan_sum[o + 1] += objs
+	vgc_minor_scan_sum[o + 2] += visited
+	vgc_minor_scan_sum[o + 3] += tails
+	vgc_minor_scan_sum[o + 4] += nbytes
 }
 
-// vgc_scan_old_words shades what the words of an old object name, as vgc_scan_range does, on the
-// collecting thread: the words that need nothing — zero, or outside the arenas and the closure
+// vgc_minor_scan_begin (STW, a minor, after its roots and the permanent re-scan) sets the two scans
+// up. With more than one marker they run at the head of the mark phase, on all of them; else, and
+// under the builds whose shade path writes shared counters, here, on the collecting thread.
+fn vgc_minor_scan_begin() {
+	for i in 0 .. vgc_walk_sum_len {
+		vgc_minor_scan_sum[i] = 0
+	}
+	vgc_minor_cards_instr = 0
+	vgc_minor_age_instr = 0
+	C.vgc_atomic_store_u32(&vgc_minor_card_cursor, 0)
+	C.vgc_atomic_store_u32(&vgc_minor_age_cursor, 0)
+	// Y5: the births marked since the last cycle's end
+	nb := C.vgc_atomic_load_u64(&vgc_young_born_n)
+	vgc_young_born_last = nb
+	vgc_minor_born_n = nb
+	if nb > vgc_young_born_cap || (nb > 0 && vgc_young_born_objs == unsafe { nil }) {
+		vgc_minor_born_n = 0
+		vgc_young_born_overflow()
+	}
+	mut par := vgc_minor_par && vgc_mark_nworkers_cur > 1 && vgc_mark_pool_n > 0
+	$if vgc_rootdiag ? || vgc_unaligned_audit ? {
+		par = false
+	}
+	if par {
+		vgc_minor_scan_on = true
+		return
+	}
+	vgc_minor_scan(0)
+}
+
+// vgc_minor_scan is marker w's share of the two scans.
+fn vgc_minor_scan(w int) {
+	mut i0 := u64(0)
+	mut i1 := u64(0)
+	if w == 0 {
+		i0 = vgc_instr_now()
+	}
+	vgc_minor_cards(w)
+	if w == 0 {
+		i1 = vgc_instr_now()
+		vgc_minor_cards_instr = i1 - i0
+	}
+	vgc_young_age_scan(w)
+	if w == 0 {
+		vgc_minor_age_instr = vgc_instr_now() - i1
+	}
+}
+
+// vgc_minor_scan_end (STW, after the mark phase's join) sums what the markers' scans read.
+fn vgc_minor_scan_end() {
+	vgc_minor_scan_on = false
+	vgc_young_age_n = 0
+	mut s := [6]u64{}
+	for w in 0 .. vgc_max_markers {
+		for k in 0 .. 6 {
+			s[k] += vgc_minor_scan_sum[w * 16 + k]
+		}
+	}
+	vgc_minor_last_spans = s[0]
+	vgc_minor_last_objs = s[1]
+	vgc_minor_last_visited = s[2]
+	vgc_minor_last_tails = s[3]
+	vgc_minor_last_bytes = s[4]
+	vgc_age_bytes = s[5]
+	if vgc_mark_nworkers_cur > 1 {
+		vgc_minor_scan_own += vgc_minor_scan_sum[4] + vgc_minor_scan_sum[5]
+		vgc_minor_scan_all += s[4] + s[5]
+	}
+}
+
+// vgc_scan_old_words shades what the words of an old object name, as vgc_scan_range does, on
+// marker w: the words that need nothing — zero, or outside the arenas and the closure
 // range — are passed in one tight loop (vgc_perm_words_skip), and a word into a page of a settled
 // permanent span names a permanent object or a free slot (vgc_scan_perm_obj's rule), so it is
 // dropped before the span is looked up.
-fn vgc_scan_old_words(lo usize, hi usize) {
+fn vgc_scan_old_words(lo usize, hi usize, w int) {
 	$if vgc_cm_verify ? || vgc_rootdiag ? {
-		vgc_scan_range(lo, hi, 0)
+		vgc_scan_range(lo, hi, w)
 		return
 	}
 	alo := vgc_arena_lo
@@ -2578,7 +2717,7 @@ fn vgc_scan_old_words(lo usize, hi usize) {
 		if val - alo < alen && C.vgc_spage_in(val) != 0 {
 			continue
 		}
-		vgc_shade(val, 0)
+		vgc_shade(val, w)
 	}
 }
 
@@ -4057,33 +4196,40 @@ fn vgc_young_age_note() {
 // object finished: Y6 in vgc_young_age_note), but a marked object no one read
 // is what -d vgc_cm_verify counts as a miss. While a dirty page had all its old
 // objects read, that read covered it by luck; it is read here by name.
-fn vgc_young_age_scan() {
-	vgc_age_bytes = 0
-	for i in 0 .. vgc_young_age_n {
-		vgc_young_age_scan_one(unsafe { vgc_young_age_objs[i] })
-	}
-	vgc_young_age_n = 0
-	for i in 0 .. vgc_heap.ncaches {
-		c := unsafe { vgc_cache(i) }
-		if c.registered && !c.finished && c.young_born_last != 0 {
-			vgc_young_age_scan_one(~c.young_born_last)
+//
+// https://github.com/cx-home/v/issues/155 slice 5: marker w's share. The noted objects, the threads'
+// last births and the births since the last cycle's end are one row of numbers, claimed in groups.
+fn vgc_young_age_scan(w int) {
+	n_age := vgc_young_age_n
+	n_caches := u64(vgc_heap.ncaches)
+	total := n_age + n_caches + vgc_minor_born_n
+	for {
+		lo := u64(C.vgc_atomic_add_u32(&vgc_minor_age_cursor, vgc_minor_age_group) - vgc_minor_age_group)
+		if lo >= total {
+			return
 		}
-	}
-	// Y5: the births marked since the last cycle's end
-	nb := C.vgc_atomic_load_u64(&vgc_young_born_n)
-	vgc_young_born_last = nb
-	if nb > vgc_young_born_cap || (nb > 0 && vgc_young_born_objs == unsafe { nil }) {
-		vgc_young_born_overflow()
-		return
-	}
-	for i in 0 .. nb {
-		vgc_young_age_scan_one(unsafe { vgc_young_born_objs[i] })
+		hi := if lo + vgc_minor_age_group < total { lo + vgc_minor_age_group } else { total }
+		for i in lo .. hi {
+			if i < n_age {
+				vgc_young_age_scan_one(unsafe { vgc_young_age_objs[i] }, w)
+			} else if i < n_age + n_caches {
+				c := unsafe { vgc_cache(int(i - n_age)) }
+				if c.registered && !c.finished && c.young_born_last != 0 {
+					vgc_young_age_scan_one(~c.young_born_last, w)
+				}
+			} else {
+				vgc_young_age_scan_one(unsafe { vgc_young_born_objs[i - n_age - n_caches] }, w)
+			}
+		}
+		vgc_minor_scan_share_work(w)
 	}
 }
 
+const vgc_minor_age_group = u32(16)
+
 // vgc_young_age_scan_one scans the object at base whole when it is old
 // (allocated and marked).
-fn vgc_young_age_scan_one(base usize) {
+fn vgc_young_age_scan_one(base usize, w int) {
 	span := vgc_find_span(voidptr(base))
 	if span == unsafe { nil } || !span.in_use || span.noscan || span.elem_size == 0 || base < span.base
 		|| span.alloc_bits == unsafe { nil } || span.mark_bits == unsafe { nil } {
@@ -4099,8 +4245,8 @@ fn vgc_young_age_scan_one(base usize) {
 	$if vgc_cm_verify ? {
 		vgc_cmv_shadow_obj(span, base, base + usize(span.elem_size))
 	}
-	vgc_age_bytes += u64(span.elem_size)
-	vgc_scan_old_words(base, base + usize(span.elem_size))
+	vgc_minor_scan_sum[w * 16 + 5] += u64(span.elem_size)
+	vgc_scan_old_words(base, base + usize(span.elem_size), w)
 }
 
 // vgc_stack_refs_walk visits every aligned word of every registered thread's
@@ -5501,11 +5647,15 @@ fn vgc_gctrace_emit() {
 				C.vgc__ws(c' KB=')
 				C.vgc__wdec(vgc_minor_last_bytes / 1024)
 				C.vgc__ws(c' instr=')
-				C.vgc__wdec(u64(vgc_phi[14] - vgc_phi[13]))
+				C.vgc__wdec(vgc_minor_cards_instr)
 				C.vgc__ws(c' age_KB=')
 				C.vgc__wdec(vgc_age_bytes / 1024)
 				C.vgc__ws(c' age_instr=')
-				C.vgc__wdec(u64(vgc_phi[10] - vgc_phi[14]))
+				C.vgc__wdec(vgc_minor_age_instr)
+				C.vgc__ws(c' own_KB=')
+				C.vgc__wdec((vgc_minor_scan_sum[4] + vgc_minor_scan_sum[5]) / 1024)
+				C.vgc__ws(c' swept_spans=')
+				C.vgc__wdec(vgc_minor_walk_last)
 				C.vgc__ws(c'\n')
 			} else if vgc_young_on != 0 {
 				C.vgc_gctrace_young(u64(vgc_heap.gc_cycle), vgc_young_cards_last)
@@ -5662,6 +5812,7 @@ fn vgc_clear_mark_bits() {
 	// that keeps a retired descriptor's identity stable across any mutator frozen
 	// mid-vgc_free at the previous STW (cx #360, see span_meta_pending).
 	vgc_span_meta_promote_pending()
+	vgc_oq_drop_all() // https://github.com/cx-home/v/issues/155
 	vgc_walk_run(vgc_pool_phase_clear) // cx-home/v#16: on the pool when the table is large
 }
 
@@ -5731,6 +5882,8 @@ fn vgc_walk_count(w int, n int) {
 	nb := u32((vgc_heap.nspans + 7) / 8)
 	mut total := u64(0)
 	mut large_noscan := u64(0)
+	mut visited := u64(0)
+	oq := vgc_oq_on != 0 // https://github.com/cx-home/v/issues/155
 	for {
 		w1 := C.vgc_atomic_add_u32(&vgc_walk_cursor, vgc_walk_chunk)
 		w0 := w1 - vgc_walk_chunk
@@ -5743,6 +5896,9 @@ fn vgc_walk_count(w int, n int) {
 			if vgc_settled_bits != unsafe { nil } {
 				bits &= ~unsafe { vgc_settled_bits[int(wi)] } // https://github.com/cx-home/v/issues/124
 			}
+			if oq {
+				bits &= ~unsafe { vgc_oq_bits[int(wi)] }
+			}
 			for bits != 0 {
 				bi := C.vgc_ctz8(bits)
 				bits &= bits - 1
@@ -5750,6 +5906,7 @@ fn vgc_walk_count(w int, n int) {
 				if span == unsafe { nil } || !span.in_use || span.mark_bits == unsafe { nil } {
 					continue
 				}
+				visited++
 				// https://github.com/cx-home/v/issues/124: a word at a time
 				mut count := if vgc_perm_settled(span) {
 					span.settled_n
@@ -5769,6 +5926,7 @@ fn vgc_walk_count(w int, n int) {
 	}
 	vgc_walk_sum[w * 16] = total
 	vgc_walk_sum[w * 16 + 1] = large_noscan
+	vgc_walk_sum[w * 16 + 2] = visited
 }
 
 // One walker's share of the sweep: the per-span bit work, and the span's
@@ -5777,11 +5935,15 @@ fn vgc_walk_count(w int, n int) {
 fn vgc_walk_sweep(w int, n int) {
 	nb := u32((vgc_heap.nspans + 7) / 8)
 	tags := unsafe { &u8(voidptr(vgc_walk_tag)) }
+	oq := vgc_oq_on != 0 // https://github.com/cx-home/v/issues/155
+	oq_set := vgc_oq_take
+	mut visited := u64(0)
+	mut kept := u64(0)
 	for {
 		w1 := C.vgc_atomic_add_u32(&vgc_walk_cursor, vgc_walk_chunk)
 		w0 := w1 - vgc_walk_chunk
 		if w0 >= nb {
-			return
+			break
 		}
 		hi := if w1 < nb { w1 } else { nb }
 		for wi in w0 .. hi {
@@ -5789,6 +5951,10 @@ fn vgc_walk_sweep(w int, n int) {
 			if vgc_settled_bits != unsafe { nil } {
 				bits &= ~unsafe { vgc_settled_bits[int(wi)] } // https://github.com/cx-home/v/issues/124
 			}
+			if oq {
+				bits &= ~unsafe { vgc_oq_bits[int(wi)] }
+			}
+			mut qset := u8(0)
 			for bits != 0 {
 				bi := C.vgc_ctz8(bits)
 				bits &= bits - 1
@@ -5797,15 +5963,42 @@ fn vgc_walk_sweep(w int, n int) {
 				if span == unsafe { nil } || !span.in_use {
 					continue
 				}
+				visited++
 				tag := vgc_sweep_span_bits(span)
 				if tag != vgc_walk_tag_none {
 					unsafe {
 						tags[idx] = tag
 					}
 				}
+				if oq_set && tag != vgc_walk_tag_recycle && vgc_oq_span(span) {
+					b := u64(C.vgc_bits_popcount(span.mark_bits, (span.nelems + 7) / 8)) * u64(span.elem_size)
+					unsafe {
+						(&VGC_Span(span)).oq_bytes = b
+					}
+					kept += b
+					qset |= u8(1) << bi
+				}
+			}
+			if qset != 0 {
+				_ = C.vgc_atomic_fetch_or_u8(unsafe { &vgc_oq_bits[int(wi)] }, qset)
 			}
 		}
 	}
+	vgc_walk_sum[w * 16 + 3] = visited
+	vgc_walk_sum[w * 16 + 4] = kept
+}
+
+// this sweep sets vgc_oq_bits (vgc_do_sweep)
+__global vgc_oq_take = false
+
+// vgc_oq_span answers whether a span this sweep has read may be passed by at the next minor
+// (vgc_oq_bits): swept (a stamped or in-flight span was not), not a settled one (its own bit), and
+// not a large pointer-free one, whose bytes the count also sums apart (vgc_marked_large_noscan).
+@[inline]
+fn vgc_oq_span(span &VGC_Span) bool {
+	return span.sweep_gen != u32(vgc_heap.gc_cycle) && C.vgc_atomic_load_u32(&span.inflight) == 0
+		&& span.perm_settled == 0 && span.alloc_bits != unsafe { nil }
+		&& span.mark_bits != unsafe { nil } && !(span.class_idx == 0 && span.noscan)
 }
 
 // The sweep's serial tail: the verdicts in slot order — the order the serial
@@ -5813,7 +6006,16 @@ fn vgc_walk_sweep(w int, n int) {
 // exactly as a one-thread sweep leaves them. Clears each tag as it goes.
 fn vgc_walk_sweep_apply() {
 	tags := unsafe { &u8(voidptr(vgc_walk_tag)) }
-	for idx in 0 .. vgc_heap.nspans {
+	ns := vgc_heap.nspans
+	mut next := 0
+	for next < ns {
+		idx := next
+		// eight spans without a verdict at once (the table is 8-aligned, 8 bytes over the slots)
+		if idx & 7 == 0 && unsafe { *(&u64(voidptr(usize(tags) + usize(idx)))) } == 0 {
+			next += 8
+			continue
+		}
+		next++
 		t := unsafe { tags[idx] }
 		if t == vgc_walk_tag_none {
 			continue
@@ -7961,7 +8163,10 @@ fn vgc_walk_plan() int {
 	$if vgc_birthcheck ? {
 		return 1
 	}
-	nsp := u64(vgc_heap.nspans)
+	mut nsp := u64(vgc_heap.nspans)
+	if vgc_minor_this_cycle && vgc_oq_on != 0 && vgc_minor_walk_last < nsp {
+		nsp = vgc_minor_walk_last // https://github.com/cx-home/v/issues/155: what a minor's walks read
+	}
 	mut weighed := false
 	if nsp < vgc_walk_min_spans {
 		// cx-home/v#56: a table below the line walks on four walkers when the
@@ -8009,6 +8214,9 @@ fn vgc_walk_plan() int {
 // then the plan's count is tried again (the mark's rule, vgc_mark_adapt, on
 // the walks' own clock).
 fn vgc_walk_adapt(walked_ns u64) {
+	if vgc_minor_this_cycle && vgc_oq_on != 0 {
+		return // https://github.com/cx-home/v/issues/155: its walks do not read the table the rate divides by
+	}
 	rate := walked_ns / (u64(vgc_heap.nspans) + 1)
 	// cx-home/v#52: as the mark's (vgc_mark_adapt) — the back-off counts down
 	// on every cycle, so one halved to a single walker ends too
@@ -8131,6 +8339,9 @@ fn vgc_parallel_mark() {
 	n := vgc_mark_nworkers_cur
 	vgc_heap.gc_nworkers = n
 	if n <= 1 {
+		if vgc_minor_scan_on {
+			vgc_minor_scan(0)
+		}
 		vgc_drain_mark_work(0)
 		return
 	}
@@ -8548,7 +8759,12 @@ fn vgc_drain_mark_work(w int) {
 // vgc_work_balance_min entries while others idle and the shared list is empty
 // publishes the older half (Go's gcWork.balance; cx-home/v#56 lever 13), so
 // neither a tree's short grey stack nor the tail of a cycle is one marker's walk.
+// A minor's mark begins with its scans (vgc_minor_scan): a marker in them is not idle, so no other
+// one ends the phase before the last piece is read.
 fn vgc_drain_mark_parallel(w int, n int) {
+	if vgc_minor_scan_on {
+		vgc_minor_scan(w)
+	}
 	mut cur := VGC_ScanCur{}
 	for {
 		obj_addr := vgc_work_get(w)
@@ -9185,7 +9401,26 @@ fn vgc_do_sweep() {
 	// cx-home/v#16: the per-span bit work on the pool, then the verdicts
 	// (recycle / relink) applied here, by this thread, in slot order.
 	C.vgc_atomic_store_u32(&vgc_walk_active, 1)
+	// https://github.com/cx-home/v/issues/155: with the regime armed the next cycle may be a minor
+	vgc_oq_take = vgc_minor_skip && vgc_young_on != 0 && vgc_young_minors > 0
+	for w in 0 .. vgc_max_markers {
+		vgc_walk_sum[w * 16 + 3] = 0
+		vgc_walk_sum[w * 16 + 4] = 0
+	}
 	vgc_walk_run(vgc_pool_phase_sweep)
+	mut oq_kept := u64(0)
+	vgc_minor_walk_last = 0
+	for w in 0 .. vgc_max_markers {
+		vgc_minor_walk_last += vgc_walk_sum[w * 16 + 3]
+		oq_kept += vgc_walk_sum[w * 16 + 4]
+	}
+	if vgc_oq_take {
+		C.vgc_atomic_add_u64(&vgc_oq_bytes, oq_kept)
+		vgc_oq_on = 1
+	}
+	if vgc_minor_this_cycle {
+		vgc_minor_sweep_spans += vgc_minor_walk_last
+	}
 	C.vgc_atomic_store_u32(&vgc_walk_active, 0)
 	t_walked := C.vgc_now_ns()
 	vgc_ph_swalk_ns = t_walked - vgc_ph[6]
@@ -9616,10 +9851,77 @@ fn vgc_quiet_cards_drop() {
 	}
 }
 
+// vgc_oq_drop takes the span out of those a minor's count and sweep pass by (vgc_oq_bits; any
+// thread). The thread whose store clears the bit takes the bytes away. They are read before that
+// store: a stop between the store and the subtraction may set the bit again with new bytes, and the
+// sum must lose the old ones.
+@[noinline]
+fn vgc_oq_drop(span &VGC_Span) {
+	p := unsafe { &vgc_oq_bits[span.slot >> 3] }
+	m := u8(1) << (span.slot & 7)
+	if unsafe { *p } & m == 0 {
+		return
+	}
+	n := span.oq_bytes
+	if C.vgc_atomic_fetch_and_u8(p, ~m) & m != 0 {
+		C.vgc_atomic_sub_u64(&vgc_oq_bytes, n)
+	}
+}
+
+// vgc_oq_drop_all (STW, a full cycle's start, before its marks are cleared)
+fn vgc_oq_drop_all() {
+	if vgc_oq_on == 0 {
+		return
+	}
+	unsafe { C.memset(vgc_oq_bits, 0, usize((vgc_heap.nspans + 7) / 8)) }
+	C.vgc_atomic_store_u64(&vgc_oq_bytes, 0)
+	vgc_oq_on = 0
+}
+
+// vgc_oq_verify (-d vgc_cm_verify, a minor's count): a span with the bit is in use, no thread took
+// it since the last stop, it holds no allocated object without a mark, and its marks are the bytes
+// kept. A mutator a stop held inside vgc_free, between its call of vgc_perm_unsettle and its clear of
+// the bits, leaves fewer marks than were counted: the span is read again at the next full.
+fn vgc_oq_verify() {
+	if vgc_oq_on == 0 {
+		return
+	}
+	for i in 0 .. vgc_heap.nspans {
+		if unsafe { vgc_oq_bits[i >> 3] } & (u8(1) << (i & 7)) == 0 {
+			continue
+		}
+		span := unsafe { vgc_heap.allspans[i] }
+		mut why := u64(0)
+		if span == unsafe { nil } || !span.in_use || span.mark_bits == unsafe { nil } {
+			why = 1
+		} else if span.sweep_gen == u32(vgc_heap.gc_cycle)
+			|| C.vgc_atomic_load_u32(&span.inflight) != 0 {
+			why = 2
+		} else {
+			nb := (span.nelems + 7) / 8
+			if C.vgc_bits_andnot_any(span.alloc_bits, span.mark_bits, nb) != 0 {
+				why = 3
+			} else if u64(C.vgc_bits_popcount(span.mark_bits, nb)) * u64(span.elem_size) > span.oq_bytes {
+				why = 4
+			}
+		}
+		if why != 0 {
+			vgc_oq_bad++
+			C.vgc_say(0x1251, u64(i) << 8 | why)
+			if vgc_verify_fatal {
+				C.abort()
+			}
+		}
+	}
+}
+
 // vgc_perm_unsettle ends the span's settled state (any thread; the one that
 // takes perm_settled from 1 to 0 clears the bit and the bytes).
 @[inline]
 fn vgc_perm_unsettle(span &VGC_Span) {
+	if vgc_oq_on != 0 {
+		vgc_oq_drop(span) // https://github.com/cx-home/v/issues/155
+	}
 	if span.perm_settled != 0 {
 		mut exp := u32(1)
 		if C.vgc_atomic_cas_u32(unsafe { &(&VGC_Span(span)).perm_settled }, &exp, 0) {
@@ -9833,13 +10135,20 @@ fn vgc_count_marked() u64 {
 	for w in 0 .. vgc_max_markers {
 		vgc_walk_sum[w * 16] = 0
 		vgc_walk_sum[w * 16 + 1] = 0
+		vgc_walk_sum[w * 16 + 2] = 0
+	}
+	$if vgc_cm_verify ? {
+		vgc_oq_verify()
 	}
 	vgc_walk_run(vgc_pool_phase_count)
-	mut total := u64(0)
+	mut total := C.vgc_atomic_load_u64(&vgc_oq_bytes) // the spans the walk passed by
 	mut large_noscan := u64(0)
 	for w in 0 .. vgc_max_markers {
 		total += vgc_walk_sum[w * 16]
 		large_noscan += vgc_walk_sum[w * 16 + 1]
+		if vgc_minor_this_cycle {
+			vgc_minor_count_spans += vgc_walk_sum[w * 16 + 2]
+		}
 	}
 	vgc_marked_large_noscan = large_noscan // https://github.com/cx-home/cx-private/issues/2052
 	// https://github.com/cx-home/v/issues/124: the settled spans the walk skipped
