@@ -2230,7 +2230,8 @@ __global vgc_young_live_max = u64(32) * 1024 * 1024
 // time. Leaving is free: the disarming stop closes the gate to the permanent range, the next full's end
 // clears vgc_young_mode, and from there the process runs as built: fresh spans come off the general
 // arenas (the nursery's stay ordinary arenas, their free spans in the pool), objects are born permanent
-// again. A shape lost between the two arming stops clears the mode at that stop: no minor ran.
+// again. The headroom goes back to what it was at the arming stop (the minors' stops make the pacer
+// climb: vgc_young_arm_headroom). A shape lost between the two arming stops clears the mode at that stop: no minor ran.
 // VGC_YOUNG_ANY=1 leaves the thread counts out of the shape (a test's way to arm any program).
 // These words count KB, never bytes: a byte count passes through the arenas' addresses
 // and would root what lies there (the doc in vgc_scan_data_range).
@@ -2244,6 +2245,9 @@ __global vgc_young_wait_next = u64(8)
 __global vgc_young_bad_runs = int(0)
 __global vgc_young_arms = u64(0)
 __global vgc_young_disarms = u64(0)
+// the headroom at the last arming stop, and what the last disarming stop left (given back to the first)
+__global vgc_young_arm_headroom = u64(0)
+__global vgc_young_left_headroom = u64(0)
 __global vgc_young_full_alloc_kb = u64(0) // allocated by the process at the last full cycle's end
 __global vgc_young_stop_alloc_kb = u64(0) // the same at the last cycle's end
 __global vgc_young_stop_marked_kb = u64(0) // the marked set there, a concurrent middle's births in it

@@ -27,6 +27,8 @@ struct Row {
 	arms    int
 	disarms int
 	tail    int
+	hr_arm  int // KB: the headroom at the last arming stop, and what the last disarming stop left
+	hr_left int
 	peak_kb int
 }
 
@@ -61,6 +63,8 @@ fn run(exe string, env string) Row {
 		arms:    field(d, 'arms')
 		disarms: field(d, 'disarms')
 		tail:    field(d, 'tail_calls')
+		hr_arm:  field(d, 'hr_arm')
+		hr_left: field(d, 'hr_left')
 		peak_kb: peak
 	}
 }
@@ -96,9 +100,12 @@ fn test_the_rule_disarms_when_the_minors_promote_what_they_read() {
 	defer {
 		os.rm(exe) or {}
 	}
-	r := run(exe, 'REQS=8000 KEEP_FROM=1000')
+	r := run(exe, 'T=8 PARK=40 REQS=8000 KEEP_FROM=500')
 	assert r.bad == 0, r.line
 	assert r.arms >= 1 && r.disarms >= 1, r.line
+	// the headroom the minors' stops climbed to goes back with the regime (-d
+	// vgc_young_keep_headroom, the teeth build: 8 MB at the arming stop, 128 left)
+	assert r.hr_arm > 0 && r.hr_left <= r.hr_arm, r.line
 }
 
 // Leaving is free: after the disarm the mode goes off, and the stores of the requests that follow
