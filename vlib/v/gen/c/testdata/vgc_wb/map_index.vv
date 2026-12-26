@@ -1,7 +1,7 @@
 module main
 
 // cx-core-code#208: `m[k] = v` stores through the pointer map_get_and_set
-// answers into the map's value buffer; the statement must gate that buffer
+// answers into the map's value buffer; the statement must gate that entry
 // before and after the store, as an array element store gates its buffer.
 @[heap]
 struct Rec {
@@ -12,6 +12,7 @@ struct Box {
 mut:
 	m  map[int]&Rec
 	sm map[string]&Rec
+	st map[string]string
 }
 
 fn store_field(mut b Box, r &Rec) {
@@ -29,6 +30,34 @@ fn store_param(mut pm map[string]&Rec, r &Rec) {
 	pm['p'] = r
 }
 
+fn mk(n int) ?&Rec {
+	return if n > 0 { &Rec{n} } else { none }
+}
+
+// the right side is written in front of the statement
+fn store_or(mut b Box, n int) {
+	b.sm['o'] = mk(n) or { &Rec{7} }
+}
+
+fn store_if(mut b Box, n int) {
+	b.m[4] = if n > 2 {
+		b.m[5] = &Rec{n}
+		mk(n) or { return }
+	} else {
+		&Rec{8}
+	}
+}
+
+// map.set, which gates the entry itself
+fn store_str(mut b Box, s string) {
+	b.st['s'] = s
+}
+
+// two left sides: the gates stay on the buffers
+fn store_two(mut b Box, r &Rec) {
+	b.m[6], b.m[7] = r, r
+}
+
 fn store_ints(mut b map[int]int) {
 	b[1] = 2
 }
@@ -40,6 +69,14 @@ fn main() {
 	}
 	store_field(mut b, r)
 	store_param(mut b.sm, r)
+	store_or(mut b, 0)
+	store_if(mut b, 3)
+	store_str(mut b, 'v')
+	store_two(mut b, r)
+	unsafe {
+		assert b.sm['o'].a == 7 && b.m[4].a == 3 && b.m[5].a == 3 && b.m[7].a == 1
+	}
+	assert b.st['s'] == 'v'
 	println(store_local(r).len + b.m.len + b.sm.len)
 	mut ints := map[int]int{}
 	store_ints(mut ints)
