@@ -7833,8 +7833,12 @@ fn vgc_mark_plan() int {
 		free_cpus = vgc_stop_hot_cpus(true, 0, C.vgc_box_busy(vgc_walk_ncpu) != 0, C.vgc_box_free_cpus(vgc_walk_ncpu,
 			live))
 	}
+	// https://github.com/cx-home/v/issues/155 slice 5: the back-off's target is a full cycle's lost
+	// probe, counted down by full cycles alone (vgc_mark_adapt); a minor's markers come from its own
+	// work record. VGC_MINOR_PAR=0: the target cuts a minor's too, as before.
+	target := if vgc_minor_this_cycle && vgc_minor_par { 0 } else { vgc_mark_n_target }
 	total := vgc_mark_plan_hot_count(vgc_mark_workers_cfg, last_work, vgc_mark_par_min_ns,
-		live, free_cpus, vgc_mark_wide && !vgc_mark_workers_env, vgc_mark_n_target,
+		live, free_cpus, vgc_mark_wide && !vgc_mark_workers_env, target,
 		C.vgc_atomic_load_u64(&vgc_heap.heap_marked), !vgc_paced_one, hot, weighed)
 	if !vgc_minor_this_cycle {
 		vgc_hot_pooled = hot && !weighed && total > 1

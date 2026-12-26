@@ -81,14 +81,28 @@ fn test_a_minor_counts_the_walks_back_off_down() {
 	assert field(r, 'backoff') == 0, r
 }
 
+// a full cycle whose parallel mark did not pay marks on fewer markers for the next 32 full cycles
+// (vgc_mark_adapt). A minor's mark is planned from the minors' own work: that count is not its count.
+// The MCP door at one client ran all 97 minors of a run on one marker (758 us a mark), and 64 of 96
+// on four in another (287 us).
+fn test_a_full_cycles_lost_probe_does_not_take_a_minors_markers() {
+	exe := build('')
+	defer {
+		os.rm(exe) or {}
+	}
+	r := run(exe, 'WARM_MB=60 REQS=3000 MHALVED=100000 VGC_MARK_WORKERS=6 VGC_MARK_PAR_MIN_US=0')
+	own, all := field(r, 'scan_own_kb'), field(r, 'scan_kb')
+	assert all > 0, 'every minor marked on one marker: ${r}'
+	assert own * 100 <= all * 60, 'the collecting thread read ${own} of ${all} KB'
+}
+
 fn test_the_verifier_finds_no_miss_and_no_span_passed_by_in_error() {
 	exe := build('-d vgc_cm_verify')
 	defer {
 		os.rm(exe) or {}
 	}
 	for env in ['REQS=1500', 'T=1 REQS=600 WARM_MB=48', 'T=8 PARK=0 REQS=1500',
-		'RING=30000 WARM_MB=12 REQS=600', 'PBORN=20000 REQS=1500',
-		'REQS=1500 KEEP_FROM=100 TAIL=100'] {
+		'RING=30000 WARM_MB=12 REQS=600', 'PBORN=20000 REQS=1500', 'REQS=1500 KEEP_FROM=100 TAIL=100'] {
 		for par in ['VGC_MARK_WORKERS=6 VGC_MARK_PAR_MIN_US=0', 'VGC_MARK_WORKERS=1'] {
 			r := run(exe, '${env} ${par}')
 			assert field(r, 'missed') == 0 && field(r, 'oq_bad') == 0, r

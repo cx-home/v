@@ -13,7 +13,7 @@
 // collecting thread (scan_own_kb=) and in all (scan_kb=), the spans their counts and sweeps read
 // (counted=, swept=), the heap's spans in use now (in_use=), and the spans -d vgc_cm_verify found
 // passed by in error (oq_bad=). HALVED sets the walks' back-off when the requests begin; backoff= is
-// what is left of it.
+// what is left of it. MHALVED does the same to the mark's (one marker until it is over).
 module main
 
 import os
@@ -216,6 +216,12 @@ fn main() {
 	if halved > 0 {
 		vgc_walk_n_target = 1
 		vgc_walk_backoff = halved
+	}
+	// MHALVED cycles of the mark's, as a full cycle's lost probe leaves them (vgc_mark_adapt)
+	mhalved := env_int('MHALVED', 0)
+	if mhalved > 0 {
+		vgc_mark_n_target = 1
+		vgc_mark_backoff = mhalved
 	}
 	mut ths := []thread{}
 	for w in 0 .. t {
