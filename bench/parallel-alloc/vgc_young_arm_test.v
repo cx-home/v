@@ -150,3 +150,91 @@ fn test_no_minor_misses_what_a_body_born_permanent_before_the_arming_holds() {
 		assert r.missed == 0 && r.bad == 0, r.line
 	}
 }
+
+// what the level-2 trace says of the hold (vgc_young_hold): one entry a full cycle that read the shape
+struct Hold {
+	held    bool
+	marked  int // KB, like the two below
+	room    int // the interval the pacer gives, before the hold cuts it
+	goal    int
+	minored bool // a minor cycle ran before this full
+}
+
+fn trace(exe string, env string) ([]Hold, int, string) {
+	r :=
+		os.execute('env -u VGC_YOUNG -u VGC_YOUNG_LIVE_MB -u VGC_YOUNG_MINORS VGC_GCTRACE=2 ${env} ${os.quoted_path(exe)}')
+	assert r.exit_code == 0, '${env}: ${r.output#[-2000..]}'
+	mut holds := []Hold{}
+	mut peak := 0
+	mut minored := false
+	mut done := ''
+	for l in r.output.split_into_lines() {
+		if l.contains('] young shape held=') {
+			holds << Hold{
+				held:    field(l.replace('] young shape', ''), 'held') == 1
+				marked:  field(l, 'marked_KB')
+				room:    field(l, 'room_KB')
+				goal:    field(l, 'goal_KB')
+				minored: minored
+			}
+		} else if l.contains('] minor n=') {
+			minored = true
+		} else if l.contains(' committed=') {
+			kb := l.all_after(' committed=').all_before('KB').int()
+			if kb > peak {
+				peak = kb
+			}
+		} else if l.starts_with('done t=') {
+			done = l
+		}
+	}
+	assert field(done, 'bad') == 0, done
+	return holds, peak, done
+}
+
+// Slice 3: the wide intervals the pacer gives a heap past 32 MB marked are not run by a process that
+// is about to arm. One thread answers beside the waiting pool and its kept records cross 32 MB; what
+// it has committed at its peak is what a process armed from its start has. -d vgc_young_no_hold, the
+// teeth build: 70 MB against 44.
+fn test_a_process_about_to_arm_does_not_carve_the_wide_intervals() {
+	exe := build('')
+	defer {
+		os.rm(exe) or {}
+	}
+	env := 'T=1 REQS=5000 WARM_MB=28'
+	_, armed, _ := trace(exe, 'VGC_YOUNG=1 VGC_YOUNG_LIVE_MB=0 ${env}')
+	holds, peak, done := trace(exe, env)
+	eprintln('HOLD peak committed ${peak} KB, armed from the start ${armed} KB: ${done}')
+	assert field(done, 'arms') == 1 && field(done, 'minors') > 0, done
+	assert holds.any(it.held), 'no full read the shape'
+	assert peak <= armed + 2048, 'committed ${peak} KB at the peak, ${armed} armed from the start'
+}
+
+// A process held and then refused: its requests start to keep a third of their records at the full
+// after the hold began. From that stop on its goal is the pacer's, over the headroom from before the
+// hold: a held interval collects more often than the pacer asked, and its band would climb on that
+// (-d vgc_young_hold_band, the teeth build). Which request the hold begins at is the scheduler's, so
+// several starting points are tried and every refusal is read.
+fn test_a_process_held_and_refused_gets_the_pacers_goal_back() {
+	exe := build('')
+	defer {
+		os.rm(exe) or {}
+	}
+	mut refused := 0
+	for k in 0 .. 12 {
+		holds, _, _ := trace(exe, 'T=4 REQS=480 KEEP_FROM=${27 + 3 * k}')
+		for i in 1 .. holds.len {
+			a, b := holds[i - 1], holds[i]
+			if b.minored || !a.held || b.held {
+				continue
+			}
+			refused++
+			eprintln('REFUSED held at marked ${a.marked} room ${a.room} goal ${a.goal}, then marked ${b.marked} room ${b.room} goal ${b.goal}')
+			assert a.goal < a.marked + a.room, 'the hold cut nothing'
+			assert b.goal >= b.marked + b.room - 1, 'still held'
+			grown := if b.marked > a.marked { b.marked - a.marked } else { 0 }
+			assert b.room <= a.room + grown + 1, 'the headroom climbed on a held interval: ${a.room} -> ${b.room} KB'
+		}
+	}
+	assert refused > 0, 'no run was held and refused'
+}

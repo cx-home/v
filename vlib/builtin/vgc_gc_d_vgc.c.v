@@ -2169,6 +2169,8 @@ fn vgc_young_rule(marked u64) bool {
 	now := vgc_young_alloc_kb()
 	alloc := if now > vgc_young_full_alloc_kb { now - vgc_young_full_alloc_kb } else { u64(0) }
 	n, promoted, run_alloc, work := vgc_young_run_n, vgc_young_run_promoted_kb, vgc_young_run_alloc_kb, vgc_young_run_work_us
+	// the last stop's own count, a concurrent middle's births in it as they are in this one
+	last := vgc_young_stop_marked_kb
 	vgc_young_full_alloc_kb = now
 	vgc_young_stop_alloc_kb = now
 	vgc_young_stop_marked_kb = marked / 1024
@@ -2226,16 +2228,17 @@ fn vgc_young_rule(marked u64) bool {
 		vgc_young_wait--
 		return false
 	}
-	grew := if marked > vgc_full_marked { (marked - vgc_full_marked) / 1024 } else { u64(0) }
-	mut room := vgc_heap.pool_bytes / 1024
-	if vgc_full_goal > vgc_full_marked {
-		room += (vgc_full_goal - vgc_full_marked) / 1024
-	}
+	grew := if marked / 1024 > last { marked / 1024 - last } else { u64(0) }
+	// the interval the pacer gave the last full, before a hold cut it (vgc_young_hold)
+	room := vgc_heap.pool_bytes / 1024 + vgc_young_room_next_kb
 	allocating := if vgc_acct_threads > vgc_acct_threads_prev {
 		vgc_acct_threads
 	} else {
 		vgc_acct_threads_prev
 	}
+	vgc_young_grew_kb = grew
+	vgc_young_alloc_last_kb = alloc
+	vgc_young_allocating = u64(allocating)
 	if !vgc_young_shape(marked / 1024, grew, alloc, room,
 		u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads)), u64(allocating)) {
 		vgc_young_shape_runs = 0
@@ -2259,6 +2262,73 @@ fn vgc_young_rule(marked u64) bool {
 	vgc_young_arms++
 	vgc_young_arm_headroom = vgc_headroom
 	return true
+}
+
+// vgc_young_hold (vgc_update_trigger, STW) reads the shape once more at a full cycle's end, now with
+// the room of the interval to come: goal is what the pacer would store. While the shape holds and the
+// regime is not on yet, the goal stored is the tight one, a quarter of the marked set (never under
+// the pacer's floor hr_min), so a process that arms never runs the wide intervals before it does: the
+// spans they carve stay (the MCP door at 1 client: goal 39 -> 67 MB for three fulls at 32 MB marked,
+// 5,021 -> 10,797 spans, 108 MB of peak RSS against 90 for a process armed from its start). The first
+// full that reads the shape here counts as the first of the two (vgc_young_rule). A full without the
+// shape ends the hold: its goal is the pacer's again, and the pacer's band read no held interval
+// (vgc_update_trigger), so its headroom is the one from before the hold.
+fn vgc_young_hold(marked u64, goal u64, hr_min u64) u64 {
+	vgc_young_room_next_kb = if goal > marked { (goal - marked) / 1024 } else { u64(0) }
+	if !vgc_young_auto || vgc_young_on != 0 || vgc_young_minors <= 0 || vgc_own_forced
+		|| vgc_young_wait > 0 {
+		vgc_young_held = false
+		return goal
+	}
+	held := vgc_young_shape(marked / 1024, vgc_young_grew_kb, vgc_young_alloc_last_kb,
+		vgc_heap.pool_bytes / 1024 + vgc_young_room_next_kb,
+		u64(C.vgc_atomic_load_u32(&vgc_heap.live_threads)), vgc_young_allocating)
+	mut next := goal
+	if held {
+		if vgc_young_shape_runs == 0 {
+			vgc_young_shape_runs = 1
+		}
+		mut tight := vgc_one_thread_term(marked)
+		if tight < hr_min {
+			tight = hr_min
+		}
+		// a program's own floors stand, as under a minor's share (vgc_update_trigger)
+		tight = vgc_goal_floor_extra(tight, marked, vgc_goal_floor_bytes)
+		tight = vgc_headroom_floor_extra(tight, vgc_headroom_floor_under(vgc_prog_headroom_floor,
+			marked, vgc_prog_headroom_cap), vgc_headroom_pinned)
+		$if !vgc_young_no_hold ? {
+			if next > marked + tight {
+				next = marked + tight
+			}
+		}
+	}
+	vgc_young_held = held
+	if vgc_gctrace >= 2 {
+		C.vgc__ws(c'[gc ')
+		C.vgc__wdec(u64(vgc_heap.gc_cycle))
+		C.vgc__ws(c'] young shape held=')
+		C.vgc__wdec(u64(int(held)))
+		C.vgc__ws(c' runs=')
+		C.vgc__wdec(u64(vgc_young_shape_runs))
+		C.vgc__ws(c' mode=')
+		C.vgc__wdec(u64(vgc_young_mode))
+		C.vgc__ws(c' marked_KB=')
+		C.vgc__wdec(marked / 1024)
+		C.vgc__ws(c' room_KB=')
+		C.vgc__wdec(vgc_young_room_next_kb)
+		C.vgc__ws(c' pool_KB=')
+		C.vgc__wdec(vgc_heap.pool_bytes / 1024)
+		C.vgc__ws(c' grew_KB=')
+		C.vgc__wdec(vgc_young_grew_kb)
+		C.vgc__ws(c' alloc_KB=')
+		C.vgc__wdec(vgc_young_alloc_last_kb)
+		C.vgc__ws(c' allocating=')
+		C.vgc__wdec(vgc_young_allocating)
+		C.vgc__ws(c' goal_KB=')
+		C.vgc__wdec(next / 1024)
+		C.vgc__ws(c'\n')
+	}
+	return next
 }
 
 // vgc_minor_plan decides whether the cycle about to start is minor
@@ -11355,8 +11425,14 @@ fn vgc_update_trigger() {
 		// threads that take turns wait for each other, not for time or IO: their dear reading holds
 		// hr where it is, and the one-thread lift below may take it
 		turns_blocked := blocked && turns
-		expensive := over && !blocked
-		cheap := (blocked && !(turns_blocked && over)) || (!over && cost * vgc_overhead_shrink_div < interval)
+		// https://github.com/cx-home/v/issues/155: a held interval (vgc_young_hold) is not the band's
+		// own: it moves the headroom neither way
+		mut held := vgc_young_held
+		$if vgc_young_hold_band ? {
+			held = false
+		}
+		expensive := over && !blocked && !held
+		cheap := !held && ((blocked && !(turns_blocked && over)) || (!over && cost * vgc_overhead_shrink_div < interval))
 		if expensive {
 			hr *= 2 // GC overhead > ~2%: buy throughput with space
 			vgc_headroom_floor_capped = false
@@ -11644,6 +11720,7 @@ fn vgc_update_trigger() {
 	// here (before this only the concurrent cycle did, so the "marked doubled"
 	// full never ran under the default regime).
 	if !vgc_minor_this_cycle {
+		goal = vgc_young_hold(marked, goal, hr_min)
 		vgc_full_marked = marked
 		vgc_full_goal = goal
 	}

@@ -2211,9 +2211,16 @@ __global vgc_young_live_max = u64(32) * 1024 * 1024
 // The shape, read at a full cycle's end (vgc_young_shape): at least vgc_young_arm_live live threads
 // and twice as many live as allocated since the last two stops (a pool that mostly waits: the MCP
 // door reads 27 to 31 live and 1 to 7 allocating at 1, 100 and 1,000 clients, binary-trees 18 reads
-// 10 and 8); vgc_young_arm_min marked or more; the last headroom and the pool together over half the
-// marked set; and the marked set grown by an eighth at most of the bytes allocated since the full
-// before.
+// 10 and 8); vgc_young_arm_min marked or more; the interval the pacer gives and the pool together over
+// half the marked set; and the marked set grown by an eighth at most of the bytes allocated since the
+// full before. Both ends of that growth are the stop's own count, a concurrent middle's births in it.
+//
+// While it counts, the goal is held (vgc_young_hold). The shape is read a second time at each full's
+// trigger, with the room of the interval to come, and from the first full that shows it until the
+// regime is on or the shape fails the goal stored is the tight one, a quarter of the marked set: a
+// process about to arm does not carve the wide intervals' spans first, which it would keep. The
+// pacer's band reads no held interval, so a process refused goes on with the headroom it had
+// (-d vgc_young_no_hold and -d vgc_young_hold_band: the teeth builds).
 //
 // It arms in TWO stops. The second full in a row with the shape sets vgc_young_mode and reserves the
 // nursery; the next one with it sets vgc_young_on. Between the two the hooks the regime needs already
@@ -2238,6 +2245,14 @@ __global vgc_young_live_max = u64(32) * 1024 * 1024
 __global vgc_young_auto = true
 const vgc_young_arm_live = u64(8)
 const vgc_young_arm_min = u64(16) * 1024 * 1024
+// the hold (vgc_young_hold): the goal of the full cycle that just ended was kept tight; and what the
+// shape is read from at both its places: the interval the pacer would have given (as-built goal less
+// marked), the growth and the allocation over the last one, the allocating threads
+__global vgc_young_held = false
+__global vgc_young_room_next_kb = u64(0)
+__global vgc_young_grew_kb = u64(0)
+__global vgc_young_alloc_last_kb = u64(0)
+__global vgc_young_allocating = u64(0)
 __global vgc_young_any = false
 __global vgc_young_shape_runs = int(0)
 __global vgc_young_wait = u64(0)
