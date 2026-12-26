@@ -69,6 +69,18 @@ fn test_a_minor_counts_and_sweeps_the_spans_it_touched() {
 	assert field(some, 'swept') / n * 2 <= field(some, 'in_use'), some
 }
 
+// a minor's walks are not judged by the table's rate, but they count the back-off down as every
+// cycle does: else a walker count halved once stays halved for as long as only minors run
+fn test_a_minor_counts_the_walks_back_off_down() {
+	exe := build('')
+	defer {
+		os.rm(exe) or {}
+	}
+	r := run(exe, 'WARM_MB=60 REQS=3000 HALVED=30 VGC_MARK_WORKERS=1')
+	assert field(r, 'minors') >= 40, r
+	assert field(r, 'backoff') == 0, r
+}
+
 fn test_the_verifier_finds_no_miss_and_no_span_passed_by_in_error() {
 	exe := build('-d vgc_cm_verify')
 	defer {
