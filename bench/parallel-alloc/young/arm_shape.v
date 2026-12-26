@@ -263,5 +263,5 @@ fn main() {
 	}
 	calls = vgc_wb_calls_count() - calls
 	mode, on, arms, disarms := vgc_young_arm_state()
-	println('done t=${t} reqs=${reqs} kept=${kept} bad=${bad} minors=${vgc_minor_cycles_count()} missed=${vgc_cm_verify_missed_count()} mode=${mode} on=${int(on)} arms=${arms} disarms=${disarms} tail_calls=${calls}')
+	println('done t=${t} reqs=${reqs} kept=${kept} bad=${bad} minors=${vgc_minor_cycles_count()} missed=${vgc_cm_verify_missed_count()} mode=${mode} on=${int(on)} arms=${arms} disarms=${disarms} hr_arm=${vgc_young_arm_headroom / 1024} hr_left=${vgc_young_left_headroom / 1024} tail_calls=${calls}')
 }

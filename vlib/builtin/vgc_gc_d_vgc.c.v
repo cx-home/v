@@ -2208,6 +2208,15 @@ fn vgc_young_rule(marked u64) bool {
 		vgc_young_bad_runs = 0
 		vgc_young_shape_runs = 0
 		vgc_young_disarms++
+		// the minors' stops are read as the process's collections cost, so the headroom climbs under
+		// them (binary-trees 18 armed by force: 87 MB at the arming stop, 128 from the first minor
+		// on): what it climbed by is given back here, else the heap keeps it for the rest of the run
+		$if !vgc_young_keep_headroom ? {
+			if vgc_headroom > vgc_young_arm_headroom {
+				vgc_headroom = vgc_young_arm_headroom
+			}
+		}
+		vgc_young_left_headroom = vgc_headroom
 		vgc_young_wait = vgc_young_wait_next
 		if vgc_young_wait_next < 1024 {
 			vgc_young_wait_next *= 2
@@ -2256,6 +2265,7 @@ fn vgc_young_rule(marked u64) bool {
 		}
 	}
 	vgc_young_arms++
+	vgc_young_arm_headroom = vgc_headroom
 	return true
 }
 
