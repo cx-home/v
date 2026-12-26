@@ -1318,17 +1318,19 @@ pub fn (a &array) clone_to_depth(depth int) array {
 fn (mut a array) set_unsafe(i int, val voidptr) {
 	mut wb_e := usize(0)
 	mut wb_scan := false
+	mut wb_at := &u8(unsafe { nil }) // the element's address (array.push)
 	$if vgc_concurrent ? {
 		if !a.uses_noscan_data() {
 			wb_scan = true
 			wb_e = vgc_wb_epoch_read()
-			vgc_wb_store_into(a.data) // concurrent-mark barrier: element store into heap buffer
+			wb_at = unsafe { &u8(a.data) + u64(a.element_size) * u64(i) }
+			vgc_wb_store_into(wb_at) // concurrent-mark barrier: element store into heap buffer
 		}
 	}
 	unsafe { vmemcpy(&u8(a.data) + u64(a.element_size) * u64(i), val, a.element_size) }
 	$if vgc_concurrent ? {
 		if wb_scan {
-			vgc_wb_store_after(a.data, wb_e) // cx-home/v#120: again when a stop ran in between
+			vgc_wb_store_after(wb_at, wb_e) // cx-home/v#120: again when a stop ran in between
 		}
 	}
 }
@@ -1342,17 +1344,19 @@ fn (mut a array) set(i int, val voidptr) {
 	}
 	mut wb_e := usize(0)
 	mut wb_scan := false
+	mut wb_at := &u8(unsafe { nil }) // the element's address (array.push)
 	$if vgc_concurrent ? {
 		if !a.uses_noscan_data() {
 			wb_scan = true
 			wb_e = vgc_wb_epoch_read()
-			vgc_wb_store_into(a.data) // concurrent-mark barrier: element store into heap buffer
+			wb_at = unsafe { &u8(a.data) + u64(a.element_size) * u64(i) }
+			vgc_wb_store_into(wb_at) // concurrent-mark barrier: element store into heap buffer
 		}
 	}
 	unsafe { vmemcpy(&u8(a.data) + u64(a.element_size) * u64(i), val, a.element_size) }
 	$if vgc_concurrent ? {
 		if wb_scan {
-			vgc_wb_store_after(a.data, wb_e) // cx-home/v#120: again when a stop ran in between
+			vgc_wb_store_after(wb_at, wb_e) // cx-home/v#120: again when a stop ran in between
 		}
 	}
 }
@@ -1427,13 +1431,19 @@ fn (mut a array) push(val voidptr) {
 	// A no-scan buffer (.noscan_data: an element type without pointers) takes
 	// no barrier call — the collector never scans it (cx-home/v#56); the same
 	// at every bulk mutator above and below.
+	// The gate is given the element's address, not the buffer's: a minor cycle reads
+	// an old buffer from the lowest granule set in it (vgc_minor_cards,
+	// https://github.com/cx-home/v/issues/155), so a push into a long one costs the
+	// words from the element on, not the buffer.
 	mut wb_e := usize(0)
 	mut wb_scan := false
+	mut wb_at := &u8(unsafe { nil })
 	$if vgc_concurrent ? {
 		if !a.uses_noscan_data() {
 			wb_scan = true
 			wb_e = vgc_wb_epoch_read()
-			vgc_wb_store_into(a.data)
+			wb_at = unsafe { &u8(a.data) + u64(a.element_size) * u64(a.len) }
+			vgc_wb_store_into(wb_at)
 		}
 	}
 	unsafe {
@@ -1441,7 +1451,7 @@ fn (mut a array) push(val voidptr) {
 	}
 	$if vgc_concurrent ? {
 		if wb_scan {
-			vgc_wb_store_after(a.data, wb_e) // cx-home/v#120: again when a stop ran in between
+			vgc_wb_store_after(wb_at, wb_e) // cx-home/v#120: again when a stop ran in between
 		}
 	}
 	a.len++
@@ -1468,11 +1478,13 @@ pub fn (mut a array) push_many(val voidptr, size int) {
 	}
 	mut wb_e := usize(0)
 	mut wb_scan := false
+	mut wb_at := &u8(unsafe { nil }) // the element's address (array.push)
 	$if vgc_concurrent ? {
 		if !a.uses_noscan_data() {
 			wb_scan = true
 			wb_e = vgc_wb_epoch_read()
-			vgc_wb_store_into(a.data) // concurrent-mark barrier: bulk element copy into heap buffer
+			wb_at = unsafe { &u8(a.data) + u64(a.element_size) * u64(a.len) }
+			vgc_wb_store_into(wb_at) // concurrent-mark barrier: bulk element copy into heap buffer
 		}
 	}
 	if is_self_append {
@@ -1494,7 +1506,7 @@ pub fn (mut a array) push_many(val voidptr, size int) {
 		if wb_scan {
 			// cx-home/v#120: again when a stop ran in between (the self-append's
 			// clone allocates between the call and the copy)
-			vgc_wb_store_after(a.data, wb_e)
+			vgc_wb_store_after(wb_at, wb_e)
 		}
 	}
 	a.len = int(new_len)

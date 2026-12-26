@@ -657,18 +657,16 @@ fn (mut m map) set(key voidptr, value voidptr) {
 		kv_index := int(unsafe { m.metas[index + 1] })
 		pkey := unsafe { m.key_values.key(kv_index) }
 		if m.key_eq_fn(key, pkey) {
+			pval := unsafe { m.key_values.value(kv_index) }
 			mut wb_e := usize(0)
 			$if vgc_concurrent ? {
 				wb_e = vgc_wb_epoch_read()
-				vgc_wb_store_into(m.key_values.values) // concurrent-mark barrier: value overwrite into heap buffer
+				vgc_wb_store_into(pval) // concurrent-mark barrier: value overwrite into heap buffer
 			}
-			unsafe {
-				pval := m.key_values.value(kv_index)
-				vmemcpy(pval, value, m.value_bytes)
-			}
+			unsafe { vmemcpy(pval, value, m.value_bytes) }
 			$if vgc_concurrent ? {
 				// cx-home/v#120: again when a stop ran between the call and the store
-				vgc_wb_store_after(m.key_values.values, wb_e)
+				vgc_wb_store_after(pval, wb_e)
 			}
 			return
 		}
@@ -676,25 +674,29 @@ fn (mut m map) set(key voidptr, value voidptr) {
 		meta += probe_inc
 	}
 	kv_index := m.key_values.expand()
+	pkey := unsafe { m.key_values.key(kv_index) }
+	pvalue := unsafe { m.key_values.value(kv_index) }
 	mut wb_e := usize(0)
 	$if vgc_concurrent ? {
 		// concurrent-mark barrier: a new key/value (each possibly pointer-bearing) is
 		// written into the heap key/value buffers below, with no codegen-visible store.
+		// The gate is given the entry's address, not the buffers': a minor cycle reads
+		// an old buffer from the lowest granule set in it (vgc_minor_cards,
+		// https://github.com/cx-home/v/issues/155), so an insert into a large map costs
+		// the entries from this one on, not both buffers.
 		wb_e = vgc_wb_epoch_read()
-		vgc_wb_store_into(m.key_values.keys)
-		vgc_wb_store_into(m.key_values.values)
+		vgc_wb_store_into(pkey)
+		vgc_wb_store_into(pvalue)
 	}
 	unsafe {
-		pkey := m.key_values.key(kv_index)
-		pvalue := m.key_values.value(kv_index)
 		m.clone_fn(pkey, key)
 		vmemcpy(pvalue, value, m.value_bytes)
 	}
 	$if vgc_concurrent ? {
 		// cx-home/v#120: the key's clone allocates, and an allocation can start a
 		// stop: the stores above then landed after it took the cards — again.
-		vgc_wb_store_after(m.key_values.keys, wb_e)
-		vgc_wb_store_after(m.key_values.values, wb_e)
+		vgc_wb_store_after(pkey, wb_e)
+		vgc_wb_store_after(pvalue, wb_e)
 	}
 	m.meta_greater(index, meta, u32(kv_index))
 	m.len++
