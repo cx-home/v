@@ -70,8 +70,10 @@ fn test_a_servers_heap_arms_the_regime_and_other_heaps_do_not() {
 	}
 	off := run(exe, 'VGC_YOUNG=0')
 	assert off.mode == 0 && off.minors == 0 && off.arms == 0, off.line
-	// four threads and one thread that answer beside a waiting pool: the door at 100 clients and at 1
-	for t in ['T=4', 'T=1 REQS=3000'] {
+	// four threads and one thread that answer beside a waiting pool: the door at 100 clients and at
+	// 1. One allocating thread's headroom is a quarter of the marked set under 32 MB, so its heap
+	// takes the shape past that (WARM_MB=48).
+	for t in ['T=4', 'T=1 REQS=1500 WARM_MB=48'] {
 		on := run(exe, t)
 		assert on.bad == 0, on.line
 		assert on.arms == 1 && on.disarms == 0 && on.minors >= 8, on.line
@@ -79,6 +81,9 @@ fn test_a_servers_heap_arms_the_regime_and_other_heaps_do_not() {
 	// every live thread allocates: the parallel program's shape stays as built
 	busy := run(exe, 'T=8 PARK=0')
 	assert busy.bad == 0 && busy.mode == 0 && busy.minors == 0, busy.line
+	// one thread's heap under 32 MB: little stands over the marked set
+	lean := run(exe, 'T=1 REQS=1500')
+	assert lean.bad == 0 && lean.mode == 0 && lean.minors == 0, lean.line
 	// under 16 MB marked
 	small := run(exe, 'WARM_MB=2 REQS=2000')
 	assert small.bad == 0 && small.mode == 0 && small.minors == 0, small.line
