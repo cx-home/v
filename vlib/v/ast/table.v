@@ -1391,9 +1391,40 @@ pub fn (mut t Table) register_sym(sym TypeSymbol) int {
 			grown << t.type_symbols
 			t.type_symbols = grown
 		}
-		return t.register_sym_unlocked(sym)
+		idx := t.register_sym_unlocked(sym)
+		if idx == invalid_type_idx && sym.kind !in [.struct, .sum_type, .interface] {
+			// Another worker registered this name between this worker's lookup
+			// (find_or_register_*: idx_by_name, then register_sym) and the lock.
+			// No declaration is new while C is written, so the name is the type:
+			// answer the index that exists, as one thread's lookup would have
+			// (https://github.com/cx-home/v/issues/159). A struct, a sum type and
+			// an interface keep invalid_type_idx: unwrap_generic_type registers
+			// them, looks the name up again itself, and must know that it lost,
+			// so that it does not register the methods a second time.
+			return t.registered_idx_of(sym)
+		}
+		return idx
 	}
 	return t.register_sym_unlocked(sym)
+}
+
+// registered_idx_of answers the index `sym`'s name is registered under, by the
+// two names register_sym_unlocked tries, or invalid_type_idx; the caller holds
+// type_mu.
+fn (t &Table) registered_idx_of(sym TypeSymbol) int {
+	sym_name := if sym.info is Struct && sym.info.scoped_name != '' {
+		sym.info.scoped_name
+	} else {
+		sym.name
+	}
+	mut existing_idx := t.type_idxs[sym_name]
+	if existing_idx <= 0 && sym.mod == 'main' {
+		existing_idx = t.type_idxs[sym_name.trim_string_left('main.')]
+	}
+	if existing_idx > 0 {
+		return existing_idx
+	}
+	return invalid_type_idx
 }
 
 @[inline]
