@@ -915,3 +915,22 @@ exit 1
 	os.chmod(compiler_path, 0o700) or { panic(err) }
 	return compiler_path
 }
+
+// Two v processes that build a file with one base name at the same moment
+// must not share the temporary C file: the name carries the process id.
+// https://github.com/cx-home/v/issues/161
+fn test_vtmp_filename_names_the_process() {
+	mut builder := new_builder_for_args([hello_world_example()])
+	pid_part := '.${os.getpid()}.'
+	for base in ['-', 'hello_world', 'some/dir/prog.exe'] {
+		c_name := os.file_name(builder.get_vtmp_filename(base, '.tmp.c'))
+		assert c_name.contains(pid_part), c_name
+		assert c_name.ends_with('.tmp.c'), c_name
+	}
+	first := builder.get_vtmp_filename('-', '.tmp.c')
+	second := builder.get_vtmp_filename('-', '.tmp.c')
+	assert first != second
+	// -keepc asks for one fixed name: it stays as it was.
+	mut reuse := new_builder_for_args(['-keepc', hello_world_example()])
+	assert os.file_name(reuse.get_vtmp_filename('hello_world', '.tmp.c')) == 'hello_world.tmp.c'
+}
