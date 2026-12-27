@@ -6,9 +6,11 @@ fn a(said int, len int, named bool) ?bool {
 		len - 1
 	} else {
 		len / 2
-	}) { false
-	 } else { none
-	 }
+	}) {
+		false
+	} else {
+		none
+	}
 }
 
 fn a2(said int, len int, named bool) ?bool {
@@ -17,9 +19,11 @@ fn a2(said int, len int, named bool) ?bool {
 			len - 1
 		} else {
 			len / 2
-		}) { false
-		 } else { none
-		 }
+		}) {
+			false
+		} else {
+			none
+		}
 	}
 	return true
 }
@@ -74,8 +78,12 @@ fn mm(said int, k int) ?bool {
 			5
 		} else {
 			2
-		}) { false }
-		else { none }
+		}) {
+			false
+		}
+		else {
+			none
+		}
 	}
 }
 
@@ -84,9 +92,11 @@ fn r(said int, named bool) !bool {
 		5
 	} else {
 		2
-	}) { false
-	 } else { error('no')
-	 }
+	}) {
+		false
+	} else {
+		error('no')
+	}
 }
 
 fn s(n int, named bool) ?string {
@@ -94,9 +104,11 @@ fn s(n int, named bool) ?string {
 		'abc'
 	} else {
 		'z'
-	}).len { 'long'
-	 } else { none
-	 }
+	}).len {
+		'long'
+	} else {
+		none
+	}
 }
 
 fn arr(xs []int, first bool) ?int {
@@ -104,9 +116,11 @@ fn arr(xs []int, first bool) ?int {
 		0
 	} else {
 		1
-	}] > 3 { 4
-	 } else { none
-	 }
+	}] > 3 {
+		4
+	} else {
+		none
+	}
 }
 
 fn g(x int, named bool) ?int {
@@ -231,12 +245,16 @@ fn rb(c bool, d bool) !int {
 
 fn rm(k int, d bool) !int {
 	return match k {
-		1 { 1 + if d {
+		1 {
+			1 + if d {
 				10
 			} else {
 				20
-			} }
-		else { error('no') }
+			}
+		}
+		else {
+			error('no')
+		}
 	}
 }
 
@@ -319,4 +337,187 @@ fn test_an_if_or_match_that_is_the_branch_value() {
 	assert sh(nm(true, 1)) == '10'
 	assert sh(nm(false, 1)) == 'none'
 	assert sh(np(true, false)) == '2'
+}
+
+fn ores(x int) !int {
+	return if x > 100 { error('big') } else { x }
+}
+
+fn orb(c bool, d bool) ?int {
+	return if c { opt(-1) or {
+			if d {
+				10
+			} else {
+				20
+			}
+		}
+	 } else { none
+	 }
+}
+
+fn orm(k int, d bool) !int {
+	return match k {
+		1 {
+			ores(500) or {
+				if d {
+					10
+				} else {
+					20
+				}
+			}
+		}
+		else {
+			error('no')
+		}
+	}
+}
+
+fn deep(c bool, x int, d bool) ?int {
+	return if c {
+		if x > (if d {
+			1
+		} else {
+			5
+		}) {
+			10
+		} else {
+			20
+		}
+	} else {
+		none
+	}
+}
+
+fn app(c bool, d bool) ?int {
+	return if c {
+		mut xs := []int{}
+		xs << if d { 10 } else { 20 }
+		xs[0] + 1
+	} else {
+		none
+	}
+}
+
+fn forc(c bool, d bool) ?int {
+	return if c {
+		mut j := 0
+		for j < (if d {
+			2
+		} else {
+			3
+		}) {
+			j++
+		}
+		j
+	} else {
+		none
+	}
+}
+
+fn ifs(c bool, d bool) ?int {
+	return if c {
+		mut t := 4
+		if t > (if d {
+			1
+		} else {
+			9
+		}) {
+			t = 50
+		}
+		t
+	} else {
+		none
+	}
+}
+
+fn asr(c bool, d bool) ?int {
+	return if c {
+		assert (if d {
+			1
+		} else {
+			2
+		}) > 0
+		7
+	} else {
+		none
+	}
+}
+
+fn appm(k int, d bool) !int {
+	return match k {
+		1 {
+			mut xs := []int{}
+			xs << if d { 10 } else { 20 }
+			xs[0] + 1
+		}
+		else {
+			error('no')
+		}
+	}
+}
+
+fn ownopt(c bool, d bool) ?int {
+	return if c {
+		x := if d { ?int(5) } else { none }
+		y := x or { 0 }
+		y + if d {
+			1
+		} else {
+			2
+		}
+	} else {
+		none
+	}
+}
+
+fn istr(c bool, d bool) ?string {
+	return if c { 'a${if d {
+			1
+		} else {
+			2
+		}}'
+	 } else { none
+	 }
+}
+
+fn test_an_if_in_an_or_block_of_a_branch_value() {
+	assert sh(orb(true, true)) == '10'
+	assert sh(orb(true, false)) == '20'
+	assert sh(orb(false, false)) == 'none'
+	assert '${orm(1, true) or { -1 }}' == '10'
+	assert '${orm(1, false) or { -1 }}' == '20'
+	assert '${orm(2, false) or { -1 }}' == '-1'
+}
+
+fn test_an_if_in_the_condition_of_an_if_that_is_the_branch_value() {
+	assert sh(deep(true, 3, true)) == '10'
+	assert sh(deep(true, 3, false)) == '20'
+	assert sh(deep(false, 3, false)) == 'none'
+}
+
+fn test_an_if_in_a_statement_that_is_no_assignment() {
+	assert sh(app(true, true)) == '11'
+	assert sh(app(true, false)) == '21'
+	assert sh(app(false, false)) == 'none'
+	assert sh(forc(true, true)) == '2'
+	assert sh(forc(true, false)) == '3'
+	assert sh(ifs(true, true)) == '50'
+	assert sh(ifs(true, false)) == '4'
+	assert sh(asr(true, true)) == '7'
+	assert sh(asr(true, false)) == '7'
+	assert '${appm(1, true) or { -1 }}' == '11'
+	assert '${appm(1, false) or { -1 }}' == '21'
+	assert '${appm(2, false) or { -1 }}' == '-1'
+}
+
+fn test_an_option_if_of_its_own_in_a_statement_of_a_branch() {
+	assert sh(ownopt(true, true)) == '6'
+	assert sh(ownopt(true, false)) == '2'
+	assert sh(ownopt(false, false)) == 'none'
+}
+
+fn test_an_if_in_a_string_of_a_branch_value() {
+	assert ss(istr(true, true)) == 'a1'
+	assert ss(istr(true, false)) == 'a2'
+	assert ss(istr(false, false)) == 'none'
 }
