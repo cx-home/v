@@ -12567,7 +12567,8 @@ fn (mut g Gen) write_init_function() {
 		if _ := g.table.fns['v_segmentation_fault_handler'] {
 			// 11 is SIGSEGV. It is hardcoded here, to avoid FreeBSD compilation errors for trivial examples.
 			// shared object does not need this
-			g.writeln('#if __STDC_HOSTED__ == 1\n\tsignal(11, builtin__v_segmentation_fault_handler);\n#endif')
+			// V_FATAL_SIGNALS: vlib/builtin/fatal_signals_nix.h, which takes all the fatal signals.
+			g.writeln('#if defined(V_FATAL_SIGNALS)\n\tv_fatal_signals_install();\n#elif __STDC_HOSTED__ == 1\n\tsignal(11, builtin__v_segmentation_fault_handler);\n#endif')
 		}
 	}
 
