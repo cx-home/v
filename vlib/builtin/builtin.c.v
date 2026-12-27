@@ -50,6 +50,20 @@ pub fn at_exit(cb FnExitCb) ! {
 	}
 }
 
+// What a fatal signal writes (SEGV, BUS, ABRT, ILL, FPE, TRAP) is in the header
+// (https://github.com/cx-home/cx-private/issues/2324); the V handler below is for
+// the builds the header leaves out, and takes SIGSEGV alone.
+$if no_backtrace ? {
+	#define V_FATAL_NO_BACKTRACE 1
+}
+$if use_libbacktrace ? {
+	#define V_FATAL_OFF 1
+}
+$if segv_handler_hang_test ? {
+	#define V_FATAL_HANG_TEST 1
+}
+#insert "@VEXEROOT/vlib/builtin/fatal_signals_nix.h"
+
 fn v_segmentation_fault_handler(signal_number i32) {
 	$if v2_native_windows_pe_minimal ? {
 		eprintln('signal 11: segmentation fault')
