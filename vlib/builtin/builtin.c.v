@@ -64,6 +64,21 @@ $if segv_handler_hang_test ? {
 }
 #insert "@VEXEROOT/vlib/builtin/fatal_signals_nix.h"
 
+fn C.v_fatal_report_set(dir &char, prefix &char, header &char)
+
+// fatal_report_set makes a fatal signal (SEGV, BUS, ABRT, ILL, FPE, TRAP) also
+// write `header`, an `ended <UTC stamp>` line, its line and the stack to one new
+// file `<dir>/<prefix>-<UTC stamp>-<pid>.crash` (mode 0600; the folders are made),
+// and name that file on stderr; dir == '' turns the report off. The texts are
+// copied (at most 1023, 63 and 4095 bytes); call it before the threads start.
+// It does nothing on the builds that keep the SIGSEGV-only handler
+// (https://github.com/cx-home/cx-private/issues/2136).
+pub fn fatal_report_set(dir string, prefix string, header string) {
+	$if !windows && !freestanding && !js {
+		C.v_fatal_report_set(&char(dir.str), &char(prefix.str), &char(header.str))
+	}
+}
+
 fn v_segmentation_fault_handler(signal_number i32) {
 	$if v2_native_windows_pe_minimal ? {
 		eprintln('signal 11: segmentation fault')
