@@ -859,7 +859,9 @@ pub fn (mut b Builder) get_vtmp_filename(base_file_name string, postfix string) 
 	vtmp := os.vtmp_dir()
 	mut uniq := ''
 	if !b.pref.reuse_tmpc {
-		uniq = '.${rand.ulid()}'
+		// The process id keeps two v processes that run at the same moment apart,
+		// whatever the random part is: see https://github.com/cx-home/v/issues/161
+		uniq = '.${os.getpid()}.${rand.ulid()}'
 	}
 	fname := sanitized_vtmp_basename(base_file_name) + '${uniq}${postfix}'
 	return os.real_path(os.join_path(vtmp, fname))
