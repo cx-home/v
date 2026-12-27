@@ -185,12 +185,23 @@ mut:
 	data_byte [4]u8
 }
 
+// holds_a_byte_past_z reports whether a byte of `data` comes after `z`, the last digit of base64. Such a
+// text is refused as one of a wrong length is, with an empty answer.
+@[direct_array_access]
+fn holds_a_byte_past_z(data string) bool {
+	mut past := false
+	for i in 0 .. data.len {
+		past = past || data[i] > `z`
+	}
+	return past
+}
+
 // decode decodes the base64 encoded `string` value passed in `data`.
 // Please note: If you need to decode many strings repeatedly, take a look at `decode_in_buffer`.
 // Example: assert base64.decode('ViBpbiBiYXNlIDY0') == 'V in base 64'.bytes()
 pub fn decode(data string) []u8 {
 	mut size := i64(data.len) * 3 / 4
-	if size <= 0 || data.len % 4 != 0 {
+	if size <= 0 || data.len % 4 != 0 || holds_a_byte_past_z(data) {
 		return []
 	}
 	size = (size + 3) & ~0x03 // round to the next multiple of 4 (the decoding loop writes multiples of 4 bytes)
@@ -204,7 +215,7 @@ pub fn decode(data string) []u8 {
 // decode_str is the string variant of decode
 pub fn decode_str(data string) string {
 	size := data.len * 3 / 4
-	if size <= 0 || data.len % 4 != 0 {
+	if size <= 0 || data.len % 4 != 0 || holds_a_byte_past_z(data) {
 		return ''
 	}
 	unsafe {

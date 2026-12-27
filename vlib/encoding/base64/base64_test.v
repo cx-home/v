@@ -146,3 +146,24 @@ fn test_decode_in_buffer_bytes() {
 		assert src_dec_buf == out_buf[..n]
 	}
 }
+
+// A byte after `z` ended the process: https://github.com/cx-home/cx-core-data/issues/133
+fn test_a_byte_past_the_alphabet_is_refused_and_no_panic() {
+	for b in 0 .. 256 {
+		for at in 0 .. 12 {
+			mut raw := 'abcdefghijkl'.bytes()
+			raw[at] = u8(b)
+			text := raw.bytestr()
+			got := base64.decode(text)
+			assert (got.len == 0) == (b > int(`z`)), '${b} at ${at}: ${got.len}'
+			assert base64.url_decode(text).len == got.len
+			assert (base64.decode_str(text).len == 0) == (b > int(`z`))
+			assert base64.url_decode_str(text).len == base64.decode_str(text).len
+			buffer := []u8{len: 16}
+			assert base64.decode_in_buffer(&text, buffer.data) <= 9
+			assert base64.decode_in_buffer_bytes(raw, buffer.data) <= 9
+		}
+	}
+	assert base64.decode('YWJj').bytestr() == 'abc'
+	assert base64.decode('YWI=').bytestr() == 'ab'
+}
