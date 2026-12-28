@@ -20,6 +20,11 @@
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #include <sys/ucontext.h>
+#if defined(__aarch64__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <sys/mman.h>
+#endif
 #else
 #include <ucontext.h>
 #endif
@@ -204,12 +209,14 @@ static void v_fatal_default(int sig) {
 	sigaction(sig, &sa, 0);
 }
 
-// the names of the frames took too long: end the process with SIGSEGV
+// the names of the frames took too long: end the process by the signal that came
+static volatile int v_fatal_sig = SIGSEGV; // the signal the handler writes
+
 static void v_fatal_watchdog(int sig) {
 	(void)sig;
 	v_fatal_put("fatal signal handler: backtrace timed out\n");
-	v_fatal_default(SIGSEGV);
-	kill(getpid(), SIGSEGV);
+	v_fatal_default(v_fatal_sig);
+	kill(getpid(), v_fatal_sig);
 }
 
 // v_fatal_regs reads pc, link register (0 where there is none), frame and stack pointer
@@ -271,6 +278,68 @@ static int v_fatal_stack(void **a, int max, uintptr_t pc, uintptr_t fp, uintptr_
 	return n;
 }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+// v_fatal_denies: the page at `a` is not mapped, or lacks the right `want`
+static int v_fatal_denies(uintptr_t a, vm_prot_t want) {
+	mach_vm_address_t start = a;
+	mach_vm_size_t size = 0;
+	vm_region_basic_info_data_64_t info;
+	mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+	mach_port_t object = MACH_PORT_NULL;
+	if (mach_vm_region(mach_task_self(), &start, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object) != KERN_SUCCESS)
+		return 1; // no region at or above a
+	if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+	if (start > a) return 1; // a is in the hole below the next region
+	return (info.protection & want) != want;
+}
+
+// v_fatal_absent: the page at `a` is mapped but not in memory (a file past its end)
+static int v_fatal_absent(uintptr_t a) {
+	char in = 1;
+	uintptr_t page = a & ~(uintptr_t)(vm_page_size - 1);
+	return mincore((void *)page, 1, &in) == 0 && !(in & MINCORE_INCORE);
+}
+
+// v_fatal_made_arm64: 1 only when the instruction at pc is proven to fault again
+// on return. macOS gives a SENT SEGV / BUS / ILL the si_code of a fault, and the
+// saved ESR is the thread's last synchronous exception, not this signal's: a
+// signal that came on an interrupt finds a soft page fault's data abort there.
+// The kernel zeroes FAR on every exception that is not an abort. A wrong "made"
+// lets the program run on, so all that is not proven is "sent": it ends by its
+// signal on this thread all the same, without the address line
+// (https://github.com/cx-home/cx-private/issues/2394, DESIGN-2394).
+static int v_fatal_made_arm64(int sig, ucontext_t *uc) {
+	uint64_t esr = uc->uc_mcontext->__es.__esr;
+	uintptr_t far = (uintptr_t)uc->uc_mcontext->__es.__far;
+	uintptr_t pc = (uintptr_t)__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
+	unsigned ec = (unsigned)(esr >> 26) & 0x3f;
+	if (sig == SIGILL) return esr == 0x02000000; // an undefined instruction
+	if (sig != SIGSEGV && sig != SIGBUS) return 0;
+	if (sig == SIGBUS && (ec == 0x22 || ec == 0x26)) return 1; // pc or sp alignment
+	if (ec == 0x20) return far == pc && v_fatal_denies(pc, VM_PROT_EXECUTE); // instruction abort
+	if (ec != 0x24) return 0; // 0x15 (a system call), 0x25, 0x3f, all others: sent
+	if (far) { // data abort at an address: the page denies the access, or is not in memory
+		vm_prot_t want = (esr >> 6) & 1 ? VM_PROT_WRITE : VM_PROT_READ; // WnR
+		return v_fatal_denies(far, want) || v_fatal_absent(far);
+	}
+	unsigned fsc = (unsigned)esr & 0x3f;
+	if (fsc == 0x07 || fsc == 0x0b || fsc == 0x0f) return 0; // level 3: page zero has none
+	// FAR 0: the instruction at pc loads or stores through a base register that holds 0
+	if (v_fatal_denies(pc, VM_PROT_READ)) return 0;
+	uint32_t insn = *(const uint32_t *)pc;
+	if ((insn & 0x0a000000) != 0x08000000) return 0; // not a load or store
+	if ((insn & 0x3b200c00) == 0x38200800) return 0; // register offset form
+	if ((insn & 0x3b000000) == 0x18000000) return 0; // a literal: pc relative, no base
+	unsigned rn = (insn >> 5) & 31;
+	uint64_t base;
+	if (rn == 31) base = (uint64_t)__darwin_arm_thread_state64_get_sp(uc->uc_mcontext->__ss);
+	else if (rn == 29) base = (uint64_t)__darwin_arm_thread_state64_get_fp(uc->uc_mcontext->__ss);
+	else if (rn == 30) base = (uint64_t)__darwin_arm_thread_state64_get_lr(uc->uc_mcontext->__ss);
+	else base = uc->uc_mcontext->__ss.__x[rn];
+	return base == 0;
+}
+#endif
+
 static void v_fatal_handler(int sig, siginfo_t *si, void *ctx) {
 	uintptr_t me = (uintptr_t)pthread_self();
 	uintptr_t was = __sync_val_compare_and_swap(&v_fatal_owner, (uintptr_t)0, me);
@@ -282,6 +351,7 @@ static void v_fatal_handler(int sig, siginfo_t *si, void *ctx) {
 	if (was) { // another thread is at it, and ends the process
 		for (;;) pause();
 	}
+	v_fatal_sig = sig;
 	int report_errno = 0;
 	if (v_fatal_dir[0]) {
 		int fd = v_fatal_report_open();
@@ -317,13 +387,9 @@ static void v_fatal_handler(int sig, siginfo_t *si, void *ctx) {
 	// made by the kernel for an instruction of this thread, not sent by a call
 	int made = code > 0 && code < 0x10000;
 #if defined(__APPLE__) && defined(__aarch64__)
-	// macOS gives a SEGV or BUS sent by raise, kill or pthread_kill the si_code
-	// of a fault, and si_pid 0. The thread that took it was then in a call to the
-	// system: exception class 0x15 (SVC) in ESR, where a fault has its abort's
-	// class (0x24 data, 0x20 instruction, ...). Taken for a fault, the handler
-	// returned to an instruction that does not fault and the program ran on
-	// (https://github.com/cx-home/cx-private/issues/2394).
-	if (made && ctx && ((((ucontext_t *)ctx)->uc_mcontext->__es.__esr >> 26) & 0x3f) == 0x15) made = 0;
+	// macOS gives a sent SEGV / BUS / ILL the si_code of a fault: made only when
+	// proven (v_fatal_made_arm64; https://github.com/cx-home/cx-private/issues/2394)
+	if (made) made = ctx && v_fatal_made_arm64(sig, (ucontext_t *)ctx);
 #endif
 	v_fatal_hex("at pc 0x", pc);
 	if (lr) v_fatal_hex(" lr 0x", lr);
