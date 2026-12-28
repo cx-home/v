@@ -194,7 +194,11 @@ fn test_jump_to_0() {
 }
 
 fn test_write_to_a_read_only_page() {
-	check_made('robus', int(C.SIGBUS), 'bus error')
+	$if macos {
+		check_made('robus', int(C.SIGBUS), 'bus error')
+	} $else {
+		check_made('robus', 11, 'segmentation fault') // linux: SEGV_ACCERR
+	}
 }
 
 fn test_made_segv_and_bus_name_the_address() {
