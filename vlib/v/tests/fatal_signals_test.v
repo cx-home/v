@@ -173,6 +173,12 @@ fn test_sent_bus() {
 	check('sentbus', 1, int(C.SIGBUS), 'bus error')
 }
 
+// macOS x86-64 gives a sent ILL and FPE the si_code of a fault as well
+// (https://github.com/cx-home/cx-private/issues/2394 slice S3; test_fpe sends its FPE)
+fn test_sent_ill() {
+	check('sentill', 1, 4, 'illegal instruction')
+}
+
 // made by an instruction: the line names the address, and the program ends by
 // its signal (https://github.com/cx-home/cx-private/issues/2394: a fault is
 // "made" only when the re-fault is proven)
@@ -198,6 +204,14 @@ fn test_write_to_a_read_only_page() {
 		check_made('robus', int(C.SIGBUS), 'bus error')
 	} $else {
 		check_made('robus', 11, 'segmentation fault') // linux: SEGV_ACCERR
+	}
+}
+
+// x86-64: an undefined instruction and a divide by 0 are made by an instruction
+fn test_made_ill_and_divide_name_the_address() {
+	check_made('ill', 4, 'illegal instruction')
+	$if amd64 {
+		check_made('div0', 8, 'arithmetic fault')
 	}
 }
 

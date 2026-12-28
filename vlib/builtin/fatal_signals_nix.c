@@ -20,11 +20,9 @@
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #include <sys/ucontext.h>
-#if defined(__aarch64__)
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <sys/mman.h>
-#endif
 #else
 #include <ucontext.h>
 #endif
@@ -278,7 +276,7 @@ static int v_fatal_stack(void **a, int max, uintptr_t pc, uintptr_t fp, uintptr_
 	return n;
 }
 
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__)
 // v_fatal_denies: the page at `a` is not mapped, or lacks the right `want`
 static int v_fatal_denies(uintptr_t a, vm_prot_t want) {
 	mach_vm_address_t start = a;
@@ -299,6 +297,43 @@ static int v_fatal_absent(uintptr_t a) {
 	uintptr_t page = a & ~(uintptr_t)(vm_page_size - 1);
 	return mincore((void *)page, 1, &in) == 0 && !(in & MINCORE_INCORE);
 }
+#endif
+
+#if defined(__APPLE__) && defined(__x86_64__)
+// v_fatal_made_x86_64: 1 only when the instruction at pc is proven to fault again
+// on return. macOS gives a SENT SEGV / BUS / ILL / FPE the si_code of a fault here
+// too (read under Rosetta, where a sent signal carries trap number 222). A page
+// fault (trap 14) is made when the page at its address denies the access or is
+// not in memory: a signal that came at a soft fault's return finds a page that
+// allows it. An undefined instruction (trap 6) and a divide (trap 0) are made
+// when that instruction is at pc. All else is "sent": it ends by its signal on
+// this thread all the same, without the address line
+// (https://github.com/cx-home/cx-private/issues/2394, slice S3).
+static int v_fatal_made_x86_64(int sig, ucontext_t *uc) {
+	unsigned trapno = uc->uc_mcontext->__es.__trapno;
+	unsigned err = uc->uc_mcontext->__es.__err;
+	uintptr_t at = (uintptr_t)uc->uc_mcontext->__es.__faultvaddr;
+	uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__rip;
+	if (sig == SIGSEGV || sig == SIGBUS) {
+		if (trapno != 14) return 0; // 13 (general protection), 222, all others: sent
+		if (err & 16) return at == pc && v_fatal_denies(pc, VM_PROT_EXECUTE); // a fetch
+		vm_prot_t want = err & 2 ? VM_PROT_WRITE : VM_PROT_READ;
+		return v_fatal_denies(at, want) || v_fatal_absent(at);
+	}
+	if (sig != SIGILL && sig != SIGFPE) return 0;
+	if (trapno != (sig == SIGILL ? 6u : 0u)) return 0;
+	// the 16 bytes at pc can be read
+	if (v_fatal_denies(pc, VM_PROT_READ) || v_fatal_denies(pc + 15, VM_PROT_READ)) return 0;
+	const unsigned char *p = (const unsigned char *)pc;
+	if (sig == SIGILL) return p[0] == 0x0f && p[1] == 0x0b; // ud2
+	// div / idiv: prefixes, then f6 or f7 with /6 or /7
+	int i = 0;
+	while (i < 4 && (p[i] == 0x66 || p[i] == 0x67 || (p[i] & 0xf0) == 0x40)) i++;
+	return (p[i] == 0xf6 || p[i] == 0xf7) && ((p[i + 1] >> 3) & 7) >= 6;
+}
+#endif
+
+#if defined(__APPLE__) && defined(__aarch64__)
 
 // v_fatal_made_arm64: 1 only when the instruction at pc is proven to fault again
 // on return. macOS gives a SENT SEGV / BUS / ILL the si_code of a fault, and the
@@ -390,6 +425,9 @@ static void v_fatal_handler(int sig, siginfo_t *si, void *ctx) {
 	// macOS gives a sent SEGV / BUS / ILL the si_code of a fault: made only when
 	// proven (v_fatal_made_arm64; https://github.com/cx-home/cx-private/issues/2394)
 	if (made) made = ctx && v_fatal_made_arm64(sig, (ucontext_t *)ctx);
+#elif defined(__APPLE__) && defined(__x86_64__)
+	// and a sent FPE too: made only when proven (v_fatal_made_x86_64)
+	if (made) made = ctx && v_fatal_made_x86_64(sig, (ucontext_t *)ctx);
 #endif
 	v_fatal_hex("at pc 0x", pc);
 	if (lr) v_fatal_hex(" lr 0x", lr);

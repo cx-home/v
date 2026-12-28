@@ -63,9 +63,13 @@ KEEP static void fatal_innermost(const char *how) {
 	// sent, not made by an instruction: macOS gives these the si_code of a fault
 	if (!strcmp(how, "sentsegv")) pthread_kill(pthread_self(), SIGSEGV);
 	if (!strcmp(how, "sentbus")) pthread_kill(pthread_self(), SIGBUS);
+	if (!strcmp(how, "sentill")) pthread_kill(pthread_self(), SIGILL);
 	// made by an instruction: a read at 0, a jump to 0, a write to a read-only page
 	if (!strcmp(how, "segv0")) fatal_sink += *(volatile int *)fatal_zero;
 	if (!strcmp(how, "jump0")) ((void (*)(void))fatal_zero)();
+#if defined(__x86_64__)
+	if (!strcmp(how, "div0")) fatal_sink += 7 / (int)fatal_zero; // a divide fault
+#endif
 	if (!strcmp(how, "robus")) {
 		volatile char *r = (volatile char *)mmap(0, 16384, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
 		r[0] = 1;
