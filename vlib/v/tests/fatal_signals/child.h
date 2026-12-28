@@ -31,6 +31,9 @@ KEEP static void fatal_innermost(const char *how) {
 	if (!strcmp(how, "abrt")) abort();
 	if (!strcmp(how, "fpe")) pthread_kill(pthread_self(), SIGFPE);
 	if (!strcmp(how, "trap")) pthread_kill(pthread_self(), SIGTRAP);
+	// sent, not made by an instruction: macOS gives these the si_code of a fault
+	if (!strcmp(how, "sentsegv")) pthread_kill(pthread_self(), SIGSEGV);
+	if (!strcmp(how, "sentbus")) pthread_kill(pthread_self(), SIGBUS);
 	fatal_sink++;
 }
 

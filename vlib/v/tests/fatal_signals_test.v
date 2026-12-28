@@ -135,6 +135,7 @@ fn check(how string, workers int, signal int, name string) {
 	assert !r.err.contains('crash report:'), '${how}: a report with no folder set; ${r.err}'
 	assert r.died, '${how}: alive after 7 s; ${r.err}'
 	assert r.signaled && r.code == 128 + signal, '${how}: ended with ${r.code} (signaled=${r.signaled}); ${r.err}'
+	assert !r.err.contains('backtrace timed out'), '${how}: ended by the watchdog, not by its signal; ${r.err}'
 	line := 'signal ${signal}: ${name}\n'
 	assert r.err.count(line) == 1, '${how}: the line is not there once; ${r.err}'
 	fns := addresses(r.err.all_after('innermost ').all_before('\n'))
@@ -147,6 +148,18 @@ fn check(how string, workers int, signal int, name string) {
 
 fn test_segv() {
 	check('segv', 1, 11, 'segmentation fault')
+}
+
+// a SEGV or BUS sent to the thread (pthread_kill, raise, kill) ends the process
+// by that signal too; on macOS it carries the si_code of a fault, and the handler
+// returned to an instruction that does not fault: the program ran on until the
+// 3 s watchdog (https://github.com/cx-home/cx-private/issues/2394)
+fn test_sent_segv() {
+	check('sentsegv', 1, 11, 'segmentation fault')
+}
+
+fn test_sent_bus() {
+	check('sentbus', 1, int(C.SIGBUS), 'bus error')
 }
 
 fn test_bus() {
