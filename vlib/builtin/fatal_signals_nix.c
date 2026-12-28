@@ -316,6 +316,15 @@ static void v_fatal_handler(int sig, siginfo_t *si, void *ctx) {
 	int code = si ? si->si_code : 0;
 	// made by the kernel for an instruction of this thread, not sent by a call
 	int made = code > 0 && code < 0x10000;
+#if defined(__APPLE__) && defined(__aarch64__)
+	// macOS gives a SEGV or BUS sent by raise, kill or pthread_kill the si_code
+	// of a fault, and si_pid 0. The thread that took it was then in a call to the
+	// system: exception class 0x15 (SVC) in ESR, where a fault has its abort's
+	// class (0x24 data, 0x20 instruction, ...). Taken for a fault, the handler
+	// returned to an instruction that does not fault and the program ran on
+	// (https://github.com/cx-home/cx-private/issues/2394).
+	if (made && ctx && ((((ucontext_t *)ctx)->uc_mcontext->__es.__esr >> 26) & 0x3f) == 0x15) made = 0;
+#endif
 	v_fatal_hex("at pc 0x", pc);
 	if (lr) v_fatal_hex(" lr 0x", lr);
 	if (made && si) v_fatal_hex(" address 0x", (uintptr_t)si->si_addr);
