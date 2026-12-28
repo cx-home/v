@@ -52,6 +52,8 @@ fn main() {
 }
 '
 
+fn C.kill(pid int, sig int) int
+
 struct Run {
 	died     bool
 	signaled bool
@@ -87,6 +89,11 @@ fn run_child(how string, workers int) Run {
 
 // run_child_in runs the child with its report folder `dir` ('' = no report)
 fn run_child_in(how string, workers int, dir string) Run {
+	return run_child_send(how, workers, dir, 0)
+}
+
+// run_child_send: the test itself sends the child `send` after 300 ms (0 = none)
+fn run_child_send(how string, workers int, dir string, send int) Run {
 	mut p := os.new_process(child_exe())
 	p.set_args([how, workers.str()])
 	mut env := os.environ()
@@ -98,6 +105,10 @@ fn run_child_in(how string, workers int, dir string) Run {
 	p.set_redirect_stdio()
 	t0 := time.now()
 	p.run()
+	if send > 0 {
+		time.sleep(300 * time.millisecond)
+		C.kill(p.pid, send)
+	}
 	for p.is_alive() && time.since(t0) < 7 * time.second {
 		time.sleep(20 * time.millisecond)
 	}
@@ -160,6 +171,63 @@ fn test_sent_segv() {
 
 fn test_sent_bus() {
 	check('sentbus', 1, int(C.SIGBUS), 'bus error')
+}
+
+// made by an instruction: the line names the address, and the program ends by
+// its signal (https://github.com/cx-home/cx-private/issues/2394: a fault is
+// "made" only when the re-fault is proven)
+fn check_made(how string, signal int, name string) {
+	r := run_child(how, 1)
+	assert r.died && r.signaled && r.code == 128 + signal, '${how}: ended with ${r.code} (signaled=${r.signaled}); ${r.err}'
+	line := 'signal ${signal}: ${name}\n'
+	assert r.err.count(line) == 1, '${how}: ${r.err}'
+	assert r.err.all_after(line).all_before('\n').contains(' address 0x'), '${how}: no address: taken for sent; ${r.err}'
+	assert !r.err.contains('backtrace timed out'), '${how}: ${r.err}'
+}
+
+fn test_segv_at_0() {
+	check_made('segv0', 11, 'segmentation fault')
+}
+
+fn test_jump_to_0() {
+	check_made('jump0', 11, 'segmentation fault')
+}
+
+fn test_write_to_a_read_only_page() {
+	check_made('robus', int(C.SIGBUS), 'bus error')
+}
+
+fn test_made_segv_and_bus_name_the_address() {
+	check_made('segv', 11, 'segmentation fault')
+	check_made('bus', int(C.SIGBUS), 'bus error')
+}
+
+// sent_runs: `runs` children, each sent its signal while a thread runs user code
+// and faults in fresh pages; every one ends by that signal at once, none by the
+// 3 s watchdog (https://github.com/cx-home/cx-private/issues/2394)
+fn sent_runs(how string, send int, signal int, name string, runs int) {
+	mut bad := []string{}
+	for i in 0 .. runs {
+		r := run_child_send(how, 1, '', send)
+		ok := r.died && r.signaled && r.code == 128 + signal
+			&& r.err.count('signal ${signal}: ${name}\n') == 1 && !r.err.contains('backtrace timed out')
+		if !ok {
+			bad << 'run ${i + 1}: code ${r.code}${if r.err.contains('backtrace timed out') { ' by the watchdog' } else { '' }}'
+		}
+	}
+	assert bad.len == 0, '${how}: ${bad.len} of ${runs} runs did not end by signal ${signal} at once: ${bad}'
+}
+
+fn test_sent_by_another_thread_segv() {
+	sent_runs('xsentsegv', 0, 11, 'segmentation fault', 40)
+}
+
+fn test_sent_by_another_thread_bus() {
+	sent_runs('xsentbus', 0, int(C.SIGBUS), 'bus error', 40)
+}
+
+fn test_sent_by_kill_segv() {
+	sent_runs('ksentsegv', int(C.SIGSEGV), 11, 'segmentation fault', 40)
 }
 
 fn test_bus() {

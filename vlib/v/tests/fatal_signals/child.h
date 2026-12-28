@@ -12,6 +12,35 @@
 #define KEEP __attribute__((noinline, used))
 static volatile int fatal_sink;
 
+// a thread in user code that touches a fresh page every 4096 turns: a signal
+// sent to it often comes on an interrupt after a soft page fault, and finds that
+// fault's data abort in the saved ESR (https://github.com/cx-home/cx-private/issues/2394)
+KEEP static void fatal_touch_forever(void) {
+	const size_t len = (size_t)64 << 20, pg = 16384;
+	volatile char *m = 0;
+	size_t off = len;
+	for (unsigned long i = 0;; i++) {
+		if ((i & 4095) == 0) {
+			if (off >= len) {
+				if (m) munmap((void *)m, len);
+				m = (volatile char *)mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+				off = 0;
+			}
+			m[off] = 1;
+			off += pg;
+		}
+		fatal_sink++;
+	}
+}
+
+static void *fatal_toucher(void *a) {
+	(void)a;
+	fatal_touch_forever();
+	return 0;
+}
+
+static volatile uintptr_t fatal_zero; // 0, read at run time
+
 KEEP static void fatal_innermost(const char *how) {
 	if (!strcmp(how, "segv")) *(volatile int *)8 = 1;
 	if (!strcmp(how, "ill")) {
@@ -34,6 +63,23 @@ KEEP static void fatal_innermost(const char *how) {
 	// sent, not made by an instruction: macOS gives these the si_code of a fault
 	if (!strcmp(how, "sentsegv")) pthread_kill(pthread_self(), SIGSEGV);
 	if (!strcmp(how, "sentbus")) pthread_kill(pthread_self(), SIGBUS);
+	// made by an instruction: a read at 0, a jump to 0, a write to a read-only page
+	if (!strcmp(how, "segv0")) fatal_sink += *(volatile int *)fatal_zero;
+	if (!strcmp(how, "jump0")) ((void (*)(void))fatal_zero)();
+	if (!strcmp(how, "robus")) {
+		volatile char *r = (volatile char *)mmap(0, 16384, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
+		r[0] = 1;
+	}
+	// sent to a thread in user code: by another thread of the program, or (ksent)
+	// by the test with kill(2)
+	if (!strcmp(how, "xsentsegv") || !strcmp(how, "xsentbus")) {
+		pthread_t t;
+		pthread_create(&t, 0, fatal_toucher, 0);
+		usleep(100000 + (useconds_t)(getpid() % 50) * 1000);
+		pthread_kill(t, how[5] == 's' ? SIGSEGV : SIGBUS);
+		for (;;) pause();
+	}
+	if (!strcmp(how, "ksentsegv")) fatal_touch_forever();
 	fatal_sink++;
 }
 
