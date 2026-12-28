@@ -85,12 +85,14 @@ const usecache_crash_probe = "module main
 
 import os
 
-fn C.raise(sig i32) i32
-
 fn main() {
 	fatal_report_set(os.args[1], 'usecacheprobe', 'usecache probe header')
-	C.raise(C.SIGSEGV)
-	println('WENT ON')
+	// a fault made by an instruction: strlen of address 0 (os.args.len is 2).
+	// raise(SIGSEGV) would not do: macOS gives a sent SIGSEGV the si_code of a
+	// fault, and the handler returns to an instruction that does not fault.
+	p := unsafe { &char(voidptr(usize(os.args.len - 2))) }
+	n := unsafe { C.strlen(p) }
+	println('WENT ON \${n}')
 }
 "
 
