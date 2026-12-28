@@ -259,7 +259,11 @@ fn test_two_threads_at_fault() {
 
 fn test_the_report_of_macos_names_the_thread_at_fault() {
 	$if macos {
-		run_child('segv', 1)
+		r := run_child('segv', 1)
+		// this run's report: the one that holds the thread its line names (the
+		// reports of the other cases' children have the same name)
+		tid := r.err.all_after(' thread ').all_before(' ')
+		assert tid.len > 0 && tid.u64() > 0, r.err
 		dir := os.join_path(os.home_dir(), 'Library', 'Logs', 'DiagnosticReports')
 		name := os.file_name(child_exe())
 		t0 := time.now()
@@ -269,7 +273,7 @@ fn test_the_report_of_macos_names_the_thread_at_fault() {
 					continue
 				}
 				text := os.read_file(os.join_path(dir, f)) or { continue }
-				if !text.contains('"triggered"') {
+				if !text.contains('"triggered"') || !text.contains('"id":${tid}') {
 					continue
 				}
 				at := text.all_after('"triggered"').all_after('"frames"').all_before(']')
