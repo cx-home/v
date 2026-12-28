@@ -187,6 +187,12 @@ fn test_sent_bus() {
 
 // macOS x86-64 gives a sent ILL and FPE the si_code of a fault as well
 // (https://github.com/cx-home/cx-private/issues/2394 slice S3; test_fpe sends its FPE)
+// Linux x86-64 under Rosetta (an amd64 container in a Linux VM on an Apple
+// silicon Mac) does the same to a sent SEGV, ILL, FPE and TRAP: si_code 1 in 12
+// of 12 sends, where a Linux kernel gives SI_TKILL. It also loses a SEGV or TRAP
+// sent from inside its own handler (8 of 8). The handler there proves a fault by
+// its trap number and ends inside the handler. No function is skipped on that
+// leg (https://github.com/cx-home/cx-private/issues/2412).
 fn test_sent_ill() {
 	check('sentill', 1, 4, 'illegal instruction')
 }

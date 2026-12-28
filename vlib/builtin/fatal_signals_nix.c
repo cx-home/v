@@ -207,6 +207,23 @@ static void v_fatal_default(int sig) {
 	sigaction(sig, &sa, 0);
 }
 
+// v_fatal_unblock: on Linux the signal is let through on this thread before it
+// is sent under its default action, so the process ends inside the handler. An
+// x86-64 program run by Rosetta in a Linux VM loses a SEGV or TRAP that waits,
+// blocked, for the handler's return: the program ran on until the watchdog
+// (https://github.com/cx-home/cx-private/issues/2412: 8 of 8 sends lost, 5 of 5
+// signals end when unblocked first). macOS keeps the send at the return.
+static void v_fatal_unblock(int sig) {
+#if defined(__linux__)
+	sigset_t s;
+	sigemptyset(&s);
+	sigaddset(&s, sig);
+	pthread_sigmask(SIG_UNBLOCK, &s, 0);
+#else
+	(void)sig;
+#endif
+}
+
 // the names of the frames took too long: end the process by the signal that came
 static volatile int v_fatal_sig = SIGSEGV; // the signal the handler writes
 
@@ -214,6 +231,7 @@ static void v_fatal_watchdog(int sig) {
 	(void)sig;
 	v_fatal_put("fatal signal handler: backtrace timed out\n");
 	v_fatal_default(v_fatal_sig);
+	v_fatal_unblock(v_fatal_sig);
 	kill(getpid(), v_fatal_sig);
 }
 
@@ -375,11 +393,51 @@ static int v_fatal_made_arm64(int sig, ucontext_t *uc) {
 }
 #endif
 
+#if defined(__linux__) && defined(__x86_64__)
+// v_fatal_bytes: copies n bytes at `a` into `to` through a pipe, so that a page
+// that cannot be read answers EFAULT and does not fault; 1 when all n came
+static int v_fatal_bytes(uintptr_t a, unsigned char *to, size_t n) {
+	int fd[2];
+	if (pipe(fd) != 0) return 0;
+	ssize_t w = write(fd[1], (const void *)a, n);
+	ssize_t r = w == (ssize_t)n ? read(fd[0], to, n) : -1;
+	close(fd[0]);
+	close(fd[1]);
+	return r == (ssize_t)n;
+}
+
+// v_fatal_made_linux_x86_64: 1 only when the saved trap number says an
+// instruction of this thread made the signal. A Linux kernel gives a sent
+// signal si_code <= 0, and this is never asked. Rosetta (an x86-64 program in a
+// Linux VM on an Apple silicon Mac) gives a SENT SEGV / ILL / FPE / TRAP si_code
+// 1, with si_addr 0 or the pc: the same as a write at 0. Its saved trap number
+// tells them apart: 14 for a page fault, 6 for an undefined instruction, 3 for
+// int3, and 0 for a sent signal. A divide reads 0 too, so an FPE is made only
+// when a div / idiv is at pc. BUS comes with its true si_code there and is not
+// asked. All else is "sent": it ends by its signal on this thread all the same,
+// without the address line (https://github.com/cx-home/cx-private/issues/2412).
+static int v_fatal_made_linux_x86_64(int sig, ucontext_t *uc) {
+	long long trapno = (long long)uc->uc_mcontext.gregs[REG_TRAPNO];
+	if (sig == SIGBUS) return 1;
+	if (sig == SIGSEGV) return trapno == 14; // 13 (general protection), 0, all others: sent
+	if (sig == SIGILL) return trapno == 6;
+	if (sig == SIGTRAP) return trapno == 3;
+	if (sig != SIGFPE || trapno != 0) return 0;
+	// div / idiv: prefixes, then f6 or f7 with /6 or /7
+	unsigned char p[16];
+	if (!v_fatal_bytes((uintptr_t)uc->uc_mcontext.gregs[REG_RIP], p, sizeof(p))) return 0;
+	int i = 0;
+	while (i < 4 && (p[i] == 0x66 || p[i] == 0x67 || (p[i] & 0xf0) == 0x40)) i++;
+	return (p[i] == 0xf6 || p[i] == 0xf7) && ((p[i + 1] >> 3) & 7) >= 6;
+}
+#endif
+
 static void v_fatal_handler(int sig, siginfo_t *si, void *ctx) {
 	uintptr_t me = (uintptr_t)pthread_self();
 	uintptr_t was = __sync_val_compare_and_swap(&v_fatal_owner, (uintptr_t)0, me);
 	if (was == me) { // a fault while the first one is written
 		v_fatal_default(sig);
+		v_fatal_unblock(sig);
 		pthread_kill(pthread_self(), sig);
 		return;
 	}
@@ -428,11 +486,20 @@ static void v_fatal_handler(int sig, siginfo_t *si, void *ctx) {
 #elif defined(__APPLE__) && defined(__x86_64__)
 	// and a sent FPE too: made only when proven (v_fatal_made_x86_64)
 	if (made) made = ctx && v_fatal_made_x86_64(sig, (ucontext_t *)ctx);
+#elif defined(__linux__) && defined(__x86_64__)
+	// Rosetta gives a sent SEGV / ILL / FPE / TRAP si_code 1: made only when the
+	// trap number says so (v_fatal_made_linux_x86_64)
+	if (made) made = ctx && v_fatal_made_linux_x86_64(sig, (ucontext_t *)ctx);
 #endif
 	v_fatal_hex("at pc 0x", pc);
 	if (lr) v_fatal_hex(" lr 0x", lr);
 	if (made && si) v_fatal_hex(" address 0x", (uintptr_t)si->si_addr);
+#if defined(__linux__)
+	// si_pid shares its bytes with si_addr: it is a pid only under a sender's code
+	if (!made && si && code <= 0 && si->si_pid) {
+#else
 	if (!made && si && si->si_pid) {
+#endif
 		v_fatal_put(" sent by pid ");
 		v_fatal_num((uint64_t)si->si_pid, 10);
 	}
@@ -478,7 +545,10 @@ static void v_fatal_handler(int sig, siginfo_t *si, void *ctx) {
 	// this thread and with its address. All else is sent to this thread, where it
 	// waits until the return (after a trap the program would go on). The alarm
 	// stays set: it ends the process if neither does.
-	if (!made || sig == SIGTRAP) pthread_kill(pthread_self(), sig);
+	if (!made || sig == SIGTRAP) {
+		v_fatal_unblock(sig);
+		pthread_kill(pthread_self(), sig);
+	}
 }
 
 void v_fatal_signals_install(void) {
