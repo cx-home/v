@@ -37,6 +37,9 @@ fn worker(how string) {
 }
 
 fn main() {
+	if os.args[1] == "warm" {
+		return
+	}
 	dir := os.getenv("FATAL_REPORT_DIR")
 	if dir != "" {
 		fatal_report_set(dir, "fatalchild", "test header 2136\\n")
@@ -76,6 +79,10 @@ fn child_exe() string {
 	os.write_file(src, child_src) or { panic(err) }
 	b := os.execute('${os.quoted_path(@VEXE)} -cc cc -o ${os.quoted_path(exe)} ${os.quoted_path(src)}')
 	assert b.exit_code == 0, b.output
+	// the first start of a new program can take seconds (Rosetta translates an
+	// x86-64 program then): it is not one of the timed runs
+	w := os.execute('${os.quoted_path(exe)} warm 0')
+	assert w.exit_code == 0, w.output
 	return exe
 }
 
