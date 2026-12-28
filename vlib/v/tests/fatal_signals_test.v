@@ -92,7 +92,7 @@ fn run_child_in(how string, workers int, dir string) Run {
 	return run_child_send(how, workers, dir, 0)
 }
 
-// run_child_send: the test itself sends the child `send` after 300 ms (0 = none)
+// run_child_send: the test itself sends the child `send` 200 ms after its first line (0 = none)
 fn run_child_send(how string, workers int, dir string, send int) Run {
 	mut p := os.new_process(child_exe())
 	p.set_args([how, workers.str()])
@@ -106,7 +106,12 @@ fn run_child_send(how string, workers int, dir string, send int) Run {
 	t0 := time.now()
 	p.run()
 	if send > 0 {
-		time.sleep(300 * time.millisecond)
+		// the child's first line says its worker runs: on a loaded box a fixed wait
+		// sent the signal before the handler was there (ended by 11, no line)
+		for !p.is_pending(.stderr) && p.is_alive() && time.since(t0) < 5 * time.second {
+			time.sleep(10 * time.millisecond)
+		}
+		time.sleep(200 * time.millisecond)
 		C.kill(p.pid, send)
 	}
 	for p.is_alive() && time.since(t0) < 7 * time.second {
