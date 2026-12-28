@@ -6605,21 +6605,28 @@ fn vgc_scan_touched(lo usize, hi usize, w int) {
 // `stack_base` = vgc_arena_lo (unregistering clears stack_lo, stack_hi and
 // spill_hi only) and rooted the arena's first object for the life of the
 // process: vgc_metadata_roots_test's dropped 245 MB list stayed marked in 30 of
-// 80 runs on Linux arm64 with 4 KB pages. The tiny cursor, the span ids and
-// safe_regs stay scanned (the load-bearing roots, vgc_mark_roots). `words` =
+// 80 runs on Linux arm64 with 4 KB pages. Nor does it scan what follows
+// safe_regs (live_delta to the record's end): byte counts, flags, cycle numbers,
+// the span pool (descriptors, outside the heap) and `cold`, two bits a size
+// class. None is a reference, and a count can equal a heap address: the `cold`
+// bytes 11 22 00 20 01 read as 0x120002211, inside a dropped 24 MB list, which
+// stayed marked for as long as those counts stood (vgc_cache_word_selftest).
+// The tiny cursor, the span ids and safe_regs stay scanned (the load-bearing
+// roots, vgc_mark_roots). `words` =
 // vgc_scan_data_words (the root scan), else vgc_scan_range (the blame pass).
 fn vgc_scan_cache_slots(base usize, n int, words bool) {
 	rec := usize(sizeof(VGC_Cache))
 	skip_lo := usize(__offsetof(VGC_Cache, stack_base))
 	skip_hi := usize(__offsetof(VGC_Cache, stopped))
+	end := usize(__offsetof(VGC_Cache, live_delta))
 	for i in 0 .. n {
 		r := base + usize(i) * rec
 		if words {
 			vgc_scan_data_words(r, r + skip_lo, 0)
-			vgc_scan_data_words(r + skip_hi, r + rec, 0)
+			vgc_scan_data_words(r + skip_hi, r + end, 0)
 		} else {
 			vgc_scan_range(r, r + skip_lo, 0)
-			vgc_scan_range(r + skip_hi, r + rec, 0)
+			vgc_scan_range(r + skip_hi, r + end, 0)
 		}
 	}
 }
