@@ -199,6 +199,20 @@ pub fn (mut b Builder) front_stages(v_files []string) ! {
 	}
 }
 
+// mark_used_on_its_own_stack runs the used-function walk on a thread with a stack of its own. The walk
+// follows calls depth first, so the stack it needs grows with the longest chain of calls in the
+// program: one large program needed 7.7 MB, then over 8.9 MB after one new call, and on a main stack
+// of the default 8 MB the compiler ended with a segmentation fault and no message.
+fn mark_used_on_its_own_stack(mut b Builder) {
+	t := spawn mark_used_deep(mut b)
+	t.wait()
+}
+
+@[spawn_stack: 67108864]
+fn mark_used_deep(mut b Builder) {
+	markused.mark_used(mut b.table, mut b.pref, b.parsed_files)
+}
+
 pub fn (mut b Builder) middle_stages() ! {
 	util.timing_start('CHECK')
 
@@ -253,7 +267,7 @@ pub fn (mut b Builder) middle_stages() ! {
 
 	b.table.complete_interface_check()
 	if b.pref.skip_unused {
-		markused.mark_used(mut b.table, mut b.pref, b.parsed_files)
+		mark_used_on_its_own_stack(mut b)
 	}
 	if b.pref.show_callgraph {
 		callgraph.show(mut b.table, b.pref, b.parsed_files)
