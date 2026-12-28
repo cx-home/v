@@ -63,6 +63,7 @@ $if segv_handler_hang_test ? {
 	#define V_FATAL_HANG_TEST 1
 }
 #insert "@VEXEROOT/vlib/builtin/fatal_signals_nix.h"
+#include "@VEXEROOT/vlib/builtin/fatal_signals_nix.c"
 
 fn C.v_fatal_report_set(dir &char, prefix &char, header &char)
 
