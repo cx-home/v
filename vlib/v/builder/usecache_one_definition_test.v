@@ -75,6 +75,25 @@ fn main() {
 
 const usecache_probe_expected = 'probe-const|14|abab|w3|42'
 
+// The fatal-signal handler of builtin (vlib/builtin/fatal_signals_nix.c) keeps
+// one state: the report that fatal_report_set asks for, read by the handler
+// main() installs. The setter runs in builtin's object, main() in the program
+// TU; a copy of that state in each object linked twice (`duplicate symbol`) or,
+// made static, wrote one copy and read the other, and no report was written
+// (https://github.com/cx-home/cx-private/issues/2136, 2324).
+const usecache_crash_probe = "module main
+
+import os
+
+fn C.raise(sig i32) i32
+
+fn main() {
+	fatal_report_set(os.args[1], 'usecacheprobe', 'usecache probe header')
+	C.raise(C.SIGSEGV)
+	println('WENT ON')
+}
+"
+
 // run_v_in runs the V under test with a cache and a module root private to
 // `dir`, so the probe starts from a cold cache and is neither disturbed by nor
 // helped by the developer's real ~/.vmodules/.cache.
@@ -85,6 +104,10 @@ const usecache_probe_expected = 'probe-const|14|abab|w3|42'
 // os.execute drains as it goes; it inherits this process's cwd, so the probe
 // directory is entered here and restored afterwards.
 fn run_v_in(dir string, out_name string, extra_args string) os.Result {
+	return run_v_file_in(dir, out_name, extra_args, 'main.v')
+}
+
+fn run_v_file_in(dir string, out_name string, extra_args string, src string) os.Result {
 	saved_cwd := os.getwd()
 	saved := {
 		'VFLAGS':   os.getenv_opt('VFLAGS')
@@ -105,7 +128,7 @@ fn run_v_in(dir string, out_name string, extra_args string) os.Result {
 	os.setenv('VMODULES', os.join_path(dir, 'vmodules'), true)
 	os.setenv('VCACHE', os.join_path(dir, 'vmodules', '.cache'), true)
 	os.chdir(dir) or { panic(err) }
-	return os.execute('${os.quoted_path(@VEXE)} ${extra_args} -usecache -o ${out_name} main.v')
+	return os.execute('${os.quoted_path(@VEXE)} ${extra_args} -usecache -o ${out_name} ${src}')
 }
 
 // One test function rather than three: a cold `-usecache` build of the probe
@@ -155,4 +178,27 @@ fn test_usecache_links_exactly_one_definition_of_every_symbol() {
 	warm_run := os.execute(os.quoted_path(os.join_path(dir, 'probe_warm')))
 	assert warm_run.exit_code == 0, warm_run.output
 	assert warm_run.output.trim_space() == usecache_probe_expected, warm_run.output
+
+	// a fatal signal in a cached build writes the report fatal_report_set asked
+	// for: one definition of the handler's state, shared by the setter and the
+	// handler (clang or gcc: tcc builds keep the SIGSEGV-only V handler)
+	$if macos || linux {
+		os.write_file(os.join_path(dir, 'crash_probe.v'), usecache_crash_probe) or {
+			panic(err)
+		}
+		reports := os.join_path(dir, 'reports')
+		crash := run_v_file_in(dir, 'crash_probe', '-cc cc', 'crash_probe.v')
+		assert crash.exit_code == 0, 'cached build of the crash probe failed:\n${crash.output}'
+		crash_run := os.execute('${os.quoted_path(os.join_path(dir, 'crash_probe'))} ${os.quoted_path(reports)}')
+		assert crash_run.exit_code != 0, crash_run.output
+		assert !crash_run.output.contains('WENT ON'), crash_run.output
+		assert crash_run.output.contains('signal 11'), crash_run.output
+		assert crash_run.output.contains('crash report: ${reports}'), crash_run.output
+		files := (os.ls(reports) or { [] }).filter(it.starts_with('usecacheprobe-')
+			&& it.ends_with('.crash'))
+		assert files.len == 1, '${files} / ${crash_run.output}'
+		text := os.read_file(os.join_path(reports, files[0])) or { panic(err) }
+		assert text.starts_with('usecache probe header'), text
+		assert text.contains('signal 11'), text
+	}
 }
