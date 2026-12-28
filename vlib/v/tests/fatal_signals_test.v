@@ -9,7 +9,9 @@ import time
 // program ends by that signal (https://github.com/cx-home/cx-private/issues/2324).
 // The system's own report names the thread at fault
 // (https://github.com/cx-home/cx-private/issues/2323). The faults are taken on a
-// spawned thread, beside threads that wait.
+// spawned thread, beside threads that wait. With fatal_report_set the same text,
+// after a header, goes to one new file in a folder
+// (https://github.com/cx-home/cx-private/issues/2136).
 
 const child_h = os.join_path(@DIR, 'fatal_signals', 'child.h')
 
@@ -35,6 +37,10 @@ fn worker(how string) {
 }
 
 fn main() {
+	dir := os.getenv("FATAL_REPORT_DIR")
+	if dir != "" {
+		fatal_report_set(dir, "fatalchild", "test header 2136\\n")
+	}
 	for _ in 0 .. 3 {
 		spawn idle()
 	}
@@ -76,8 +82,19 @@ fn testsuite_end() {
 }
 
 fn run_child(how string, workers int) Run {
+	return run_child_in(how, workers, '')
+}
+
+// run_child_in runs the child with its report folder `dir` ('' = no report)
+fn run_child_in(how string, workers int, dir string) Run {
 	mut p := os.new_process(child_exe())
 	p.set_args([how, workers.str()])
+	mut env := os.environ()
+	env.delete('FATAL_REPORT_DIR')
+	if dir != '' {
+		env['FATAL_REPORT_DIR'] = dir
+	}
+	p.set_environment(env)
 	p.set_redirect_stdio()
 	t0 := time.now()
 	p.run()
@@ -115,6 +132,7 @@ fn near(a []u64, f u64) bool {
 
 fn check(how string, workers int, signal int, name string) {
 	r := run_child(how, workers)
+	assert !r.err.contains('crash report:'), '${how}: a report with no folder set; ${r.err}'
 	assert r.died, '${how}: alive after 7 s; ${r.err}'
 	assert r.signaled && r.code == 128 + signal, '${how}: ended with ${r.code} (signaled=${r.signaled}); ${r.err}'
 	line := 'signal ${signal}: ${name}\n'
@@ -181,4 +199,63 @@ fn test_the_report_of_macos_names_the_thread_at_fault() {
 		}
 		eprintln('SKIP: the system wrote no report in 60 s')
 	}
+}
+
+// reports reads the files the child left in `dir`
+fn reports(dir string) []string {
+	return (os.ls(dir) or { [] }).filter(it.starts_with('fatalchild-') && it.ends_with('.crash'))
+}
+
+fn check_report(how string, signal int, name string) {
+	dir := os.join_path(tmp_dir(), 'reports-${how}', 'a', 'b')
+	os.rmdir_all(os.join_path(tmp_dir(), 'reports-${how}')) or {}
+	r := run_child_in(how, 1, dir)
+	assert r.signaled && r.code == 128 + signal, '${how}: ended with ${r.code}; ${r.err}'
+	files := reports(dir)
+	assert files.len == 1, '${how}: ${files.len} report files in ${dir}; ${r.err}'
+	path := os.join_path(dir, files[0])
+	assert r.err.contains('crash report: ${path}\n'), '${how}: stderr does not name the file; ${r.err}'
+	st := os.stat(path) or { panic(err) }
+	assert st.mode & 0o777 == 0o600, '${how}: mode ${st.mode & 0o777}'
+	text := os.read_file(path) or { panic(err) }
+	assert text.starts_with('test header 2136\nended '), '${how}: ${text}'
+	line := 'signal ${signal}: ${name}\n'
+	assert text.count(line) == 1, '${how}: the line is not in the file once; ${text}'
+	fns := addresses(r.err.all_after('innermost ').all_before('\n'))
+	trace := text.all_after(line)
+	assert trace.starts_with('at pc 0x'), '${how}: ${text}'
+	frames := addresses(trace.all_after('\n'))
+	assert near(frames, fns[0]), '${how}: the function at fault is not in the file; ${text}'
+	assert near(frames, fns[1]), '${how}: its caller is not in the file; ${text}'
+	assert !text.contains('crash report:'), '${how}: ${text}'
+}
+
+fn test_report_file_segv() {
+	check_report('segv', 11, 'segmentation fault')
+}
+
+fn test_report_file_abrt() {
+	check_report('abrt', 6, 'aborted')
+}
+
+fn test_report_file_bus() {
+	check_report('bus', int(C.SIGBUS), 'bus error')
+}
+
+// each crash its own file: a second one never writes over the first
+fn test_report_files_never_overwritten() {
+	dir := os.join_path(tmp_dir(), 'reports-many')
+	os.rmdir_all(dir) or {}
+	for _ in 0 .. 3 {
+		run_child_in('segv', 1, dir)
+	}
+	assert reports(dir).len == 3, '${reports(dir)}'
+}
+
+// a folder that cannot be made: stderr says so, and the process still ends by the signal
+fn test_report_not_written() {
+	r := run_child_in('segv', 1, '/dev/null/no')
+	assert r.signaled && r.code == 128 + 11, '${r.code}; ${r.err}'
+	assert r.err.contains('crash report: not written ('), r.err
+	assert r.err.count('signal 11: segmentation fault\n') == 1, r.err
 }
